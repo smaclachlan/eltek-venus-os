@@ -34,7 +34,8 @@ class Rig:
         self.reopened = 0
         self.driver = Driver(
             self.pair.driver, ShelfManager(ShelfConfig(default_voltage_v=52.0),
-                                           IdStore.in_memory()),
+                                           IdStore.in_memory(),
+                                           wall_clock=lambda: 1.8e9 + self.now),
             self.policy, lambda s, d, n, w: self.published.append((n, s, d)),
             supervisor=supervisor, on_reopen=self._reopened)
         self.now = 0.0
@@ -156,7 +157,7 @@ class WindowRig:
         self.policy = ControlPolicy(Limits())
         self.shelf = ShelfManager(
             ShelfConfig(default_voltage_v=ON_V, eeprom_write_budget_per_day=budget),
-            IdStore.in_memory())
+            IdStore.in_memory(), wall_clock=lambda: 1.8e9 + self.now)
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),

@@ -15,8 +15,9 @@ import math
 import os
 import statistics
 import tempfile
+import time
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import protocol
 from .protocol import Frame
@@ -69,12 +70,50 @@ class ShelfConfig:
 # ID store
 # --------------------------------------------------------------------------
 
+#: Wall-clock timestamps below this (2025-01-01 UTC) are not trusted.
+MIN_VALID_WALL_S = 1735689600.0
+#: Tolerance when comparing a stored EEPROM default with the desired one.
+DEFAULT_V_TOLERANCE = 0.005
+#: Persisted file format version.
+STORE_VERSION = 2
+
+
+def _valid_id(val: object) -> bool:
+    return (isinstance(val, int) and not isinstance(val, bool)
+            and protocol.UNIT_ID_MIN <= val <= protocol.UNIT_ID_MAX)
+
+
+def _valid_key(key: object) -> bool:
+    if not (isinstance(key, str) and len(key) == 12):
+        return False
+    try:
+        bytes.fromhex(key)
+    except ValueError:
+        return False
+    return True
+
+
 class IdStore:
-    """serial (hex) -> unit id, persisted as JSON. ``path=None`` is in-memory."""
+    """Per-serial persistent state, as JSON. ``path=None`` is in-memory.
+
+    File format (version 2)::
+
+        {"version": 2,
+         "units": {"<serial hex>": {"id": 3, "default_v": 52.0, "default_t": 1.7e9}},
+         "eeprom_write_times": [1.7e9, ...]}
+
+    ``default_v`` is the last EEPROM default sent to that serial while it was
+    logged in (EEPROM is non-volatile, so the unit still holds it);
+    ``default_t`` is the wall-clock time of that write. ``eeprom_write_times``
+    are the wall-clock times of recent EEPROM writes (the rolling budget).
+    The old format ``{serial_hex: id}`` is migrated on load. The file is only
+    rewritten when something changes.
+    """
 
     def __init__(self, path: Optional[str] = None) -> None:
         self.path = path
-        self._map = {}  # type: Dict[str, int]
+        self._units = {}  # type: Dict[str, Dict[str, Any]]
+        self._times = []  # type: List[float]
         if path:
             self._load()
 
@@ -89,46 +128,89 @@ class IdStore:
         except FileNotFoundError:
             return
         except (OSError, ValueError) as e:
-            log.warning("IdStore: cannot read %s (%s); starting empty", self.path, e)
+            log.error("IdStore: cannot read %s (%s); starting empty", self.path, e)
             return
         if not isinstance(raw, dict):
-            log.warning("IdStore: %s is not a JSON object; starting empty", self.path)
+            log.error("IdStore: %s is not a JSON object; starting empty", self.path)
             return
-        for key, val in raw.items():
-            if (isinstance(key, str) and len(key) == 12 and isinstance(val, int)
-                    and not isinstance(val, bool)
-                    and protocol.UNIT_ID_MIN <= val <= protocol.UNIT_ID_MAX):
-                try:
-                    bytes.fromhex(key)
-                except ValueError:
-                    continue
-                self._map[key.lower()] = val
+        if isinstance(raw.get("units"), dict):
+            units = raw["units"]
+            times = raw.get("eeprom_write_times")
+            if isinstance(times, list):
+                self._times = sorted(float(t) for t in times if _num(t))
+        else:
+            # Old format: {serial_hex: id}
+            units = {k: {"id": v} for k, v in raw.items()}
+        for key, ent in units.items():
+            if not (_valid_key(key) and isinstance(ent, dict) and _valid_id(ent.get("id"))):
+                continue
+            rec = {"id": ent["id"]}  # type: Dict[str, Any]
+            if _num(ent.get("default_v")):
+                rec["default_v"] = float(ent["default_v"])
+                if _num(ent.get("default_t")):
+                    rec["default_t"] = float(ent["default_t"])
+            self._units[key.lower()] = rec
 
     def get(self, serial: bytes) -> Optional[int]:
-        return self._map.get(serial.hex())
+        rec = self._units.get(serial.hex())
+        return rec["id"] if rec else None
 
     def items(self) -> Dict[str, int]:
-        return dict(self._map)
+        return {k: r["id"] for k, r in self._units.items()}
 
     def set(self, serial: bytes, unit_id: int) -> None:
         key = serial.hex()
-        for other in [k for k, v in self._map.items() if v == unit_id and k != key]:
-            del self._map[other]
-        if self._map.get(key) == unit_id:
-            return
-        self._map[key] = unit_id
+        changed = False
+        for other in [k for k, r in self._units.items()
+                      if r["id"] == unit_id and k != key]:
+            del self._units[other]
+            changed = True
+        rec = self._units.get(key)
+        if rec is None:
+            self._units[key] = {"id": unit_id}
+            changed = True
+        elif rec["id"] != unit_id:
+            rec["id"] = unit_id
+            changed = True
+        if changed:
+            self._save()
+
+    def get_default(self, serial: bytes) -> Optional[float]:
+        rec = self._units.get(serial.hex())
+        return rec.get("default_v") if rec else None
+
+    def get_default_time(self, serial: bytes) -> Optional[float]:
+        rec = self._units.get(serial.hex())
+        return rec.get("default_t") if rec else None
+
+    @property
+    def write_times(self) -> List[float]:
+        return list(self._times)
+
+    def record_write(self, serials: List[bytes], voltage_v: float, wall_ts: float,
+                     times: List[float]) -> None:
+        """Persist one EEPROM default write: per-serial value/time and the
+        (already pruned and extended) budget timestamps. One atomic save."""
+        for serial in serials:
+            rec = self._units.get(serial.hex())
+            if rec is not None:
+                rec["default_v"] = float(voltage_v)
+                rec["default_t"] = float(wall_ts)
+        self._times = sorted(times)
         self._save()
 
     def _save(self) -> None:
         if not self.path:
             return
+        data = {"version": STORE_VERSION, "units": self._units,
+                "eeprom_write_times": self._times}
         tmp = None
         try:
             d = os.path.dirname(self.path) or "."
             os.makedirs(d, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=d, prefix=".units-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self._map, f, sort_keys=True)
+                json.dump(data, f, sort_keys=True)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
@@ -141,6 +223,10 @@ class IdStore:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+
+def _num(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 # --------------------------------------------------------------------------
@@ -239,8 +325,10 @@ def _finite(x: object) -> bool:
 
 class ShelfManager:
     def __init__(self, cfg: ShelfConfig, id_store: IdStore,
-                 initial_eeprom_writes: int = 0) -> None:
+                 initial_eeprom_writes: int = 0,
+                 wall_clock: Callable[[], float] = time.time) -> None:
         self.cfg = cfg
+        self.wall_clock = wall_clock
         self.id_store = id_store
         self._units = {}  # type: Dict[bytes, Unit]
         self._by_id = {}  # type: Dict[int, bytes]
@@ -252,12 +340,12 @@ class ShelfManager:
         self._last_setpoint = None  # type: Optional[float]
         self._enum_sent = 0
         self._enum_last = None  # type: Optional[float]
-        self._default_pending = set()  # type: Set[bytes]
         self._default_last_write = None  # type: Optional[float]
         self._default_invalid_warned = False
         self._desired_default_v = cfg.default_voltage_v  # type: Optional[float]
-        self._default_written_v = None  # type: Optional[float]
-        self._write_times = []  # type: List[float]
+        # EEPROM budget timestamps are wall-clock and persisted in the store,
+        # so the rolling window survives restarts.
+        self._write_times = id_store.write_times
         self._eeprom_writes = max(0, int(initial_eeprom_writes))
         self._budget_logged_at = None  # type: Optional[float]
         self._parked_cmd = False
@@ -314,7 +402,8 @@ class ShelfManager:
 
     def set_default_voltage(self, voltage_v: Optional[float]) -> None:
         """Set the desired EEPROM default (None: never write). Written when it
-        differs from the last value written, or when a new serial appears."""
+        differs from the value persisted for a logged-in serial (never written, or
+        a different value). Persisted state makes restarts write nothing."""
         if voltage_v != self._desired_default_v:
             self._default_invalid_warned = False
         self._desired_default_v = voltage_v
@@ -500,8 +589,6 @@ class ShelfManager:
             unit = Unit(serial=serial)
             self._units[serial] = unit
             log.info("Discovered rectifier %s", serial.hex())
-            if self._desired_default_v is not None:
-                self._default_pending.add(serial)
             if self._parked_cmd:
                 self._start_park(unit)
         if unit.unit_id != chosen:
@@ -677,24 +764,58 @@ class ShelfManager:
             self._default_invalid_warned = True
         return ok
 
+    def _has_default(self, serial: bytes, v: float) -> bool:
+        """The unit already holds ``v`` in EEPROM (per the persisted record)."""
+        stored = self.id_store.get_default(serial)
+        return stored is not None and abs(stored - v) <= DEFAULT_V_TOLERANCE
+
     def _default_want(self, now: float) -> List[bytes]:
-        """Serials a write would reach now, or [] if no write is wanted."""
+        """Serials a write would reach now, or [] if no write is wanted.
+        A write is wanted only if a logged-in serial does not already hold the
+        desired value (never written, or written with a different value)."""
         v = self._desired_default_v
         if v is None or not self._default_voltage_ok():
             return []
         ready = [s for s, u in self._units.items() if self._is_logged_in(u, now)]
         if not ready:
             return []
-        w = self._default_written_v
-        changed = w is None or abs(v - w) > 1e-9
-        if not changed and not self._default_pending.intersection(ready):
+        if all(self._has_default(s, v) for s in ready):  # type: ignore[arg-type]
             return []
         return ready
 
-    def _budget_room(self, now: float) -> bool:
+    def _wall(self) -> Optional[float]:
+        """Trusted wall-clock time, or None if the clock is implausible."""
+        try:
+            t = float(self.wall_clock())
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return t if math.isfinite(t) and t >= MIN_VALID_WALL_S else None
+
+    def _prune_times(self) -> None:
+        """Drop budget timestamps outside the window. With an implausible
+        clock nothing is pruned (conservative: all count)."""
+        wall = self._wall()
+        if wall is None:
+            return
         win = self.cfg.eeprom_budget_window_s
-        self._write_times = [t for t in self._write_times if now - t < win]
+        self._write_times = [t for t in self._write_times if abs(wall - t) < win]
+
+    def _budget_room(self, now: float) -> bool:
+        self._prune_times()
         return len(self._write_times) < self.cfg.eeprom_write_budget_per_day
+
+    def _persisted_interval_ok(self, serials: List[bytes]) -> bool:
+        """Hard guard across restarts: at most one write per serial per
+        ``default_write_min_interval_s`` (persisted wall-clock times)."""
+        wall = self._wall()
+        if wall is None:
+            return True
+        gap = self.cfg.default_write_min_interval_s
+        for s in serials:
+            t = self.id_store.get_default_time(s)
+            if t is not None and abs(wall - t) < gap:
+                return False
+        return True
 
     def _budget_blocked(self, now: float) -> bool:
         return bool(self._default_want(now)) and not self._budget_room(now)
@@ -721,6 +842,8 @@ class ShelfManager:
         if (self._default_last_write is not None
                 and now - self._default_last_write < self.cfg.default_write_min_interval_s):
             return None
+        if not self._persisted_interval_ok(ready):
+            return None
         # Close sequence: every logged-in parked unit must have had a park frame
         # (committed on an earlier tick) before the default is rewritten.
         if any(self._units[s].parked and self._units[s].park_sent_at is None
@@ -731,10 +854,17 @@ class ShelfManager:
 
         def commit() -> None:
             self._default_last_write = now
-            self._default_written_v = v
-            self._default_pending.difference_update(ready)
-            self._write_times.append(now)
             self._eeprom_writes += 1
+            wall = self._wall()
+            if wall is None:
+                # Implausible clock: stamp with the newest known time so the
+                # write is still counted (never pruned on time grounds).
+                stamp = max(self._write_times) if self._write_times else 0.0
+                wall_ts = stamp
+            else:
+                wall_ts = wall
+            self._write_times.append(wall_ts)
+            self.id_store.record_write(ready, v, wall_ts, self._write_times)  # type: ignore[arg-type]
         return frame, commit
 
     def _poll_candidate(self, now: float):

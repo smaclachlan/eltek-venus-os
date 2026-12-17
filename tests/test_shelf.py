@@ -53,9 +53,32 @@ def identity(uid, sel, payload):
     return out
 
 
+WALL0 = 1.8e9   # a plausible wall clock; tests run on simulated seconds from here
+
+
+class TimedManager(ShelfManager):
+    """ShelfManager whose wall clock follows the ``now`` last passed in."""
+
+    def __init__(self, cfg, store, **kw):
+        self._t = 0.0
+        super().__init__(cfg, store, wall_clock=lambda: WALL0 + self._t, **kw)
+
+    def tick(self, now):
+        self._t = now
+        return super().tick(now)
+
+    def on_frame(self, frame, now):
+        self._t = now
+        return super().on_frame(frame, now)
+
+    def snapshot(self, now):
+        self._t = now
+        return super().snapshot(now)
+
+
 def make(**kw):
     cfg = ShelfConfig(**kw)
-    return ShelfManager(cfg, IdStore.in_memory()), cfg
+    return TimedManager(cfg, IdStore.in_memory()), cfg
 
 
 def bring_up(m, serial, t=0.0, uid=None):
@@ -583,7 +606,9 @@ def test_idstore_persistence_roundtrip(tmp_path):
     s.set(S2, 5)
     s2 = IdStore(path)
     assert s2.get(S1) == 4 and s2.get(S2) == 5
-    assert json.load(open(path)) == {S1.hex(): 4, S2.hex(): 5}
+    assert json.load(open(path)) == {
+        "version": 2, "eeprom_write_times": [],
+        "units": {S1.hex(): {"id": 4}, S2.hex(): {"id": 5}}}
     assert [f for f in os.listdir(os.path.dirname(path)) if f.endswith(".tmp")] == []
 
 
@@ -784,7 +809,7 @@ def test_off_default_43_5_allowed_and_invalid_refused():
 
 def test_initial_eeprom_write_count():
     cfg = ShelfConfig(default_voltage_v=48.0, enum_startup_count=0)
-    m = ShelfManager(cfg, IdStore.in_memory(), initial_eeprom_writes=5)
+    m = TimedManager(cfg, IdStore.in_memory(), initial_eeprom_writes=5)
     m.on_frame(hello(S1), 0.0)
     run_shelf(m, 0.0, 2.0)
     assert m.snapshot(2.0).eeprom_writes == 6
@@ -901,3 +926,121 @@ def test_open_when_write_unchanged_releases_immediately():
     m.set_parked(False)
     out = run_shelf(m, 2.0, 3.0)
     assert [1 for _, f in out if is_release(f)]
+
+
+# ---------------------------------------------------------------- persisted EEPROM state
+
+def restart(path, clk, desired=48.0, **kw):
+    """A fresh process: new store + manager on the same file; returns writes seen."""
+    kw.setdefault("enum_startup_count", 0)
+    kw.setdefault("enum_interval_s", 1e9)
+    cfg = ShelfConfig(default_voltage_v=desired, **kw)
+    m = ShelfManager(cfg, IdStore(path), wall_clock=lambda: clk[0])
+    m.on_frame(hello(S1), 0.0)
+    writes = [f for _, f in run_shelf(m, 0.0, 3.0) if is_default_write(f)]
+    return m, writes
+
+
+def test_restart_loop_writes_eeprom_once(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    total = []
+    for i in range(20):
+        clk[0] = WALL0 + i * 5.0          # crash-looping every few seconds
+        _, w = restart(path, clk)
+        total += w
+    assert total == [DEFAULT_FRAME]
+    data = json.load(open(path))
+    assert data["units"][S1.hex()]["default_v"] == 48.0
+    assert len(data["eeprom_write_times"]) == 1
+
+
+def test_no_file_rewrite_without_change(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    restart(path, clk)
+    mtime = os.stat(path).st_mtime_ns
+    clk[0] += 100.0
+    restart(path, clk)
+    assert os.stat(path).st_mtime_ns == mtime
+
+
+def test_default_change_after_restart_writes_once(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    restart(path, clk)
+    clk[0] += 3600.0
+    _, w = restart(path, clk, desired=50.0)
+    assert w == [p.write_default_voltage(50.0)]
+    clk[0] += 3600.0
+    _, w = restart(path, clk, desired=50.002)   # within 0.005 V: same value
+    assert w == []
+    assert IdStore(path).get_default(S1) == 50.0
+
+
+def test_budget_persists_across_restarts(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    for i in range(8):                   # 8 changes, one per restart
+        clk[0] = WALL0 + i * 600.0
+        _, w = restart(path, clk, desired=44.0 + i)
+        assert len(w) == 1
+    clk[0] += 600.0
+    m, w = restart(path, clk, desired=60.0 - 8)   # 52.0: the 9th is blocked
+    assert w == []
+    assert m.snapshot(3.0).eeprom_budget_exceeded
+    clk[0] = WALL0 + 86400.0 + 1.0       # the oldest write has aged out
+    _, w = restart(path, clk, desired=52.0)
+    assert len(w) == 1
+
+
+def test_persisted_min_interval_guard(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    restart(path, clk, desired=44.0)
+    clk[0] += 4.0                        # restart 4 s later, value changed
+    _, w = restart(path, clk, desired=45.0)
+    assert w == []                       # < default_write_min_interval_s
+    clk[0] += 20.0
+    _, w = restart(path, clk, desired=45.0)
+    assert w == [p.write_default_voltage(45.0)]
+
+
+def test_old_format_migrates_transparently(tmp_path):
+    path = tmp_path / "units.json"
+    path.write_text(json.dumps({S1.hex(): 3}))
+    store = IdStore(str(path))
+    assert store.get(S1) == 3 and store.get_default(S1) is None
+    assert store.write_times == []
+    m, w = restart(str(path), [WALL0])     # no default_v yet: one write
+    assert w == [DEFAULT_FRAME]
+    assert m.units[S1].unit_id == 3
+    data = json.load(open(path))
+    assert data["version"] == 2 and data["units"][S1.hex()]["id"] == 3
+
+
+def test_corrupt_store_is_empty_and_logged(tmp_path, caplog):
+    path = tmp_path / "units.json"
+    path.write_text("{not json")
+    assert IdStore(str(path)).items() == {}
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+def test_invalid_clock_counts_all_persisted_writes(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    for i in range(8):
+        clk[0] = WALL0 + i * 600.0
+        restart(path, clk, desired=44.0 + i)
+    clk[0] = 1000.0                      # RTC-less boot: 1970
+    m, w = restart(path, clk, desired=53.0)
+    assert w == []                       # nothing pruned: budget exhausted
+    assert len(IdStore(path).write_times) == 8
+
+
+def test_invalid_clock_write_still_counted(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [1000.0]
+    _, w = restart(path, clk, desired=44.0)
+    assert len(w) == 1
+    assert len(IdStore(path).write_times) == 1
