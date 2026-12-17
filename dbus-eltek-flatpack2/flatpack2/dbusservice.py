@@ -1,0 +1,369 @@
+"""Venus OS glue: publishes the shelf as com.victronenergy.alternator.eltek_<if>.
+
+``build_paths`` is a pure function (snapshot + decision -> dict of D-Bus path
+values) and is the part with unit tests. ``FlatpackDbusService`` wraps
+velib_python's ``VeDbusService`` and ``SettingsDevice``; dbus/velib are imported
+lazily inside it, so this module can be imported (and ``build_paths`` used)
+without them. See docs/ARCHITECTURE.md section 3.5.
+
+Verified against ext/velib_python:
+
+* ``VeDbusService(name, bus, register=False)`` then ``.register()`` after all
+  ``add_path`` calls (the default ``register=None`` logs "OUTDATED").
+* ``add_path(..., onchangecallback=f(path, value) -> bool)``; ``itemtype=`` lets
+  us substitute the item class.
+* ``VeDbusItemExport.SetValue`` returns early WITHOUT calling the callback when
+  the new value equals the stored one. DVCC rewrites an unchanged
+  /Link/ChargeCurrent to keep the link alive, so ``/Link/ChargeVoltage`` and
+  ``/Link/ChargeCurrent`` use an item class whose ``is_equal`` is always False.
+* ``SettingsDevice(bus, {name: [path, default, min, max]}, eventCallback)``;
+  ``settings[name]`` reads/writes through localsettings.
+"""
+import logging
+import math
+import re
+from dataclasses import replace
+from typing import Any, Callable, Dict, List, Optional
+
+from . import protocol
+from .config import Config
+from .control import ControlPolicy, Decision
+from .shelf import ShelfSnapshot
+
+log = logging.getLogger(__name__)
+
+PROCESS_NAME = "dbus-eltek-flatpack2"
+PROCESS_VERSION = "0.1.0"
+PRODUCT_NAME = "Eltek Flatpack2 shelf"
+#: Placeholder product id for a third-party driver (not allocated by Victron).
+PRODUCT_ID = 0xA1F2
+DEFAULT_CLASS_AND_INSTANCE = "alternator:40"
+DEFAULT_INSTANCE = 40
+
+# /Link/NetworkStatus bitmask (Venus wiki "dbus", alternator and solarcharger):
+# 0x01 Slave, 0x02 Master, 0x04 Standalone, 0x20/0x40/0x80 I/T/V-sense in use.
+NETWORK_SLAVE = 0x01
+NETWORK_STANDALONE = 0x04
+
+# Flatpack2 alarm bits (protocol.ALARM_BIT_NAMES) mapped onto the Victron
+# alternator alarms (0 ok, 1 warning, 2 alarm). Venus' LowVoltage/HighVoltage
+# refer to the DC output; the closest Flatpack2 conditions are:
+#   /Alarms/HighTemperature <- bit 5  "Hi Temp"
+#   /Alarms/LowVoltage      <- bit 12 "Low Output Voltage"
+#   /Alarms/HighVoltage     <- bit 0  "OVS Lockout" (over-voltage shutdown)
+# The Flatpack2 warning word gives 1, the alarm word gives 2. (Hi/Lo Mains are
+# AC-side and deliberately not mapped; they are visible in /Units/<n>/AlarmText.)
+ALARM_MAP = {
+    "/Alarms/HighTemperature": 5,
+    "/Alarms/LowVoltage": 12,
+    "/Alarms/HighVoltage": 0,
+}
+
+ENERGY_PERSIST_S = 15 * 60
+
+UNIT_FIELDS = ("Serial", "Id", "Online", "Voltage", "Current", "AcVoltage", "TempIntake",
+               "TempExhaust", "State", "Warnings", "Alarms", "AlarmText", "MaxCurrent",
+               "Model", "PartNumber")
+
+_TEXT = {
+    "/Dc/0/Voltage": "{:.2f}V",
+    "/Dc/0/Current": "{:.1f}A",
+    "/Dc/0/Power": "{:.0f}W",
+    "/Dc/0/Temperature": "{:.0f}C",
+    "/History/EnergyOut": "{:.2f}kWh",
+    "/Control/TargetVoltage": "{:.2f}V",
+    "/Control/TargetCurrent": "{:.1f}A",
+}
+
+
+def sanitize_ifname(ifname: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]", "_", ifname)
+
+
+def parse_instance(class_and_instance: str, default: int = DEFAULT_INSTANCE) -> int:
+    """'alternator:40' -> 40 (the way other velib drivers read ClassAndVrmInstance)."""
+    try:
+        return int(str(class_and_instance).split(":")[1])
+    except (IndexError, ValueError):
+        return default
+
+
+def _alarm_level(bit: int, snapshot: ShelfSnapshot) -> int:
+    if snapshot.alarm_bits & (1 << bit):
+        return 2
+    if snapshot.warning_bits & (1 << bit):
+        return 1
+    return 0
+
+
+def _r(value: Optional[float], digits: int) -> Optional[float]:
+    return None if value is None else round(float(value), digits)
+
+
+def empty_snapshot() -> ShelfSnapshot:
+    return ShelfSnapshot(
+        units=(), known_count=0, online_count=0, logged_in_count=0, total_current_a=None,
+        bus_voltage_v=None, total_power_w=None, ac_input_v=None, max_intake_c=None,
+        max_exhaust_c=None, worst_state=None, warning_bits=0, alarm_bits=0,
+        total_capability_a=None)
+
+
+def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
+                max_units: int) -> Dict[str, Any]:
+    """Every non-writable path -> value. ``None`` means invalid on D-Bus."""
+    dvcc = decision.source == "dvcc"
+    units = list(snapshot.units)
+    first = units[0] if units else None
+    p = {}  # type: Dict[str, Any]
+
+    p["/Mgmt/Connection"] = f"CAN {cfg.can.interface} {cfg.can.bitrate // 1000}k"
+    p["/ProductId"] = PRODUCT_ID
+    p["/ProductName"] = PRODUCT_NAME
+    p["/FirmwareVersion"] = 1
+    p["/HardwareVersion"] = None
+    p["/Serial"] = first.serial.hex().upper() if first is not None else None
+    p["/Connected"] = 1 if snapshot.online_count >= 1 else 0
+
+    p["/Dc/0/Voltage"] = _r(snapshot.bus_voltage_v, 2)
+    p["/Dc/0/Current"] = _r(snapshot.total_current_a, 1)
+    p["/Dc/0/Power"] = _r(snapshot.total_power_w, 0)
+    p["/Dc/0/Temperature"] = snapshot.max_exhaust_c
+    # No unit online -> nothing is charging: report Off rather than a stale state.
+    p["/State"] = decision.state if snapshot.online_count >= 1 else 0
+    p["/ErrorCode"] = decision.error_code
+
+    # DVCC active: we are controlled by another device -> Slave. Otherwise
+    # Standalone. (Master/I,T,V-sense bits do not apply: we do not use them.)
+    p["/Link/NetworkStatus"] = NETWORK_SLAVE if dvcc else NETWORK_STANDALONE
+    p["/Settings/BmsPresent"] = 1 if dvcc else 0   # DVCC wrote within link_timeout_s
+    p["/Settings/DeviceFunction"] = 0
+    p["/Settings/OutputBattery"] = 0
+    for path, bit in ALARM_MAP.items():
+        p[path] = _alarm_level(bit, snapshot)
+
+    p["/Control/Source"] = decision.source
+    p["/Control/TargetVoltage"] = _r(decision.voltage_v, 2)
+    p["/Control/TargetCurrent"] = _r(decision.current_a, 1)
+
+    p["/Units/Count"] = snapshot.known_count
+    p["/Units/Ignored"] = max(0, snapshot.known_count - max_units)
+    for n in range(max_units):
+        base = f"/Units/{n}/"
+        u = units[n] if n < len(units) else None
+        if u is None:
+            for name in UNIT_FIELDS:
+                p[base + name] = None
+            continue
+        bits = u.warning_bits | u.alarm_bits
+        p[base + "Serial"] = u.serial.hex().upper()
+        p[base + "Id"] = u.unit_id
+        p[base + "Online"] = 1 if u.online else 0
+        p[base + "Voltage"] = _r(u.voltage_v, 2)
+        p[base + "Current"] = _r(u.current_a, 1)
+        p[base + "AcVoltage"] = u.input_vac
+        p[base + "TempIntake"] = u.intake_c
+        p[base + "TempExhaust"] = u.exhaust_c
+        p[base + "State"] = u.state
+        p[base + "Warnings"] = u.warning_bits
+        p[base + "Alarms"] = u.alarm_bits
+        p[base + "AlarmText"] = ", ".join(protocol.describe_bits(bits))
+        p[base + "MaxCurrent"] = _r(u.capability_a, 1)
+        p[base + "Model"] = u.model
+        p[base + "PartNumber"] = u.part_number
+    return p
+
+
+class MemorySettings:
+    """Stand-in for SettingsDevice when localsettings is absent (dev/tests)."""
+
+    def __init__(self, supported: Dict[str, list]) -> None:
+        self._v = {k: v[1] for k, v in supported.items()}
+
+    def __getitem__(self, key: str) -> Any:
+        return self._v[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._v[key] = value
+
+
+def _finite_number(v: Any) -> bool:
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
+
+
+class FlatpackDbusService:
+    """velib glue. Construct after the DBusGMainLoop is set; call ``publish`` at 1 Hz."""
+
+    def __init__(self, cfg: Config, policy: ControlPolicy, clock: Callable[[], float],
+                 bus: Any = None, settings: Any = None) -> None:
+        from vedbus import VeDbusItemExport, VeDbusService  # lazy: needs dbus
+
+        self.cfg = cfg
+        self.policy = policy
+        self._clock = clock
+        self.ifname = sanitize_ifname(cfg.can.interface)
+        self.max_units = cfg.max_units
+        self.name = "com.victronenergy.alternator.eltek_" + self.ifname
+
+        class AlwaysNotifyItem(VeDbusItemExport):
+            """Calls the change callback even when the value is unchanged."""
+
+            def is_equal(self, newvalue: Any) -> bool:
+                return False
+
+        self._service = VeDbusService(self.name, bus, register=False)
+        self.settings = settings if settings is not None else self._make_settings(bus)
+        self._last_energy_t = None  # type: Optional[float]
+        self._last_persist_t = clock()
+        self._energy_kwh = float(self.settings["EnergyOut"])
+
+        instance = parse_instance(self.settings["ClassAndVrmInstance"])
+        svc = self._service
+        svc.add_path("/Mgmt/ProcessName", PROCESS_NAME)
+        svc.add_path("/Mgmt/ProcessVersion", PROCESS_VERSION)
+        svc.add_path("/DeviceInstance", instance)
+
+        initial = build_paths(empty_snapshot(), Decision(
+            cfg.limits.fallback_voltage_v, 0.0, "startup", 0), cfg, self.max_units)
+        for path, value in initial.items():
+            svc.add_path(path, value, gettextcallback=self._text_for(path))
+        svc.add_path("/History/EnergyOut", round(self._energy_kwh, 3),
+                     gettextcallback=self._text_for("/History/EnergyOut"))
+
+        w = svc.add_path
+        w("/Mode", int(self.settings["Mode"]), writeable=True, onchangecallback=self._on_mode)
+        w("/CustomName", str(self.settings["CustomName"]), writeable=True,
+          onchangecallback=self._on_custom_name)
+        w("/Settings/ChargeCurrentLimit", float(self.settings["ChargeCurrentLimit"]),
+          writeable=True, onchangecallback=self._on_current_limit)
+        w("/Link/NetworkMode", 0, writeable=True, onchangecallback=self._on_network_mode)
+        w("/Link/ChargeVoltage", None, writeable=True, itemtype=AlwaysNotifyItem,
+          onchangecallback=self._on_link_voltage)
+        w("/Link/ChargeCurrent", None, writeable=True, itemtype=AlwaysNotifyItem,
+          onchangecallback=self._on_link_current)
+        svc.register()
+        log.info("Registered %s (DeviceInstance %d)", self.name, instance)
+
+    # -- settings ---------------------------------------------------------
+
+    def _make_settings(self, bus: Any) -> Any:
+        from settingsdevice import SettingsDevice  # lazy: needs dbus
+
+        base = "/Settings/Devices/eltek_flatpack2_" + self.ifname
+        lim = self.cfg.limits
+        supported = {
+            "ClassAndVrmInstance": [base + "/ClassAndVrmInstance",
+                                    DEFAULT_CLASS_AND_INSTANCE, 0, 0],
+            "CustomName": [base + "/CustomName", "", 0, 0],
+            "Mode": [base + "/Mode", 1, 0, 0],
+            "ChargeCurrentLimit": [base + "/ChargeCurrentLimit", float(lim.max_current_a), 0, 0],
+            "EnergyOut": [base + "/EnergyOut", 0.0, 0, 0],
+        }
+        return SettingsDevice(self._service.dbusconn if bus is None else bus, supported,
+                              self._on_setting_changed, timeout=10)
+
+    @staticmethod
+    def default_settings(cfg: Config) -> Dict[str, list]:
+        """Defaults for MemorySettings (same keys as the real settings)."""
+        return {"ClassAndVrmInstance": ["", DEFAULT_CLASS_AND_INSTANCE, 0, 0],
+                "CustomName": ["", "", 0, 0], "Mode": ["", 1, 0, 0],
+                "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
+                "EnergyOut": ["", 0.0, 0, 0]}
+
+    def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
+        """A setting changed in localsettings (e.g. by the GUI): mirror it."""
+        mirror = {"CustomName": "/CustomName", "Mode": "/Mode",
+                  "ChargeCurrentLimit": "/Settings/ChargeCurrentLimit"}
+        if setting in mirror and mirror[setting] in self._service:
+            self._service[mirror[setting]] = new
+        elif setting == "ClassAndVrmInstance":
+            self._service["/DeviceInstance"] = parse_instance(new)
+
+    # -- writable path callbacks (return True to accept) ------------------
+
+    def _on_mode(self, path: str, value: Any) -> bool:
+        if value not in (1, 4) or isinstance(value, bool):
+            return False
+        self.settings["Mode"] = int(value)
+        return True
+
+    def _on_custom_name(self, path: str, value: Any) -> bool:
+        if not isinstance(value, str) or len(value) > 64:
+            return False
+        self.settings["CustomName"] = value
+        return True
+
+    def _on_current_limit(self, path: str, value: Any) -> bool:
+        if not _finite_number(value) or not 0 <= value <= self.cfg.limits.max_current_a:
+            return False
+        self.settings["ChargeCurrentLimit"] = float(value)
+        return True
+
+    def _on_network_mode(self, path: str, value: Any) -> bool:
+        return _finite_number(value) and value >= 0
+
+    def _on_link_voltage(self, path: str, value: Any) -> bool:
+        if not _finite_number(value):
+            return False
+        self.policy.update_link(float(value), None, self._clock())
+        return True
+
+    def _on_link_current(self, path: str, value: Any) -> bool:
+        if not _finite_number(value) or value < 0:
+            return False
+        self.policy.update_link(None, float(value), self._clock())
+        return True
+
+    # -- driver-facing API ------------------------------------------------
+
+    @property
+    def mode_on(self) -> bool:
+        return self._service["/Mode"] == 1
+
+    @property
+    def user_current_limit(self) -> float:
+        v = self._service["/Settings/ChargeCurrentLimit"]
+        return float(v) if _finite_number(v) else self.cfg.limits.max_current_a
+
+    def apply(self, paths: Dict[str, Any]) -> int:
+        """Set only the values that changed. Returns the number changed."""
+        n = 0
+        for path, value in paths.items():
+            if self._service[path] != value:
+                self._service[path] = value
+                n += 1
+        return n
+
+    def publish(self, snapshot: ShelfSnapshot, decision: Decision, now: float) -> None:
+        paths = build_paths(snapshot, decision, self.cfg, self.max_units)
+        self._integrate_energy(snapshot.total_power_w, now)
+        paths["/History/EnergyOut"] = round(self._energy_kwh, 3)
+        self.apply(paths)
+
+    def _integrate_energy(self, power_w: Optional[float], now: float) -> None:
+        if self._last_energy_t is not None and power_w is not None and power_w > 0:
+            dt = min(max(now - self._last_energy_t, 0.0), 5.0)
+            self._energy_kwh += power_w * dt / 3.6e6
+        self._last_energy_t = now
+        if now - self._last_persist_t >= ENERGY_PERSIST_S:
+            self.flush_settings(now)
+
+    def flush_settings(self, now: Optional[float] = None) -> None:
+        self.settings["EnergyOut"] = float(self._energy_kwh)
+        self._last_persist_t = self._clock() if now is None else now
+
+    @staticmethod
+    def _text_for(path: str) -> Optional[Callable[[str, Any], str]]:
+        fmt = _TEXT.get(path)
+        if fmt is None:
+            return None
+        return lambda p, v: fmt.format(v) if v is not None else "---"
+
+
+def with_resolved_interface(cfg: Config, ifname: str) -> Config:
+    """cfg with can.interface replaced by the resolved netdev name."""
+    return replace(cfg, can=replace(cfg.can, interface=ifname))
+
+
+__all__: List[str] = ["FlatpackDbusService", "MemorySettings", "build_paths", "empty_snapshot",
+                      "parse_instance", "sanitize_ifname", "with_resolved_interface"]
