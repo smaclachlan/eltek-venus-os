@@ -41,6 +41,9 @@ class CanConfig:
     bitrate: int = 125000
     configure_link: bool = True
     restart_ms: int = 100
+    #: Allow configure_link to reconfigure an interface that is already UP at a
+    #: different bitrate (normally refused: it is probably someone else's bus).
+    force_reconfigure: bool = False
 
 
 @dataclass(frozen=True)
@@ -99,7 +102,8 @@ def _str(s: str) -> str:
 
 # section -> key -> converter
 _SCHEMA = {
-    "can": {"interface": _str, "bitrate": _int, "configure_link": _bool, "restart_ms": _int},
+    "can": {"interface": _str, "bitrate": _int, "configure_link": _bool, "restart_ms": _int,
+            "force_reconfigure": _bool},
     "shelf": {"max_units": _int, "units_file": _str, "default_voltage": _str,
               "max_unit_current": _float, "park_voltage_v": _float,
               "eeprom_write_budget_per_day": _int, "eeprom_lifetime_cap": _int},

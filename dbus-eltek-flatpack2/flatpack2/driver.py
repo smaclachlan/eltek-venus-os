@@ -64,6 +64,8 @@ class SocketCanSupervisor(LinkSupervisor):
         if self._configure:
             # Rate-limited (30 s) inside; failures are logged, not raised.
             self._cfg.ensure(self._t.ifname, self._bitrate, self._restart_ms, now)
+            if self._cfg.is_refused(self._t.ifname):
+                return False      # never open (and transmit on) a bus we refused to set up
         try:
             self._t.open()
         except TransportError as exc:

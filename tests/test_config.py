@@ -47,6 +47,12 @@ def test_other_errors_are_not_interface_not_set(tmp_path):
     assert not isinstance(ei.value, config.InterfaceNotSetError)
 
 
+def test_force_reconfigure_option(tmp_path):
+    assert load_defaults().can.force_reconfigure is False
+    cfg = load_with(tmp_path, "[can]\nforce_reconfigure = true\n")
+    assert cfg.can.force_reconfigure is True
+
+
 def test_window_defaults():
     cfg = load_defaults()
     w = cfg.window

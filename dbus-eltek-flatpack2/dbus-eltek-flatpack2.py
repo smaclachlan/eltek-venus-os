@@ -126,7 +126,8 @@ def main(argv=None, sleep=None):
         cfg = with_resolved_interface(cfg, ifname)
         # Link configuration is done by the supervisor (rate-limited, re-done on link loss).
         transport = SocketCanTransport(ifname, bitrate=cfg.can.bitrate, configure_link=False)
-        supervisor = SocketCanSupervisor(transport, LinkConfigurator(), cfg.can.bitrate,
+        configurator = LinkConfigurator(force_reconfigure=cfg.can.force_reconfigure)
+        supervisor = SocketCanSupervisor(transport, configurator, cfg.can.bitrate,
                                          cfg.can.restart_ms, cfg.can.configure_link)
 
     policy = ControlPolicy(cfg.limits)
