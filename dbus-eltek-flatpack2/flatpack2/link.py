@@ -118,9 +118,7 @@ class LinkConfigurator:
 
     def __init__(self, runner: Runner | None = None, reader: Reader | None = None,
                  ip_cmd: str = "ip", sysfs_root: str = "/sys/class/net",
-                 min_interval_s: float = RECONFIGURE_INTERVAL_S,
-                 force_reconfigure: bool = False) -> None:
-        self._force = force_reconfigure
+                 min_interval_s: float = RECONFIGURE_INTERVAL_S) -> None:
         self._refused: set[str] = set()
         self._runner = runner or default_runner
         self._reader = reader or self._read_system
@@ -171,14 +169,11 @@ class LinkConfigurator:
             return False
         state = self.read_state(ifname)
         if state.up and state.bitrate is not None and state.bitrate != bitrate:
-            if not self._force:
-                raise LinkRefused(
-                    f"{ifname} is UP at {state.bitrate} bit/s (state {state.can_state}), not "
-                    f"{bitrate}; it is probably in use by something else (e.g. the BMS-Can "
-                    f"port). Not reconfiguring. Check [can] interface, or set "
-                    f"[can] force_reconfigure = true if you are sure")
-            log.warning("%s is UP at %d bit/s; reconfiguring to %d (force_reconfigure)",
-                        ifname, state.bitrate, bitrate)
+            raise LinkRefused(
+                f"{ifname} is UP at {state.bitrate} bit/s (state {state.can_state}), not "
+                f"{bitrate}; it is probably in use by something else (e.g. the BMS-Can "
+                f"port). Not reconfiguring. Check [can] interface, or bring the interface "
+                f"down yourself if it really is the Flatpack2 port")
         log.info("Configuring %s: %d bit/s, restart-ms %d", ifname, bitrate, restart_ms)
         ip = self._ip
         self._run([ip, "link", "set", ifname, "down"])

@@ -125,15 +125,6 @@ def test_configure_refuses_up_at_other_bitrate():
     assert runner.calls == []          # touched nothing
 
 
-def test_configure_forced_reconfigures_up_at_other_bitrate(caplog):
-    runner = FakeRunner()
-    cfg = lk.LinkConfigurator(runner=runner, reader=lambda i: lk.LinkState(True, 250000),
-                             force_reconfigure=True)
-    assert cfg.configure("can1", 125000) is True
-    assert len(runner.calls) == 3
-    assert "250000" in caplog.text
-
-
 def test_configure_ok_when_down_even_at_other_bitrate():
     runner = FakeRunner()
     cfg = lk.LinkConfigurator(runner=runner, reader=lambda i: lk.LinkState(False, 250000))
