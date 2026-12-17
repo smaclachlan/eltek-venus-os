@@ -889,7 +889,7 @@ def test_departed_unit_id_is_not_reused_for_30s():
     for i in range(1, 64):                       # every id reserved by a persisted serial
         store.set(bytes([0, 0, 0, 0, 0, i]), i)
     m = ShelfManager(ShelfConfig(), store)
-    m.tick(0.0)                                   # start-up reference
+    m.tick(0.0, lambda f: True)                                 # start-up reference
     assert m.on_frame(hello(S1), 1.0) == []       # nothing safe to reuse yet
     # one of the departed units is heard at id 7: it is not reusable either
     m.on_frame(status(7), 20.0)

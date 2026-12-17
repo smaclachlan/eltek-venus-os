@@ -16,10 +16,8 @@ Send contract (ARCHITECTURE 9): ``tick(now, send)`` hands each frame to
 ``send(frame) -> bool`` and applies that frame's bookkeeping (next-due times,
 counters, and for the EEPROM write the persisted record) **only if the
 send returned True**; after a failure the rest of the tick is skipped and the
-frame is retried on a later tick. ``tick(now)`` without ``send`` is the legacy
-mode: frames are returned for the caller to send and committed optimistically,
-but EEPROM writes and read-backs are never produced, as nothing could confirm
-them. ``on_frame`` replies (logins) are still returned for the caller to send.
+frame is retried on a later tick. ``on_frame`` replies (logins) are returned
+for the caller to send.
 """
 import logging
 import math
@@ -324,21 +322,14 @@ class ShelfManager:
                 unit.alarm_bits = msg.bits
         return []
 
-    def tick(self, now: float,
-             send: Optional[Callable[[Frame], bool]] = None) -> List[Frame]:
+    def tick(self, now: float, send: Callable[[Frame], bool]) -> List[Frame]:
         """Periodic work. Returns the frames that were sent.
 
-        Send contract: with ``send`` given, each frame is handed to
-        ``send(frame)`` in order and its bookkeeping (``commit``: next-due
-        times, counters, and above all the EEPROM write record) is applied
-        **only if ``send`` returns True**. After a failed send nothing more is
-        sent this tick and the frame stays due, so it is retried on a later
-        tick.
-
-        Without ``send`` (legacy callers, tests) the returned frames are sent
-        by the caller and all bookkeeping is committed optimistically, except
-        that **EEPROM writes are never produced**: there is no way to confirm
-        them. The driver passes ``send``.
+        Each frame is handed to ``send(frame)`` in order and its bookkeeping
+        (next-due times, counters, and above all the EEPROM write record) is
+        applied **only if ``send`` returns True**. After a failed send nothing
+        more is sent this tick and the frame stays due, so it is retried on a
+        later tick.
         """
         self._refresh_online(now)
         if self._boot_t is None:
@@ -356,24 +347,22 @@ class ShelfManager:
         enum = self._enum_candidate(now)
         if enum is not None:
             cands.append(enum)
-        if send is not None:
-            fs = self._failsafe_candidate(now)
-            if fs is not None:
-                cands.append(fs)
+        fs = self._failsafe_candidate(now)
+        if fs is not None:
+            cands.append(fs)
         poll = self._poll_candidate(now)
         if poll is not None:
             cands.append(poll)
 
         out = []  # type: List[Frame]
         for frame, commit in cands[:max(0, cfg.max_frames_per_tick)]:
-            if send is not None:
-                try:
-                    ok = bool(send(frame))
-                except Exception:   # noqa: BLE001  (a send must never break the state machine)
-                    log.exception("send raised; treating as failed")
-                    ok = False
-                if not ok:
-                    break
+            try:
+                ok = bool(send(frame))
+            except Exception:   # noqa: BLE001  (a send must never break the state machine)
+                log.exception("send raised; treating as failed")
+                ok = False
+            if not ok:
+                break
             commit()
             out.append(frame)
         return out
