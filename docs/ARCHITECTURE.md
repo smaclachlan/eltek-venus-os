@@ -130,7 +130,7 @@ carry on. `LinkConfigurator.ensure()` is rate-limited as a whole (30 s); the mai
 
 ```python
 class ShelfManager:
-    def __init__(self, cfg: ShelfConfig, id_store: IdStore)
+    def __init__(self, cfg: ShelfConfig, store: UnitStore)
     def on_frame(self, frame: Frame, now: float) -> List[Frame]   # replies to send immediately (e.g. login)
     def tick(self, now: float) -> List[Frame]                     # periodic work
     def set_output(self, voltage_v: float, total_current_a: Optional[float]) -> None
@@ -138,14 +138,14 @@ class ShelfManager:
     def snapshot(self, now: float) -> ShelfSnapshot  # immutable aggregate; staleness evaluated at `now`
 ```
 
-Behaviour (timings from PROTOCOL.md section 8; all in `ShelfConfig`, defaults below):
-- **Discovery**: on `Hello` or `LoginRequest`, register the unit (serial). Assign `unit_id` via `IdStore`. Respect a unit's existing ID if it arrives on `0x05XX4400` with XX != 0; otherwise allocate the lowest free 1..0x3F. Persist the serial->id map (JSON file, atomic write; path configurable, default `/data/etc/dbus-eltek-flatpack2/units.json`).
+Behaviour (timings from PROTOCOL.md section 8; fixed module constants in `shelf.py`, not configuration; `ShelfConfig` holds only max/ovp voltage, `failsafe_v`, `readback` and the per-unit current cap):
+- **Discovery**: on `Hello` or `LoginRequest`, register the unit (serial). Assign `unit_id` via `UnitStore` (`store.py`). Respect a unit's existing ID if it arrives on `0x05XX4400` with XX != 0; otherwise allocate the lowest free 1..0x3F. Persist the serial->id map (JSON file, atomic write; path configurable, default `/data/etc/dbus-eltek-flatpack2/units.json`).
 - **Login**: send `login()` for every known unit on discovery and every `login_refresh_s=5`. Expiry on the rectifier side is ~12.8 s (YAML) to ~15 s (PROTOCOL.md); 5 s refresh gives margin for both.
 - **Enumeration prompt**: at startup, then every `enum_interval_s=30`.
 - **Setpoint broadcast** every `setpoint_interval_s=1.0` once at least one unit is logged in. measured_v = median of fresh units' voltages (fallback: target). Current field = `total_current / n_carrying_units` (D4: all units carry in v1), capped at each unit's last known capability. `None` = no limit (`FF FF`) only if config allows it; the default sends the configured max.
 - **Polling**: capability every `capability_interval_s=30` per unit. Identity once per unit (model, part number, build date). Warnings/alarms when status state is 08/0C, and every `alarm_poll_s=30` otherwise.
 - **Staleness**: a unit with no `Status` for `stale_s=3` (reference YAML online timeout) is `online=False`. Remove it from the active count, but keep it in the registry.
-- **Default-voltage (D3)** (superseded by section 9, which is the contract): if `cfg.default_voltage_v` is set, send `write_default_voltage()` once per process lifetime after the first unit logs in, and again when a new serial is discovered. EEPROM wear note in the code. Never send it if the value is outside 43.7..57.6 V or above `cfg.max_voltage_v`.
+- **Default-voltage (D3)** (superseded by section 9, which is the contract): if `cfg.failsafe_v` is set, send `write_default_voltage()` once per process lifetime after the first unit logs in, and again when a new serial is discovered. EEPROM wear note in the code. Never send it if the value is outside 43.7..57.6 V or above `cfg.max_voltage_v`.
 - Snapshot aggregates: total current, bus voltage (median), total power, AC input V (mean), max temperatures, worst state, OR of alarm/warning bits, online count, total available capability.
 - **Phase-2 hook**: `Unit.parked: bool` (always False in v1), and the carrying-unit set is computed by one method `_carrying_units()` that phase 2 overrides.
 
@@ -287,7 +287,7 @@ charge_voltage = 52.0 ; used when mode = charge
 
 - `off` (**default**): EEPROM default = 43.7 V, the lowest the driver writes (upstream's `voltage_min`). That is below any LFP/Li bank's resting voltage, so the unit delivers ~0 A. Never charges without the driver, so no expensive charging, and parking failures are covered too. Trade-off: no Flatpack charging at all until the driver is back.
 - `charge`: EEPROM default = `charge_voltage` (43.7..`max_voltage_v`). The system keeps charging at a safe voltage without the driver, at any time of day (tariff windows are not enforced).
-- Written automatically by the simple per-unit scheme in section 9 (read back first when `[failsafe] readback = true`, else the store record decides; one persisted lifetime cap, `eeprom_lifetime_cap`, default **100**, over which the driver refuses further writes and raises `/Control/EepromBudgetExceeded`; the CLI can still write, deliberately). **Superseded by section 9**: the daily budget, per-unit minimum interval and clock gate of earlier drafts no longer exist. In practice: commissioning, a config change, a replaced unit.
+- Written automatically by the simple per-unit scheme in section 9 (read back first when `[failsafe] readback = true`, else the store record decides; one persisted lifetime cap (`LIFETIME_CAP` = **100** in `shelf.py`), over which the driver refuses further writes and raises `/Control/EepromBudgetExceeded`; the CLI can still write, deliberately). **Superseded by section 9**: the daily budget, per-unit minimum interval and clock gate of earlier drafts no longer exist. In practice: commissioning, a config change, a replaced unit.
 - Legacy `[shelf] default_voltage = X` maps to `mode = charge, charge_voltage = X` (deprecation warning); empty maps to "driver never writes EEPROM".
 - `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage` are published read-only.
 
@@ -334,14 +334,14 @@ The aim is only that each rectifier holds the configured fail-safe value, with n
 1. **Read back first** (when `[failsafe] readback = true`): request the unit's current EEPROM default. If it already equals the desired value (within 0.05 V), record it in the store and do **not** write. If the unit doesn't answer within 2 s, treat read-back as unavailable for that unit and use step 2.
 2. **Otherwise use the store**: write only if the store has no record for this serial, or its recorded value differs from the desired value.
 3. **Preconditions for a write**: the unit has sent a status frame after its latest login, and has been logged in for >= 10 s (3 refreshes). The write is recorded only after `transport.send()` returned True.
-4. **Confirm**: with read-back on, read again after the write (allow ~15 s, since the new default takes effect at logout but the stored value should read back immediately); on a mismatch retry, at most 2 further writes per unit per process, then stop and flag `/Control/FailsafeVerified` = 0.
-5. **One wear guard**: a persisted lifetime cap (`eeprom_lifetime_cap`, default 100, mirrored to localsettings, effective count = max of both). Over the cap the driver stops writing and raises `/Control/EepromBudgetExceeded`.
+4. **Stop**: no confirm read and no retries in the process; a failed send is retried on later ticks until one send succeeds. The next boot's read-back is the verification.
+5. **One wear guard**: a persisted lifetime cap (`LIFETIME_CAP`, 100, kept in the store). Over the cap the driver stops writing and raises `/Control/EepromBudgetExceeded`.
 
 Removed (owner decision, simplicity): the wall-clock validity gate, the daily budget, the per-unit minimum interval, and the persisted write timestamps. Read-back-before-write makes restarts and crash loops write-free; the lifetime cap bounds everything else. The store's health rules stay (unreadable or unsaveable store means no writes), since the store holds the lifetime count.
 
-`[failsafe] readback` defaults to **false** until the experimental read frame has been bench-verified with `flatpack2-cli.py read-default-voltage`; then set it to true. `/Control/FailsafeVerified`: 1 = all units read back OK, 0 = a mismatch after retries, None = not verified (read-back off or unanswered).
+`[failsafe] readback` defaults to **false** until the experimental read frame has been bench-verified with `flatpack2-cli.py read-default-voltage`; then set it to true. `/Control/FailsafeVerified` no longer exists.
 
-The wall clock is still used only by the charge window (year check, section 7.4). The store file format is version 5; files from versions 2-4 load, their timestamps are ignored and their write count seeds the lifetime counter.
+The wall clock is still used only by the charge window (year check, section 7.4). The store (`store.py`) keeps `{units: {serial: {id, failsafe_v}}, lifetime_writes}`; a corrupt file is never overwritten and leaves the store unhealthy. A unit silent for `UNIT_FORGET_S` (600 s) is forgotten, and its ID is reusable after the 30 s hold-off.
 
 **Robustness**
 - `publish()` and D-Bus/ESS callbacks are isolated (try/except + rate-limited log); only control-core errors may end the process.

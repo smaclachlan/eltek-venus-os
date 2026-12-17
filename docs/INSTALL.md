@@ -203,9 +203,6 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
   and `/Control/OverrideExpires`;
 - `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage`: must
   match your `[failsafe]`;
-- `/Control/FailsafeVerified`: 1 only once a read-back confirmed the fail-safe
-  voltage; empty means **unverified** (the default); 0 means a mismatch persisted
-  after retries (see "Fail-safe write" below);
 - `/Mgmt/ProcessName` = `dbus-eltek-flatpack2` and `/ProductId` = `0xB091`;
 - `/Control/EepromWrites` (writes so far; expect 1 per unit after commissioning)
   and `/Control/EepromBudgetExceeded` (1 means the lifetime cap or an unhealthy store stopped a write);
@@ -236,16 +233,14 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
 ### Unit store
 
 The unit store (serial -> unit ID, written fail-safe voltages, EEPROM write
-counters) is `/data/conf/dbus-eltek-flatpack2/units.json`, with
-`units.json.bak` written before every save. It is outside the program
-directory, so **updating or replacing `/data/etc/dbus-eltek-flatpack2` no longer
-wipes it**, and `uninstall.sh` keeps it unless `--purge` is given. If both the
-file and its backup are unreadable, or a save fails, EEPROM writes are blocked
-(`/Control/EepromBudgetExceeded` = 1, error in the log) until it is fixed;
-the driver does not start over with an empty store. An old store at
-`/data/etc/dbus-eltek-flatpack2/units.json` is not read any more: copy it to
-the new path before the first start of the new version if you want to keep the
-history (the wear counters especially).
+counters) is `/data/conf/dbus-eltek-flatpack2/units.json`, written atomically.
+It is outside the program directory, so **updating or replacing
+`/data/etc/dbus-eltek-flatpack2` does not wipe it**, and `uninstall.sh` keeps it
+unless `--purge` is given. If the file is unreadable (the driver leaves it
+untouched so you can inspect it) or a save fails, EEPROM writes are blocked
+(`/Control/StoreHealthy` = 0, error in the log) until it is fixed; the driver
+does not start over with an empty store. A unit silent for 10 minutes is
+forgotten and its ID becomes reusable.
 
 ### Fail-safe write
 
@@ -255,16 +250,14 @@ unit's current default and skips the write if it already matches; otherwise it
 writes only if the unit store has no matching record for that serial. It waits
 for a status frame *after* the latest login and at least 3 login refreshes
 (10 s) logged in, needs a cleanly loaded and saved unit store, and counts a write
-only once the frame was actually sent. With read-back on it then reads the value
-back, retrying a mismatch at most twice. The only wear guard is the lifetime cap
-(`eeprom_lifetime_cap`, 100). The clock is irrelevant.
+only once the frame was actually sent. It writes at most once per unit per run
+and does not read the value back afterwards: with read-back on, the next start
+verifies it. The only wear guard is the lifetime cap (100 writes per units
+file; `/Control/EepromBudgetExceeded` = 1 when reached). The clock is irrelevant.
 `readback` defaults to false because the read-back frame is unverified on
 hardware: enable it after the bench test with `flatpack2-cli.py
-read-default-voltage` (COMMISSIONING.md). Until a read-back confirms the value
-`/Control/FailsafeVerified` stays empty and the GUI shows "unverified". Treat it
-as unverified until you have done the service stop test (COMMISSIONING.md
-section 9). The old `verify_readback`, `eeprom_write_budget_per_day` and
-`default_write_min_interval_s` keys are ignored with a warning.
+read-default-voltage` (COMMISSIONING.md). Only the service stop test
+(COMMISSIONING.md section 9) proves what the units really do.
 
 ## Overriding the charge window over MQTT
 
@@ -363,8 +356,7 @@ Caveats:
 
 * The pages are keyed to ProductId 0xB091 (the stock alternator page also
   shows for the shelf) and every row is hidden unless `/Mgmt/ProcessName` is
-  `dbus-eltek-flatpack2`. "Fail-safe verified" reads
-  `/Control/FailsafeVerified`; no value shows "unverified".
+  `dbus-eltek-flatpack2`..
 
 **`vam` is required.** `install-gui.sh` fails with a non-zero exit and an error
 message if `vam` (venus-extension-manager) is not on `PATH`; it does not fall

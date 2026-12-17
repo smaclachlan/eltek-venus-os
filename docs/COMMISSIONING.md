@@ -68,7 +68,7 @@ mode = off                  ; off | charge: what the rectifiers do if the driver
   unit), never per charge window. The flash is rated for only ~10,000 cycles,
   so the driver reads the unit's value back first (when `[failsafe] readback =
   true`) and writes only if it differs, and enforces one persisted wear guard: a
-  lifetime cap of 100 writes per units file (`eeprom_lifetime_cap`). Beyond the
+  lifetime cap of 100 writes per units file. Beyond the
   cap the driver skips the write and sets `/Control/EepromBudgetExceeded` = 1.
   The legacy `[shelf] default_voltage` is
   deprecated (it maps to `mode = charge`).
@@ -79,20 +79,18 @@ mode = off                  ; off | charge: what the rectifiers do if the driver
 - **Simple automatic write.** Per unit, the driver (1) reads the EEPROM default
   back (only if `[failsafe] readback = true`) and does nothing if it already
   holds the value; (2) otherwise, or if the unit does not answer, writes only if
-  the unit store (`/data/conf/dbus-eltek-flatpack2/units.json`, plus `.bak`) has
+  the unit store (`/data/conf/dbus-eltek-flatpack2/units.json`) has
   no record for that serial or a different one. It writes only after the unit has
   sent a status frame *after* its latest login and has been logged in for at
   least 10 s with 3 refreshes, and records the write only after the frame was
   actually sent. A broken store blocks writes
   (`/Control/EepromBudgetExceeded` = 1). The system clock does not matter.
-  With read-back on, it reads again after the write and retries a mismatch at
-  most twice per unit per run.
-- **`/Control/FailsafeVerified`.** Empty (GUI: "unverified") until a read-back
-  confirms the value, then 1; 0 if it still mismatched after the retries.
-  `[failsafe] readback` is off by default because the read-back frame is
-  unverified: run `flatpack2-cli.py read-default-voltage` on the bench (item 14
-  below), and enable it only once the unit answers sensibly. Only the service
-  stop test in section 9 proves what the units really do.
+  It writes at most once per unit per run and does not re-read afterwards: with
+  read-back on, the next start verifies it.
+- **Read-back.** `[failsafe] readback` is off by default because the read-back
+  frame is unverified: run `flatpack2-cli.py read-default-voltage` on the bench
+  (item 14 below), and enable it only once the unit answers sensibly. Only the
+  service stop test in section 9 proves what the units really do.
 
 ## 3a. Charge window and parking
 
@@ -181,8 +179,7 @@ ground, and `ip -details link show <canX>`.
 service, and the driver writes the voltage once per unit (43.7 V for
 `mode = off`, `charge_voltage` for `mode = charge`) once the strict conditions in
 section 3 hold. Check `/Control/EepromWrites` = 1 per unit and
-`/Control/FailsafeVoltage` matches; `/Control/FailsafeVerified` stays empty
-("unverified") unless read-back is enabled and confirms it. This keeps the driver's
+`/Control/FailsafeVoltage` matches. This keeps the driver's
 wear counters accurate. To write by hand instead, `set-default-voltage --readback`
 reads each unit first and skips the write if all already match.
 
@@ -269,5 +266,5 @@ so the documentation can be corrected.
 | 11 | GUI plugin loads via `vam` (or, with `--legacy-apps-dir`, the `/data/apps/enabled` symlink); the stock alternator page shows for ProductId 0xB091 | `install-gui.sh` output, pages in Settings -> Devices | | |
 | 12 | `--simulate` dry run on the GX does not disturb DVCC or the real system | run section 4a briefly and watch systemcalc | | |
 | 13 | Acceptance of 43.5 V vs 43.7 V as the lowest EEPROM/commanded voltage (the driver uses 43.7 V, upstream's `voltage_min`) | on a bench shelf with the battery disconnected, set 43.5 V and 43.7 V as the default with PowerSuite (the CLI and driver refuse 43.5 V), then read the output on a meter after the logout delay; a clean 43.5 V result is needed before the floor is lowered | | |
-| 14 | `/Control/FailsafeVerified` is empty until a real read-back confirms the value, then 1; the service stop test measures the written voltage | run `flatpack2-cli.py read-default-voltage`, then enable `[failsafe] readback`, watch the path, then run the section 9 stop test | | |
+| 14 | the unit answers the read-back with the written value; the service stop test measures the written voltage | run `flatpack2-cli.py read-default-voltage`, then enable `[failsafe] readback`, restart the driver (no second write), then run the section 9 stop test | | |
 | 15 | MQTT override: `W/<portal-id>/alternator/<instance>/Control/Override` with `{"value": 2}` parks the shelf, `0` restores auto | publish, watch `/Control/Override` and `/Control/WindowReason`; confirm the topic with an MQTT explorer | | |
