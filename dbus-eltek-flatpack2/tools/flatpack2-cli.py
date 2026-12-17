@@ -336,8 +336,14 @@ def info(bus: Bus, target: str, login: bool = False, seconds: float = 2.0) -> st
 
 
 def set_default_voltage(bus: Bus, volts: float, max_voltage: float = DEFAULT_MAX_VOLTAGE,
-                        confirmed: bool = False, discover_s: float = 3.0) -> Tuple[Frame, int]:
-    """Log in all units and write the EEPROM default voltage. Returns (frame, unit count)."""
+                        confirmed: bool = False, discover_s: float = 3.0,
+                        units_file: Optional[str] = None,
+                        wall_clock: Callable[[], float] = time.time) -> Tuple[Frame, int]:
+    """Log in all units and write the EEPROM default voltage. Returns (frame, unit count).
+
+    If ``units_file`` is given (the driver's unit store), the write is recorded
+    there too, so the driver knows what the units now hold and the write counts
+    toward its EEPROM budget."""
     if not confirmed:
         raise CliError("refusing without --yes-i-understand (this writes rectifier EEPROM)", 2)
     validate_default_voltage(volts, max_voltage)
@@ -354,7 +360,25 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float = DEFAULT_MAX
     bus.send(frame)
     # Keep the logins alive a little so the write is not racing a logout.
     login_all(bus, ids, 1.0)
+    if units_file:
+        record_store_write(units_file, list(ids), volts, wall_clock())
     return frame, len(ids)
+
+
+def record_store_write(units_file: str, serials: List[bytes], volts: float,
+                       wall_ts: float) -> None:
+    """Record a CLI EEPROM write in the driver's unit store (best effort).
+
+    Without this the driver would keep believing the previous value and not
+    correct a unit the CLI changed."""
+    from flatpack2.shelf import IdStore
+    try:
+        store = IdStore(units_file)
+        known = [s for s in serials if store.get(s) is not None]
+        store.record_write(known, volts, wall_ts, store.write_times + [wall_ts])
+        print(f"Recorded in {units_file} for {len(known)} known unit(s).")
+    except Exception as exc:  # noqa: BLE001 - never fail the write over bookkeeping
+        print(f"warning: could not update {units_file}: {exc}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -517,6 +541,15 @@ def _config_defaults() -> Dict[str, object]:
     return out
 
 
+def _config_units_file() -> Optional[str]:
+    """[shelf] units_file from config.ini, else config.default.ini."""
+    cp = configparser.ConfigParser()
+    cp.read([os.path.join(_ROOT, "config.default.ini"), os.path.join(_ROOT, "config.ini")])
+    if cp.has_option("shelf", "units_file"):
+        return cp.get("shelf", "units_file").strip() or None
+    return None
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="flatpack2-cli.py", description="Flatpack2 commissioning and diagnostics")
@@ -539,6 +572,8 @@ def build_parser() -> argparse.ArgumentParser:
     d = sub.add_parser("set-default-voltage", help="write the EEPROM default voltage")
     d.add_argument("volts", type=float)
     d.add_argument("--yes-i-understand", action="store_true", dest="confirmed")
+    d.add_argument("--units-file", default=_config_units_file(),
+                   help="driver unit store to update (default: [shelf] units_file)")
     d.add_argument("--max-voltage", type=float, default=DEFAULT_MAX_VOLTAGE,
                    help=f"refuse values above this (default {DEFAULT_MAX_VOLTAGE})")
     pk = sub.add_parser("park", help="park units (output off) with keepalives, then release")
@@ -624,7 +659,8 @@ def _run(args: argparse.Namespace, bus: Bus) -> int:
         print(read_default_voltage(bus))
     elif args.cmd == "set-default-voltage":
         print("This changes the EEPROM default voltage of ALL logged-in rectifiers.")
-        _, n = set_default_voltage(bus, args.volts, args.max_voltage, args.confirmed)
+        _, n = set_default_voltage(bus, args.volts, args.max_voltage, args.confirmed,
+                                   units_file=args.units_file)
         print(f"Sent to {n} unit(s). It takes effect at each unit's next logout, i.e. about "
               "15 s after the last controller frame, and is what they output whenever no "
               "controller is logging them in. Verify with a service stop test "

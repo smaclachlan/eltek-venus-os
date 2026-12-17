@@ -309,3 +309,22 @@ def test_main_park_argument_checks(capsys):
     assert cli.main(base + ["release", "99"], runner=down) == 2
     err = capsys.readouterr().err
     assert "--seconds" in err and "--park-voltage" in err and "cannot parse" in err
+
+
+def test_set_default_voltage_records_write_in_driver_store(rig, tmp_path):
+    from flatpack2.shelf import IdStore
+    store_path = str(tmp_path / "units.json")
+    store = IdStore(store_path)
+    for i, u in enumerate(rig.units, start=1):
+        store.set(u.serial, i)
+    cli.set_default_voltage(rig.bus, 51.5, confirmed=True, units_file=store_path,
+                            wall_clock=lambda: 1.8e9)
+    again = IdStore(store_path)
+    assert [again.get_default(u.serial) for u in rig.units] == [51.5, 51.5]
+    assert again.write_times == [1.8e9]
+
+
+def test_store_write_failure_does_not_fail_command(rig, tmp_path):
+    bad = str(tmp_path / "missing-dir" / "units.json")
+    frame, n = cli.set_default_voltage(rig.bus, 52.0, confirmed=True, units_file=bad)
+    assert n == 2
