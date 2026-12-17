@@ -21,15 +21,15 @@ PLUGIN=Flatpack2
 # used here (v1.4.3 has only part of it). The compiler also writes
 # requiredGuiPluginsVersion (1.0), which newer GUIs check precisely.
 MIN_GUIV2=v1.4.4
-# Product id of the driver (flatpack2/dbusservice.py PRODUCT_ID).
-PRODUCT_ID=0xA1F2
+# Product id of the driver (flatpack2/dbusservice.py PRODUCT_ID): Victron "generic alternator".
+PRODUCT_ID=0xB091
 
 GUIV2_DIR="${GUIV2_DIR:-$SCRIPT_DIR/../../gui-v2}"
 COMPILER="${COMPILER:-$GUIV2_DIR/tools/gui-v2-plugin-compiler.py}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/gui-v2}"
 GXA_BUILDER="${GXA_BUILDER:-$(dirname "$COMPILER")/gui-v2-gxa-builder.py}"
 GXA_OUT="${GXA_OUT:-$SCRIPT_DIR/EltekVenus.gxa}"
-APP_VERSION=0.2.0
+APP_VERSION=0.3.0
 LICENSE_FILE="$SCRIPT_DIR/../LICENSE"
 
 if [ ! -f "$COMPILER" ]; then

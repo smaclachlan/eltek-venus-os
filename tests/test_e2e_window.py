@@ -23,21 +23,22 @@ STARTUP_GRACE_S = 60.0
 
 
 class DayRig:
-    def __init__(self, n_units=2, failsafe_v=43.5):
+    def __init__(self, n_units=2, failsafe_v=43.7, start=START, dvcc=(53.0, 30.0)):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
         self.policy = ControlPolicy(Limits())
-        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory(),
-                                  wall_clock=lambda: self.wall.timestamp())
+        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
             window=WindowController(WindowConfig()), wall_clock=lambda: self.wall,
             failsafe_v=failsafe_v)
         self.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
         self.now = 0.0
-        self.wall = START
+        self.wall = start
+        self.dvcc = dvcc                 # (V, A) rewritten every tick, or None: DVCC silent
+        self.sources = []                # decision source at every tick
         self.driver_running = True
         self.charging_seen = []          # (wall, total current) samples while charging
         self.violations = []
@@ -59,8 +60,10 @@ class DayRig:
             self.sim.step(self.now)
             if self.driver_running:
                 self.driver.on_readable(self.now)
-                self.policy.update_link(53.0, 30.0, self.now)
+                if self.dvcc is not None:
+                    self.policy.update_link(self.dvcc[0], self.dvcc[1], self.now)
                 self.driver.tick(self.now)
+                self.sources.append(self.driver.decision.source)
             else:
                 self.pair.driver.recv_all()
             self._check()
@@ -98,7 +101,7 @@ def charge_rig():
 def test_daily_window_cycle_makes_no_eeprom_writes(rig):
     rig.run_until(START + timedelta(minutes=5))        # startup: closed, fail-safe written
     assert all(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(43.5) for u in rig.units)
+    assert all(u.eeprom_default_v == pytest.approx(43.7) for u in rig.units)
     base = rig.shelf.snapshot(rig.now).eeprom_writes
     assert base == 1                                   # the commissioning write
 
@@ -114,7 +117,7 @@ def test_daily_window_cycle_makes_no_eeprom_writes(rig):
     assert not rig.violations, rig.violations[:3]
     assert rig.charging_seen and max(rig.charging_seen) > 10.0
     assert all(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(43.5) for u in rig.units)
+    assert all(u.eeprom_default_v == pytest.approx(43.7) for u in rig.units)
 
 
 def test_driver_stopped_outside_window_settles_at_failsafe_off(rig):
@@ -123,7 +126,7 @@ def test_driver_stopped_outside_window_settles_at_failsafe_off(rig):
     rig.run_until(rig.wall + timedelta(seconds=40))    # keepalive lapses, logins expire
     for u in rig.units:
         assert not u.logged_in
-        assert u.target_v == pytest.approx(43.5)
+        assert u.target_v == pytest.approx(43.7)
     assert rig.battery.rectifier_a == pytest.approx(0.0, abs=0.1)
 
 
@@ -136,3 +139,83 @@ def test_driver_stopped_outside_window_settles_at_failsafe_charge(charge_rig):
     for u in rig.units:
         assert not u.logged_in
         assert u.target_v == pytest.approx(52.0)
+
+
+IN_WINDOW_START = datetime(2026, 12, 18, 2, 0)        # inside 01:00 .. 07:00
+
+
+def _charging(rig):
+    return rig.battery.rectifier_a > 5.0
+
+
+def test_schedule_unavailable_mid_window_parks_and_an_override_unparks_it():
+    rig = DayRig(start=IN_WINDOW_START)
+    rig.run_until(IN_WINDOW_START + timedelta(minutes=3))
+    assert _charging(rig) and not any(u.parked for u in rig.units)
+    writes = rig.shelf.snapshot(rig.now).eeprom_writes
+
+    rig.driver.set_schedule(None)                  # localsettings restarted / unreadable
+    rig.run_until(rig.wall + timedelta(seconds=15))
+    assert rig.driver.decision.source == "schedule_unavailable" and rig.driver.decision.park
+    assert all(u.parked for u in rig.units) and not _charging(rig)
+
+    rig.driver.set_override(1)                     # force on beats the unknown schedule
+    rig.run_until(rig.wall + timedelta(seconds=20))
+    assert rig.driver.decision.source == "dvcc" and _charging(rig)
+    assert not any(u.parked for u in rig.units)
+
+    rig.driver.set_override(0)                     # back to auto: still unknown, parks again
+    rig.run_until(rig.wall + timedelta(seconds=15))
+    assert rig.driver.decision.source == "schedule_unavailable" and not _charging(rig)
+
+    rig.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
+    rig.run_until(rig.wall + timedelta(seconds=20))     # schedule is back: open window
+    assert _charging(rig) and rig.driver.decision.source == "dvcc"
+    assert rig.shelf.snapshot(rig.now).eeprom_writes == writes      # never an EEPROM write
+    rig.pair.close()
+
+
+def test_override_off_and_no_schedule_default_park_inside_open_hours():
+    rig = DayRig(start=IN_WINDOW_START)
+    rig.driver.set_schedule([])                    # read fine, nothing enabled: default 'off'
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=30))
+    assert rig.driver.decision.source == "no_schedule" and not _charging(rig)
+    rig.driver.set_override(1)
+    rig.run_until(rig.wall + timedelta(seconds=20))
+    assert _charging(rig)
+    rig.pair.close()
+
+
+def test_startup_with_no_dvcc_parks_then_dvcc_unparks():
+    rig = DayRig(start=IN_WINDOW_START, dvcc=None)      # window open, DVCC silent
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=40))
+    assert rig.driver.decision.source == "zero_current" and rig.driver.decision.park
+    assert all(u.parked for u in rig.units)
+    assert not _charging(rig)
+    assert "startup" in rig.sources                      # the first 10 s were the grace
+    rig.dvcc = (53.0, 30.0)                              # the BMS link comes up
+    rig.run_until(rig.wall + timedelta(seconds=20))
+    assert rig.driver.decision.source == "dvcc" and _charging(rig)
+    assert not any(u.parked for u in rig.units)
+    rig.pair.close()
+
+
+def test_zero_current_hysteresis_does_not_flap_end_to_end():
+    rig = DayRig(start=IN_WINDOW_START, dvcc=(53.0, 30.0))
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=30))
+    assert _charging(rig)
+    start = len(rig.sources)
+    rig.dvcc = (53.0, 0.3)                               # BMS asks for ~nothing
+    rig.run_until(rig.wall + timedelta(seconds=25))
+    assert rig.driver.decision.source == "zero_current" and not _charging(rig)
+    for i in range(60):                                  # 60 s of 0.4 A / 0.9 A jitter
+        rig.dvcc = (53.0, 0.4 if i % 2 == 0 else 0.9)
+        rig.run_until(rig.wall + timedelta(seconds=1))
+        assert rig.driver.decision.source == "zero_current"
+    rig.dvcc = (53.0, 20.0)
+    rig.run_until(rig.wall + timedelta(seconds=15))
+    assert rig.driver.decision.source == "dvcc" and _charging(rig)
+    seq = rig.sources[start:]
+    changes = sum(1 for a, b in zip(seq, seq[1:]) if a != b)
+    assert changes == 2, changes                         # dvcc -> zero_current -> dvcc, once each
+    rig.pair.close()

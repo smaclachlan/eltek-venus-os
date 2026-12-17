@@ -103,15 +103,33 @@ chmod +x "$RCLOCAL"
 if grep -qF "$BEGIN" "$RCLOCAL"; then
     echo "rc.local block already present."
 else
-    # Make sure the file ends in a newline before appending.
+    # Make sure the file ends in a newline first.
     if [ -s "$RCLOCAL" ] && [ -n "$(tail -c 1 "$RCLOCAL")" ]; then
         printf '\n' >> "$RCLOCAL"
     fi
+    # Anything after a trailing "exit" never runs, so insert the block before
+    # it; with no trailing exit, append.
+    BLOCK="$RCLOCAL.block.$$"
+    TMP="$RCLOCAL.tmp.$$"
     {
         echo "$BEGIN"
         echo "[ -d $REAL_DIR/service ] && ln -sfn $REAL_DIR/service /service/$NAME"
         echo "$END"
-    } >> "$RCLOCAL"
+    } > "$BLOCK"
+    awk -v blockfile="$BLOCK" '
+        { line[NR] = $0 }
+        END {
+            last = 0
+            for (i = NR; i >= 1; i--) if (line[i] !~ /^[ \t\r]*$/) { last = i; break }
+            at = NR + 1
+            if (last && line[last] ~ /^[ \t]*exit([ \t]+[0-9]+)?[ \t\r]*$/) at = last
+            for (i = 1; i <= NR + 1; i++) {
+                if (i == at) while ((getline b < blockfile) > 0) print b
+                if (i <= NR) print line[i]
+            }
+        }' "$RCLOCAL" > "$TMP"
+    cat "$TMP" > "$RCLOCAL"   # keep the original inode and permissions
+    rm -f "$BLOCK" "$TMP"
     echo "Added rc.local block."
 fi
 

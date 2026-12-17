@@ -76,7 +76,9 @@ ssh root@<gx-ip>
    starts the service within a few seconds;
 5. adds a marked block to `/data/rc.local` that re-creates the symlink after a
    firmware update (the new root filesystem has no symlink). An existing block
-   is detected and not duplicated.
+   is detected and not duplicated. If `rc.local` ends in an `exit` line, the
+   block is inserted **before** it (anything after `exit` never runs);
+   otherwise it is appended.
 
 After you set the interface (and the limits), re-run `install.sh` to remove
 `service/down`, then start the service with `svc -u /service/dbus-eltek-flatpack2`.
@@ -157,14 +159,22 @@ Exactly one interface may match; the driver stops with a clear error on zero
 or several matches (then use the literal name). Do not use the VE.Can
 profile settings for an external adapter; the GX does not manage it.
 
+### Interface name validation
+
+The interface value ends up in `ip` commands and sysfs lookups, so it is
+validated: it must match `^[A-Za-z0-9_.:-]+$` and must not start with `-`
+(`driver:<name>` is allowed). `flatpack2-cli.py --interface` applies the same
+rule (including for a value read from `config.ini`) and exits with an error
+instead of passing the string on.
+
 ## Logs
 
 ```sh
 tail -F /var/log/dbus-eltek-flatpack2/current | tai64nlocal
 ```
 
-`/var/log` is a tmpfs on Venus OS: logs are lost on reboot. multilog keeps
-4 files of about 25 kB.
+`/var/log` is a tmpfs on Venus OS: logs are lost on reboot. multilog
+(`multilog t s250000 n10`) keeps up to 10 files of about 250 kB.
 
 ## Checking that it works
 
@@ -178,9 +188,9 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
   `standalone_allowed`), `startup` (waiting for DVCC's first write, up to
   `startup_grace_s`), `fallback` (DVCC link lost). When off or parked:
   `off`, `mode_off` (`/Mode` = Off), `override_off`, `schedule_closed`,
-  `soc_target` (ESS reports its SoC target reached), `no_schedule` (no ESS
-  slots and `no_schedule_policy = off`) or `clock_invalid` (the system clock is
-  implausible, so the window is treated as closed). `override_on` and
+  `zero_current` (see below), `no_schedule` (no enabled ESS slots) or
+  `clock_invalid` (the system clock is implausible, so the window is treated as
+  closed). An **unreadable** ESS schedule parks too. `override_on` and
   `schedule_open` mean the window is open (`/Control/WindowReason`);
 - `/Link/ChargeVoltage`, `/Link/ChargeCurrent`: DVCC must rewrite these
   periodically;
@@ -193,9 +203,121 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
   and `/Control/OverrideExpires`;
 - `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage`: must
   match your `[failsafe]`;
+- `/Control/FailsafeVerified`: 1 only once a read-back confirmed the fail-safe
+  voltage; empty means **unverified** (the default); 0 means a mismatch persisted
+  after retries (see "Fail-safe write" below);
+- `/Mgmt/ProcessName` = `dbus-eltek-flatpack2` and `/ProductId` = `0xB091`;
 - `/Control/EepromWrites` (writes so far; expect 1 per unit after commissioning)
-  and `/Control/EepromBudgetExceeded` (1 means a wear guard stopped a write);
+  and `/Control/EepromBudgetExceeded` (1 means the lifetime cap or an unhealthy store stopped a write);
 - `/Units/<n>/Parked` and `/Units/<n>/ParkConfirmed`.
+
+## Behaviour worth knowing (ARCHITECTURE.md section 9)
+
+- **Zero current parks.** If the total current the driver would command is at or
+  below 0.5 A for 10 s (`park_below_a`, `park_hold_s`), the shelf is parked
+  (reason `zero_current`) and released again once the request is at least 1.0 A.
+  The startup grace and fallback currents default to 0 A, so the shelf stays
+  parked until DVCC supplies a real limit.
+- **An unknown or empty charge schedule parks.** If the ESS schedule cannot be
+  read, or has no enabled slots, the shelf is parked rather than assumed open.
+  You can override that on purpose with the override (below).
+- **The ESS SoC-target feature is gone.** The old "park when the ESS SoC target
+  is reached" option read the wrong Victron flag and was removed, so there is
+  no setting for it any more. Use the schedule, the override, or DVCC limits.
+- **Lowest voltage 43.7 V.** Every commanded or written voltage (the `off`
+  fail-safe, `off_voltage_v`, the CLI) is at least 43.7 V, not 43.5 V, until a
+  bench test shows 43.5 V is accepted (COMMISSIONING.md, hardware item 13).
+- **ProductId 0xB091** (Victron "generic alternator"): the stock gui-v2
+  alternator page shows Mode, State and Error for the shelf without any plugin.
+  The optional plugin's pages are keyed to the same id and hide their rows
+  unless `/Mgmt/ProcessName` is `dbus-eltek-flatpack2`, so a different
+  alternator will not show Flatpack rows.
+
+### Unit store
+
+The unit store (serial -> unit ID, written fail-safe voltages, EEPROM write
+counters) is `/data/conf/dbus-eltek-flatpack2/units.json`, with
+`units.json.bak` written before every save. It is outside the program
+directory, so **updating or replacing `/data/etc/dbus-eltek-flatpack2` no longer
+wipes it**, and `uninstall.sh` keeps it unless `--purge` is given. If both the
+file and its backup are unreadable, or a save fails, EEPROM writes are blocked
+(`/Control/EepromBudgetExceeded` = 1, error in the log) until it is fixed;
+the driver does not start over with an empty store. An old store at
+`/data/etc/dbus-eltek-flatpack2/units.json` is not read any more: copy it to
+the new path before the first start of the new version if you want to keep the
+history (the wear counters especially).
+
+### Fail-safe write
+
+The driver writes the fail-safe voltage to the rectifiers' EEPROM automatically,
+in a simple way, per unit: with `[failsafe] readback = true` it first reads the
+unit's current default and skips the write if it already matches; otherwise it
+writes only if the unit store has no matching record for that serial. It waits
+for a status frame *after* the latest login and at least 3 login refreshes
+(10 s) logged in, needs a cleanly loaded and saved unit store, and counts a write
+only once the frame was actually sent. With read-back on it then reads the value
+back, retrying a mismatch at most twice. The only wear guard is the lifetime cap
+(`eeprom_lifetime_cap`, 100). The clock is irrelevant.
+`readback` defaults to false because the read-back frame is unverified on
+hardware: enable it after the bench test with `flatpack2-cli.py
+read-default-voltage` (COMMISSIONING.md). Until a read-back confirms the value
+`/Control/FailsafeVerified` stays empty and the GUI shows "unverified". Treat it
+as unverified until you have done the service stop test (COMMISSIONING.md
+section 9). The old `verify_readback`, `eeprom_write_budget_per_day` and
+`default_write_min_interval_s` keys are ignored with a warning.
+
+## Overriding the charge window over MQTT
+
+`/Control/Override` (0 auto, 1 force on, 2 force off) and
+`/Control/OverrideTimeout` (seconds, 0 = until changed) can be written by anything
+that writes D-Bus paths, including Venus OS's own MQTT bridge (`dbus-mqtt`).
+That is the command channel for automations such as Home Assistant. Set the
+timeout first: the expiry is worked out when the override is written.
+
+1. Enable MQTT on the GX: *Settings -> Services -> MQTT on LAN* (plain text or
+   SSL). Plain MQTT has no authentication, so anyone on your LAN can write
+   to the system; keep it on a trusted network.
+2. Find the **portal ID**: *Settings -> VRM online portal -> VRM portal ID*, or
+   on the GX `dbus -y com.victronenergy.system /Serial GetValue`.
+3. Find the alternator's **device instance**:
+   `dbus -y com.victronenergy.alternator.eltek_<ifname> /DeviceInstance GetValue`,
+   or subscribe to `N/<portal-id>/alternator/+/Mgmt/ProcessName` and look for
+   `dbus-eltek-flatpack2`.
+4. Publish to the write topic, with a JSON payload:
+
+   ```sh
+   # force the shelf off (park) for the timeout set below
+   mosquitto_pub -h <gx-ip> -t 'W/<portal-id>/alternator/<instance>/Control/OverrideTimeout' -m '{"value": 3600}'
+   mosquitto_pub -h <gx-ip> -t 'W/<portal-id>/alternator/<instance>/Control/Override' -m '{"value": 2}'
+   # back to automatic
+   mosquitto_pub -h <gx-ip> -t 'W/<portal-id>/alternator/<instance>/Control/Override' -m '{"value": 0}'
+   ```
+
+   Force on (`1`) is also how you deliberately charge while the schedule is
+   unknown or empty (those park the shelf by default).
+
+Home Assistant (`configuration.yaml`; replace the IDs):
+
+```yaml
+mqtt:
+  select:
+    - name: "Flatpack2 override"
+      command_topic: "W/<portal-id>/alternator/<instance>/Control/Override"
+      state_topic: "N/<portal-id>/alternator/<instance>/Control/Override"
+      options: ["auto", "force_on", "force_off"]
+      command_template: >-
+        {"value": {{ {"auto": 0, "force_on": 1, "force_off": 2}[value] }}}
+      value_template: >-
+        {{ ["auto", "force_on", "force_off"][value_json.value | int] }}
+```
+
+**Unverified:** these topics follow the documented dbus-mqtt scheme but were not
+tried on a GX. Check the exact topic with an MQTT explorer (for example
+`mosquitto_sub -h <gx-ip> -t 'N/#' -v`, or MQTT Explorer) before relying on it.
+dbus-mqtt only publishes `N/...` values after a keepalive
+(`R/<portal-id>/keepalive`), so the state topic may stay silent until you send
+one. Writes need no keepalive. Whether the override survives a driver restart
+is not specified here.
 
 For one-off diagnostics without the service use
 `tools/flatpack2-cli.py scan` (see COMMISSIONING.md). It refuses to run
@@ -222,7 +344,7 @@ The driver works without this. The plugin adds two pages to the GX's local
 display, under Settings -> Devices -> the Flatpack2 shelf: **Flatpack2**
 (control source, charge window and reason, next change, targets, bus V/A/W,
 the comms-failure fail-safe, EEPROM writes and limit, plus the Auto / Force on
-/ Force off override and its timeout) and **Flatpack2 units** (one entry per
+/ Force off override and its timeout, and "Fail-safe verified") and **Flatpack2 units** (one entry per
 rectifier, opening its voltage, current, AC, temperatures, park state, alarms
 and model).
 
@@ -235,26 +357,34 @@ Caveats:
 * Needs Venus OS **>= 3.70** and gui-v2 **>= v1.4.4** (first release with the
   complete plugin module). No `--min-venus-os` is set in the app: we have no
   authoritative gui-v2 -> Venus OS mapping.
-* The override and timeout can be changed at the default User access level.
+* The override and timeout need the **Installer** access level to change.
   Set the timeout before the override: the driver works out the expiry when the
   override is written.
 
-Install. The prebuilt `EltekVenus.gxa` and `gui-v2/EltekVenus.Flatpack2.json`
-ship in the repo:
+* The pages are keyed to ProductId 0xB091 (the stock alternator page also
+  shows for the shelf) and every row is hidden unless `/Mgmt/ProcessName` is
+  `dbus-eltek-flatpack2`. "Fail-safe verified" reads
+  `/Control/FailsafeVerified`; no value shows "unverified".
+
+**`vam` is required.** `install-gui.sh` fails with a non-zero exit and an error
+message if `vam` (venus-extension-manager) is not on `PATH`; it does not fall
+back silently. Install `vam` first. The prebuilt `EltekVenus.gxa` (version
+0.3.0) and `gui-v2/EltekVenus.Flatpack2.json` ship in the repo:
 
 ```sh
 scp -r gui-v2-plugin root@<gx-ip>:/data/etc/dbus-eltek-flatpack2/
 ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/gui-v2-plugin/install-gui.sh
 ```
 
-`install-gui.sh` picks a route:
+It runs `vam remove EltekVenus` (errors ignored), `vam add EltekVenus.gxa`,
+`vam enable EltekVenus`. This is the mechanism gui-v2's plugin docs describe
+for current releases.
 
-1. **`vam` present (venus-extension-manager):** `vam remove EltekVenus` (errors
-   ignored), `vam add EltekVenus.gxa`, `vam enable EltekVenus`. This is the
-   mechanism gui-v2's plugin docs describe for current releases.
-2. **No `vam`, or no `.gxa`:** copies the QML and JSON to
-   `/data/apps/available/dbus-eltek-flatpack2` and links it into
-   `/data/apps/enabled/` (the layout from the older gui-v2 wiki).
+Only if your image loads plugins from `/data/apps` instead, run
+`install-gui.sh --legacy-apps-dir`: it copies the QML and JSON to
+`/data/apps/available/dbus-eltek-flatpack2` and links it into
+`/data/apps/enabled/` (the layout from the older gui-v2 wiki). That route
+does not need `vam`.
 
 Then restart the GUI or reboot the GX. `uninstall-gui.sh` reverses both routes
 (`vam remove EltekVenus`, and the symlink and app folder).
@@ -264,7 +394,7 @@ Rebuilding (after editing the QML) needs Python 3 and Qt's `rcc`, `lupdate` and
 checkout: `COMPILER=<gui-v2>/tools/gui-v2-plugin-compiler.py
 gui-v2-plugin/build-plugin.sh`. It writes the JSON and packs the `.gxa` with
 `gui-v2-gxa-builder.py` (pure Python). `install-gui.sh` compiles on the GX only
-for route 2 when the JSON is missing or `FORCE_BUILD=1`, using
+for `--legacy-apps-dir` when the JSON is missing or `FORCE_BUILD=1`, using
 `/opt/victronenergy/gui-v2/gui-v2-plugin-compiler.py` if the image has it.
 
 **Not verified on a GX (nothing here has run on one):**
@@ -274,17 +404,17 @@ for route 2 when the JSON is missing or `FORCE_BUILD=1`, using
 * That `vam add` accepts a `.gxa` (gui-v2's docs say `.gx-app` built with
   `gx-app-build` in one place and `.gxa` from the gxa builder in another), and
   that `vam remove`/`add`/`enable` behave as assumed (the venus-extension-manager
-  docs were not readable). If `vam add` fails, use route 2 by running on a
-  system without `vam`, or report the error.
-* That 3.86 still honours the `/data/apps/enabled` symlink (route 2).
+  docs were not readable). If `vam add` fails, try `--legacy-apps-dir`, or
+  report the error.
+* That 3.86 still honours the `/data/apps/enabled` symlink (`--legacy-apps-dir`).
 * The `/Control/FailsafeMode` and `/Control/FailsafeVoltage` paths are read
   as documented in ARCHITECTURE.md 7.3a; the row shows "--" if they are absent.
 
 ## Uninstall
 
 ```sh
-/data/etc/dbus-eltek-flatpack2/uninstall.sh            # keeps config.ini and units.json
-/data/etc/dbus-eltek-flatpack2/uninstall.sh --purge    # also deletes them and the logs
+/data/etc/dbus-eltek-flatpack2/uninstall.sh            # keeps config.ini and the unit store
+/data/etc/dbus-eltek-flatpack2/uninstall.sh --purge    # also deletes them (incl. /data/conf/dbus-eltek-flatpack2/units.json*) and the logs
 rm -rf /data/etc/dbus-eltek-flatpack2                  # removes the program files
 ```
 

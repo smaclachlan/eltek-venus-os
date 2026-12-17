@@ -87,15 +87,36 @@ def test_write_default_voltage_golden():
     assert p.write_default_voltage(48.0) == Frame(0x05009C00, h("29 15 00 C0 12"))
 
 
-@pytest.mark.parametrize("v", [43.49, 57.61, 0, 100, float("nan")])
+@pytest.mark.parametrize("v", [43.5, 43.69, 57.61, 0, 100, float("nan")])
 def test_write_default_voltage_range(v):
     with pytest.raises(ValueError):
         p.write_default_voltage(v)
 
 
 def test_write_default_voltage_bounds_ok():
-    p.write_default_voltage(43.5)
+    p.write_default_voltage(43.7)
     p.write_default_voltage(57.6)
+
+
+def test_voltage_floor_is_43_7_single_source():
+    # ARCHITECTURE 9: upstream's voltage_min; 43.5 V is unverified.
+    assert p.VOLTAGE_MIN_V == 43.7
+    assert p.DEFAULT_VOLTAGE_MIN == p.VOLTAGE_MIN_V   # legacy alias
+    assert p.write_default_voltage(43.7).data[3:] == (4370).to_bytes(2, "little")
+
+
+@pytest.mark.parametrize("amps", [0.0, 0.04, 0.05, 0.1])
+def test_setpoint_current_floored_at_0_1_a(amps):
+    f = p.setpoint(amps, 52.0, 52.0, 59.5)
+    assert f.data[:2] == h("01 00")            # 0.1 A = 1 deci-amp, never 0
+    assert p.decode_command(f).current_a == 0.1
+
+
+def test_setpoint_floor_does_not_touch_other_values():
+    assert p.setpoint(0.2, 52, 52, 59.5).data[:2] == h("02 00")
+    assert p.setpoint(None, 52, 52, 59.5).data[:2] == h("FF FF")
+    with pytest.raises(ValueError):
+        p.setpoint(-0.1, 52, 52, 59.5)
 
 
 def test_park_golden():

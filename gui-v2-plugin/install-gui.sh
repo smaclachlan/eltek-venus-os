@@ -2,9 +2,12 @@
 # Install the optional gui-v2 pages for dbus-eltek-flatpack2 (Venus OS >= 3.70).
 # Idempotent. ROOT (default empty) is prefixed to absolute paths, for testing.
 #
-# Route 1 (preferred): if `vam` (venus-extension-manager) is on PATH, add and
-# enable the prebuilt EltekVenus.gxa. Route 2 (fallback): the older layout below.
-# Layout of route 2 (as in the gui-v2 plugin wiki):
+# Default route: `vam` (venus-extension-manager) adds and enables the prebuilt
+# EltekVenus.gxa. If vam is not installed the script fails (non-zero) instead of
+# silently using another layout.
+#
+# --legacy-apps-dir (explicit opt-in, for GX images that load plugins from
+# /data/apps instead of vam) uses the older layout, as in the gui-v2 plugin wiki:
 #   /data/apps/available/dbus-eltek-flatpack2/gui-v2/EltekVenus.Flatpack2.json
 #   /data/apps/available/dbus-eltek-flatpack2/gui-v2-source/*.qml
 #   /data/apps/enabled/dbus-eltek-flatpack2 -> ../available/dbus-eltek-flatpack2
@@ -23,21 +26,36 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
 GXA="$SCRIPT_DIR/EltekVenus.gxa"
 APPID=EltekVenus
 
-if command -v vam >/dev/null 2>&1; then
-    if [ -f "$GXA" ]; then
-        # Re-adding an installed app may be refused, so remove first (ignore
-        # "not installed"), then add and enable.
-        vam remove "$APPID" >/dev/null 2>&1 || true
-        vam add "$GXA"
-        vam enable "$APPID"
-        # Drop the fallback layout so the plugin is not offered twice.
-        [ -L "$LINK" ] && rm -f "$LINK"
-        rm -rf "$AVAILABLE"
-        echo "Added and enabled $APPID with vam."
-        echo "Restart the GUI (or reboot the GX), then open Settings -> Devices -> Flatpack2 shelf."
-        exit 0
+LEGACY=0
+case "${1:-}" in
+    "") ;;
+    --legacy-apps-dir) LEGACY=1 ;;
+    *) echo "usage: install-gui.sh [--legacy-apps-dir]" >&2; exit 2 ;;
+esac
+
+if [ "$LEGACY" = 0 ]; then
+    if ! command -v vam >/dev/null 2>&1; then
+        echo "error: 'vam' (venus-extension-manager) was not found on PATH." >&2
+        echo "The GUI pages are installed as an app with vam; install it first, then re-run." >&2
+        echo "Only if your GX loads plugins from /data/apps, re-run with --legacy-apps-dir." >&2
+        exit 1
     fi
-    echo "vam found but $GXA is missing; using the /data/apps layout." >&2
+    if [ ! -f "$GXA" ]; then
+        echo "error: $GXA is missing; is this a complete copy of gui-v2-plugin?" >&2
+        echo "Build it with build-plugin.sh on a workstation and copy it here." >&2
+        exit 1
+    fi
+    # Re-adding an installed app may be refused, so remove first (ignore
+    # "not installed"), then add and enable.
+    vam remove "$APPID" >/dev/null 2>&1 || true
+    vam add "$GXA"
+    vam enable "$APPID"
+    # Drop any legacy layout so the plugin is not offered twice.
+    [ -L "$LINK" ] && rm -f "$LINK"
+    rm -rf "$AVAILABLE"
+    echo "Added and enabled $APPID with vam."
+    echo "Restart the GUI (or reboot the GX), then open Settings -> Devices -> Flatpack2 shelf."
+    exit 0
 fi
 
 if ! ls "$SCRIPT_DIR"/qml/*.qml >/dev/null 2>&1; then

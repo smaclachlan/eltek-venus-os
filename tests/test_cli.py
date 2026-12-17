@@ -159,7 +159,8 @@ def test_service_is_up_parsing():
     down = "/service/x: down 3 seconds, normally up"
     assert cli.service_is_up(lambda a: up)
     assert not cli.service_is_up(lambda a: down)
-    assert not cli.service_is_up(lambda a: "")      # svstat missing
+    assert not cli.service_is_up(lambda a: "")
+    assert not cli.service_is_up(lambda a: None)
     with pytest.raises(cli.CliError, match="second controller") as ei:
         cli.check_service_not_running(False, lambda a: up)
     assert ei.value.code == 2
@@ -317,14 +318,172 @@ def test_set_default_voltage_records_write_in_driver_store(rig, tmp_path):
     store = IdStore(store_path)
     for i, u in enumerate(rig.units, start=1):
         store.set(u.serial, i)
-    cli.set_default_voltage(rig.bus, 51.5, confirmed=True, units_file=store_path,
-                            wall_clock=lambda: 1.8e9)
+    cli.set_default_voltage(rig.bus, 51.5, confirmed=True, units_file=store_path)
     again = IdStore(store_path)
     assert [again.get_default(u.serial) for u in rig.units] == [51.5, 51.5]
-    assert again.write_times == [1.8e9]
+    assert again.lifetime_writes == 1
+
+
+def test_set_default_voltage_readback_skips_the_write_when_already_held(rig, tmp_path):
+    from flatpack2.shelf import IdStore
+    store_path = str(tmp_path / "units.json")
+    for u in rig.units:
+        u.eeprom_default_v = 51.5
+    frame, n = cli.set_default_voltage(rig.bus, 51.5, confirmed=True, readback=True,
+                                       units_file=store_path)
+    assert frame is None and n == 2
+    assert not any("EEPROM default write" in line for line in rig.lines)
+    assert IdStore(store_path).lifetime_writes == 0
+    frame, _ = cli.set_default_voltage(rig.bus, 50.0, confirmed=True, readback=True)
+    assert frame is not None and all(u.eeprom_default_v == 50.0 for u in rig.units)
 
 
 def test_store_write_failure_does_not_fail_command(rig, tmp_path):
     bad = str(tmp_path / "missing-dir" / "units.json")
     frame, n = cli.set_default_voltage(rig.bus, 52.0, confirmed=True, units_file=bad)
     assert n == 2
+
+
+# --- review findings (section 9): fail closed, config ceiling, strict write ------
+
+def test_svstat_missing_fails_closed(capsys):
+    missing = lambda a: None  # noqa: E731
+    with pytest.raises(cli.CliError, match="svstat") as ei:
+        cli.check_service_not_running(False, missing)
+    assert ei.value.code == 2
+    cli.check_service_not_running(True, missing)            # --force
+    assert cli.main(["--interface", "vcan0", "scan"], runner=missing) == 2
+    assert "svstat" in capsys.readouterr().err
+
+
+def test_sniff_does_not_need_svstat(monkeypatch):
+    monkeypatch.setattr(cli, "open_transport", lambda a: (_ for _ in ()).throw(
+        cli.CliError("stop")))
+    assert cli.main(["--interface", "vcan0", "sniff"], runner=lambda a: None) == 1
+
+
+def test_default_runner_returns_none_when_command_cannot_run(monkeypatch):
+    def boom(*a, **k):
+        raise FileNotFoundError("svstat")
+    monkeypatch.setattr(cli.subprocess, "run", boom)
+    assert cli.default_runner(["svstat", "x"]) is None
+
+
+def _fake_root(tmp_path, monkeypatch, default="", local=None):
+    (tmp_path / "config.default.ini").write_text(default)
+    if local is not None:
+        (tmp_path / "config.ini").write_text(local)
+    monkeypatch.setattr(cli, "_ROOT", str(tmp_path))
+
+
+def test_config_max_voltage_layering(tmp_path, monkeypatch):
+    _fake_root(tmp_path, monkeypatch, "[limits]\nmax_voltage_v = 53.5\n")
+    assert cli._config_max_voltage() == 53.5
+    (tmp_path / "config.ini").write_text("[limits]\nmax_voltage_v = 52.0 ; my bank\n")
+    assert cli._config_max_voltage() == 52.0
+    _fake_root(tmp_path, monkeypatch, "")
+    (tmp_path / "config.ini").unlink()
+    assert cli._config_max_voltage() == cli.DEFAULT_MAX_VOLTAGE
+    (tmp_path / "config.ini").write_text("[limits]\nmax_voltage_v = high\n")
+    with pytest.raises(cli.CliError, match="max_voltage_v"):
+        cli._config_max_voltage()
+
+
+def _main_stops_at_transport(monkeypatch):
+    def stop(args):
+        raise cli.CliError("reached transport", 7)
+    monkeypatch.setattr(cli, "open_transport", stop)
+
+
+def test_main_uses_config_ceiling_unless_explicit(tmp_path, monkeypatch, capsys):
+    _fake_root(tmp_path, monkeypatch, "[limits]\nmax_voltage_v = 53.5\n", "[limits]\nmax_voltage_v = 52.5\n")
+    _main_stops_at_transport(monkeypatch)
+    base = ["--interface", "vcan0", "set-default-voltage", "--yes-i-understand"]
+    down = lambda a: ""  # noqa: E731
+    assert cli.main(base[:3] + ["53.0"] + base[3:], runner=down) == 2          # above config
+    assert "max_voltage_v" in capsys.readouterr().err
+    assert cli.main(base[:3] + ["52.5"] + base[3:], runner=down) == 7          # at config
+    assert cli.main(base[:3] + ["54.0"] + base[3:] + ["--max-voltage", "55"], runner=down) == 7
+    assert cli.main(base[:3] + ["57.0"] + base[3:] + ["--max-voltage", "57.7"], runner=down) == 2
+    assert cli.main(base[:3] + ["57.7"] + base[3:] + ["--max-voltage", "57.7"], runner=down) == 2
+    assert cli.main(base[:3] + ["43.5"] + base[3:], runner=down) == 2          # below the 43.7 floor
+    assert cli.main(base[:3] + ["43.7"] + base[3:], runner=down) == 7
+
+
+def test_lowest_voltage_is_43_7():
+    cli.validate_default_voltage(43.7, 53.5)
+    with pytest.raises(cli.CliError, match="outside"):
+        cli.validate_default_voltage(43.69, 53.5)
+    cli.validate_default_voltage(57.6, 57.6)
+    with pytest.raises(cli.CliError):
+        cli.validate_default_voltage(57.6, 58.0)
+
+
+@pytest.mark.parametrize("name", ["can0", "can1", "vcan0", "driver:gs_usb", "slcan0.1", "a_b-c"])
+def test_validate_interface_accepts(name):
+    assert cli.validate_interface(name) == name
+
+
+@pytest.mark.parametrize("name", ["", "-h", "--version", "can0; reboot", "can 0", "can0\n",
+                                  "$(id)", "can0/../x", "driver:gs usb", "a|b"])
+def test_validate_interface_rejects(name):
+    with pytest.raises(cli.CliError) as ei:
+        cli.validate_interface(name)
+    assert ei.value.code == 2
+
+
+def test_main_rejects_bad_interface(capsys, monkeypatch):
+    _main_stops_at_transport(monkeypatch)
+    assert cli.main(["--interface=--help-me", "scan"], runner=lambda a: "") == 2
+    assert cli.main(["--interface", "can0;x", "scan"], runner=lambda a: "") == 2
+    assert "invalid interface" in capsys.readouterr().err
+    assert cli.main(["--interface", "driver:gs_usb", "scan"], runner=lambda a: "") == 7
+
+
+def test_main_validates_interface_from_config(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_config_defaults", lambda: {"interface": "-bad"})
+    assert cli.main(["scan"], runner=lambda a: "") == 2
+    assert "invalid interface" in capsys.readouterr().err
+
+
+def test_write_waits_for_ten_seconds_of_logins(rig):
+    t0 = rig.clock.now
+    sent = []
+    orig = rig.bus.send
+    rig.bus.send = lambda f: (sent.append(f), orig(f))[1]
+    cli.set_default_voltage(rig.bus, 52.0, confirmed=True)
+    write = p.write_default_voltage(52.0)
+    idx = sent.index(write)
+    logins = [f for f in sent[:idx] if p.decode_command(f) is not None
+              and type(p.decode_command(f)).__name__ == "CmdLogin"]
+    # >= 3 refresh rounds for each of the two units before the write
+    assert len(logins) >= 3 * 2
+    assert rig.clock.now - t0 >= cli.MIN_LOGGED_IN_S
+
+
+def test_write_refused_when_unit_drops_out_during_login_phase():
+    r = Rig(2)
+    victim = r.units[1]
+    pump = r.bus.pump
+    state = {"t0": None}
+
+    def pump_and_drop():
+        pump()
+        if state["t0"] is None and victim.logged_in:
+            state["t0"] = r.clock.now
+        if state["t0"] is not None and r.clock.now - state["t0"] > 4.0:
+            victim.go_silent()
+    r.bus.pump = pump_and_drop
+    with pytest.raises(cli.CliError, match="no longer online"):
+        cli.set_default_voltage(r.bus, 52.0, confirmed=True)
+    assert [u.eeprom_default_v for u in r.units] != [52.0, 52.0]
+    assert not any("EEPROM default write" in line for line in r.lines)
+    r.pair.close()
+
+
+def test_precondition_status_must_follow_our_login(rig):
+    ids = cli.allocate_ids(cli.discover(rig.bus, 2.0))
+    # a status seen before the login phase must not count
+    rig.bus.obs.status[99] = object()
+    cli.verify_write_preconditions(rig.bus, ids)
+    assert 99 not in rig.bus.obs.status

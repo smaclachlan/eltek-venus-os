@@ -474,3 +474,12 @@ def test_supervisor_does_not_open_refused_interface():
     sup = SocketCanSupervisor(FakeTransport(), cfg, 125000, 100, True)
     assert sup.recover(0.0) is False
     assert opened == []
+
+
+def test_default_runner_timeout_is_short_and_kills_hung_commands():
+    import time
+    assert t.IP_TIMEOUT_S == 2.0
+    start = time.monotonic()
+    res = t.default_runner(["sleep", "5"], timeout=0.2)
+    assert res.returncode == 127 and "timed out" in res.stderr
+    assert time.monotonic() - start < 2.0

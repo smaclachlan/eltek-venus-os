@@ -66,9 +66,12 @@ def test_non_positive_duration_disabled(dur):
     assert not slot_is_open(ScheduleSlot(7, 0, dur), at(0, 0, 30))
 
 
-def test_bad_start_disabled():
-    assert not slot_is_open(ScheduleSlot(7, -1, H), at(0, 1))
-    assert not slot_is_open(ScheduleSlot(7, 86400, H), at(0, 1))
+def test_start_taken_modulo_24h_like_victron():
+    # schedule.py: Start % 86400, so 25 h means 01:00 and -1 h means 23:00.
+    assert slot_is_open(ScheduleSlot(7, 25 * H, H), at(0, 1, 30))
+    assert not slot_is_open(ScheduleSlot(7, 25 * H, H), at(0, 2, 30))
+    assert slot_is_open(ScheduleSlot(7, -H, 2 * H), at(0, 23, 30))
+    assert next_change([ScheduleSlot(7, 25 * H, H)], at(0, 0)) == at(0, 1)
 
 
 def test_boundaries_start_inclusive_end_exclusive():
@@ -164,9 +167,12 @@ def test_next_change_horizon():
 
 # ---------------------------------------------------------------- controller
 
-def ctl(slots=None, **cfg):
+DEFAULT_SLOTS = (ScheduleSlot(7, 2 * H, 6 * H),)
+
+
+def ctl(slots=DEFAULT_SLOTS, **cfg):
     c = WindowController(WindowConfig(**cfg))
-    c.set_schedule(slots if slots is not None else [ScheduleSlot(7, 2 * H, 6 * H)])
+    c.set_schedule(None if slots is None else list(slots))
     return c
 
 
@@ -229,37 +235,43 @@ def test_set_override_auto_clears_expiry_and_validates():
         c.set_override(3, None)
 
 
-def test_soc_target():
-    c = ctl()
-    c.set_scheduled_charge(0)
-    s = c.evaluate(OPEN_T)
-    assert (s.open, s.reason) == (False, "soc_target")
-    c.set_scheduled_charge(1)
-    assert c.evaluate(OPEN_T).open
-    c.set_scheduled_charge(None)
-    assert c.evaluate(OPEN_T).open
-    # outside the window ScheduledCharge==0 is just schedule_closed
-    c.set_scheduled_charge(0)
-    assert c.evaluate(CLOSED_T).reason == "schedule_closed"
+def test_schedule_unknown_parks_and_is_the_initial_state():
+    fresh = WindowController(WindowConfig(no_schedule_policy="on"))
+    s = fresh.evaluate(OPEN_T)
+    assert (s.open, s.reason, s.next_change) == (False, "schedule_unavailable", None)
+    c = ctl(None, no_schedule_policy="on")           # even with policy 'on'
+    assert c.evaluate(OPEN_T).reason == "schedule_unavailable"
+    c.set_schedule([])                               # now known and empty
+    assert c.evaluate(OPEN_T).reason == "no_schedule"
+    c.set_schedule(None)                             # lost again (restart)
+    assert not c.evaluate(OPEN_T).open
 
 
-def test_soc_target_ignored_when_disabled_and_by_override():
-    c = ctl(respect_ess_soc_target=False)
-    c.set_scheduled_charge(0)
-    assert c.evaluate(OPEN_T).reason == "schedule_open"
-    c2 = ctl()
-    c2.set_scheduled_charge(0)
-    c2.set_override(1, None)
-    assert c2.evaluate(OPEN_T).reason == "override_on"
+def test_override_and_mode_beat_unknown_schedule():
+    c = ctl(None)
+    c.set_override(1, None)
+    s = c.evaluate(CLOSED_T)
+    assert (s.open, s.reason) == (True, "override_on")
+    c.set_override(0, None)
+    c.set_mode_on(False)
+    assert c.evaluate(CLOSED_T).reason == "mode_off"
+
+
+def test_soc_target_feature_is_gone():
+    assert not hasattr(WindowController(), "set_scheduled_charge")
+    assert not hasattr(w, "REASON_SOC_TARGET")
+    with pytest.raises(TypeError):
+        WindowConfig(respect_ess_soc_target=True)
 
 
 @pytest.mark.parametrize("slots", [[], [ScheduleSlot(-1, 0, H)], [ScheduleSlot(7, 0, 0)],
                                    [ScheduleSlot(11, 0, H)]])
 def test_no_schedule_policy(slots):
-    on = ctl(slots)
+    on = ctl(slots, no_schedule_policy="on")
     s = on.evaluate(CLOSED_T)
     assert (s.open, s.reason, s.next_change) == (True, "no_schedule", None)
-    off = ctl(slots, no_schedule_policy="off")
+    off = ctl(slots)                                  # default policy is 'off'
+    assert WindowConfig().no_schedule_policy == "off"
     s = off.evaluate(CLOSED_T)
     assert (s.open, s.reason) == (False, "no_schedule")
     off.set_override(1, None)

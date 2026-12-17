@@ -7,7 +7,9 @@ flatpack2/driver.py (orchestration) and flatpack2/dbusservice.py (D-Bus glue).
 import argparse
 import logging
 import os
+import signal
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,6 +49,95 @@ ERROR_SLEEP_S = 60
 
 TICK_MS = 100
 SIM_TICK_MS = 10
+
+
+class IoWatch:
+    """The GLib I/O watch on the CAN socket.
+
+    ``add(fd, callback) -> id`` and ``remove(id)`` are GLib's ``io_add_watch`` and
+    ``source_remove`` (injected so this can be tested without GLib). ``attach``
+    always removes any existing watch first and adds a fresh one: after a
+    transport reopen the file descriptor is a new one, and a stale watch on a
+    closed descriptor would spin the mainloop. ``detach`` is safe to call from
+    inside the callback (the source is then dropped when the callback returns).
+    """
+
+    def __init__(self, add, remove, fileno, handler):
+        self._add = add
+        self._remove = remove
+        self._fileno = fileno
+        self._handler = handler        # () -> bool: keep the watch?
+        self._id = None
+        self._in_callback = False
+        self._drop_current = False
+
+    @property
+    def attached(self):
+        return self._id is not None
+
+    def _dispatch(self, fd, condition):
+        self._in_callback = True
+        self._drop_current = False
+        try:
+            keep = bool(self._handler())
+        finally:
+            self._in_callback = False
+        if not keep or self._drop_current:
+            if not self._drop_current:
+                self._id = None
+            return False
+        return True
+
+    def attach(self):
+        self.detach()
+        self._id = self._add(self._fileno(), self._dispatch)
+
+    def detach(self):
+        if self._id is None:
+            return
+        source, self._id = self._id, None
+        if self._in_callback:
+            self._drop_current = True   # the running callback returns False
+        else:
+            self._remove(source)
+
+
+def make_thread_executor(idle_add, thread_factory=threading.Thread):
+    """Driver executor: run ``work()`` in a worker thread, then ``done(result)``
+    on the mainloop via ``idle_add`` (GLib.idle_add). A worker error reports
+    ``False``. One recovery runs at a time (the Driver guarantees it)."""
+    def once(done, result):
+        try:
+            done(result)
+        except Exception:
+            log.exception("link recovery hand-back failed")
+        return False                      # run once
+
+    def executor(work, done):
+        def target():
+            try:
+                result = work()
+            except Exception:
+                log.exception("link recovery worker failed")
+                result = False
+            idle_add(once, done, result)
+
+        thread_factory(target=target, name="link-recovery", daemon=True).start()
+    return executor
+
+
+def make_signal_handler(mainloop, flush, name="signal"):
+    """SIGTERM/SIGINT: flush the persisted settings and stop the mainloop; main()
+    then closes the transport and returns 0. Returns False (GLib.SOURCE_REMOVE)."""
+    def handler(*_args):
+        log.info("%s received: shutting down", name)
+        try:
+            flush()
+        except Exception:
+            log.exception("flushing settings failed")
+        mainloop.quit()
+        return False
+    return handler
 
 
 def fail_slowly(sleep=None):
@@ -141,42 +232,51 @@ def main(argv=None, sleep=None):
             log.warning("no localsettings service: using in-memory settings (simulate)")
             settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
-    # EEPROM write count survives restarts (budget/wear visibility).
-    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file),
-                         initial_eeprom_writes=service.initial_eeprom_writes)
+    # EEPROM write count survives restarts (wear visibility).
+    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file, legacy_path=cfg.legacy_units_file))
+    # The EEPROM wear history also lives in localsettings: the effective lifetime
+    # count is the max of the unit store's and this one, so losing either file
+    # never resets it.
+    shelf.set_external_lifetime_writes(service.initial_eeprom_writes)
 
-    watch = {"id": None}
+    def on_readable():
+        return exit_on_error(driver.on_readable, clock())
 
-    def on_readable(fd, condition):
-        ok = exit_on_error(driver.on_readable, clock())
-        if not ok:
-            watch["id"] = None
-        return bool(ok)
+    watch = IoWatch(lambda fd, cb: GLib.io_add_watch(fd, GLib.IO_IN, cb), GLib.source_remove,
+                    lambda: transport.fileno(), on_readable)
 
-    def ensure_watch():
-        if watch["id"] is None and driver.link_ok:
-            watch["id"] = GLib.io_add_watch(transport.fileno(), GLib.IO_IN, on_readable)
+    def reattach_watch():
+        # Always remove and re-add after a reopen (new descriptor).
+        if driver.link_ok:
+            watch.attach()
 
     driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
-                    on_reopen=ensure_watch, window=WindowController(cfg.window),
+                    on_reopen=reattach_watch, window=WindowController(cfg.window),
                     failsafe_v=cfg.failsafe_voltage,
-                    on_override_reverted=service.clear_override)
+                    on_override_reverted=service.clear_override,
+                    executor=make_thread_executor(GLib.idle_add),
+                    on_link_down=watch.detach)
     service.bind(driver)          # restores the persisted override; routes new writes
     if sim_slot is not None:
         driver.set_schedule([sim_slot])
         log.info("simulated charge window: %s", args.sim_schedule)
     else:
-        # ESS schedule + /Control/ScheduledCharge from localsettings / systemcalc.
-        # Absent services read as an empty schedule (-> no_schedule_policy).
+        # ESS schedule from localsettings. Absent or unreadable settings report
+        # None: the window parks (schedule_unavailable) until they appear.
         ess_monitor = EssScheduleMonitor(  # noqa: F841  (kept alive for its callbacks)
-            driver.set_schedule, driver.set_scheduled_charge)
+            driver.set_schedule)
 
     if supervisor is not None:
         driver.link_ok = supervisor.recover(clock())
         if not driver.link_ok:
             log.warning("CAN interface not available yet; will keep retrying")
-    ensure_watch()
+    reattach_watch()
+
+    # SIGTERM (daemontools svc -d/-t) and SIGINT: flush settings, stop cleanly.
+    for signum, signame in ((signal.SIGTERM, "SIGTERM"), (signal.SIGINT, "SIGINT")):
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum,
+                             make_signal_handler(mainloop, service.flush_settings, signame))
 
     def tick():
         exit_on_error(driver.tick, clock())
@@ -195,6 +295,7 @@ def main(argv=None, sleep=None):
     finally:
         service.flush_settings()
         transport.close()
+    log.info("stopped")
     return 0
 
 
