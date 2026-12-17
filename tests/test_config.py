@@ -170,3 +170,31 @@ def test_user_config_next_to_default_is_picked_up(tmp_path):
 def test_replace_interface():
     cfg = config.replace_interface(load_defaults(), "vcan0")
     assert cfg.can.interface == "vcan0"
+
+
+@pytest.mark.parametrize("text, msg", [
+    ("[timing]\nlogin_refresh_s = 9\n", "login_refresh_s.*too long"),
+    ("[timing]\nlogin_refresh_s = 13\n", "login_refresh_s.*too long"),
+    ("[timing]\npark_keepalive_s = 5\n", "park_keepalive_s.*too long"),
+    ("[timing]\npark_keepalive_s = 4.6\n", "park_keepalive_s.*too long"),
+])
+def test_lapsing_keepalive_timings_rejected(tmp_path, text, msg):
+    with pytest.raises(config.ConfigError, match=msg):
+        load_with(tmp_path, text)
+
+
+def test_marginal_keepalive_timings_warn(tmp_path, caplog):
+    cfg = load_with(tmp_path, "[timing]\nlogin_refresh_s = 7\npark_keepalive_s = 4.2\n")
+    assert cfg.shelf.login_refresh_s == 7 and cfg.shelf.park_keepalive_s == 4.2
+    text = caplog.text
+    assert "login_refresh_s = 7" in text and "park_keepalive_s = 4.2" in text
+
+
+def test_limit_timings_accepted_without_warning(tmp_path, caplog):
+    load_with(tmp_path, "[timing]\nlogin_refresh_s = 6\npark_keepalive_s = 4.0\n")
+    assert "little margin" not in caplog.text
+
+
+def test_login_valid_below_shortest_expiry():
+    from flatpack2.shelf import LOGIN_EXPIRY_MIN_S, ShelfConfig
+    assert ShelfConfig().login_valid_s < LOGIN_EXPIRY_MIN_S

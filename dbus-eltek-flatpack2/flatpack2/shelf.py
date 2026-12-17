@@ -35,11 +35,27 @@ STATE_SEVERITY = {
 }
 
 
+#: Observed rectifier behaviour these timings must respect (docs/PROTOCOL.md,
+#: upstream bench data). A login lapses ~12.8-15 s after the last addressed
+#: frame; a parked unit resumes ~5 s after the last park keepalive. If either
+#: refresh runs late, the unit silently falls back (to its EEPROM default, or
+#: back to charging). config.py enforces the hard limits below.
+LOGIN_EXPIRY_MIN_S = 12.8
+PARK_RESUME_MIN_S = 5.0
+LOGIN_REFRESH_MAX_S = 8.0        # hard limit: leaves >4 s margin to expiry
+LOGIN_REFRESH_WARN_S = 6.0
+PARK_KEEPALIVE_MAX_S = 4.5       # hard limit: 0.5 s margin to resume
+PARK_KEEPALIVE_WARN_S = 4.0
+
+
 @dataclass
 class ShelfConfig:
+    # Must stay well below LOGIN_EXPIRY_MIN_S (see above); validated in config.py.
     login_refresh_s: float = 5.0
     login_seen_window_s: float = 60.0   # stop logging in units silent for longer
-    login_valid_s: float = 15.0         # a login is assumed to lapse after this
+    # Conservative: below the shortest observed expiry, so we never believe a
+    # unit is logged in after it has actually lapsed.
+    login_valid_s: float = 12.0
     enum_interval_s: float = 30.0
     enum_startup_count: int = 3
     enum_startup_spacing_s: float = 0.5
@@ -59,6 +75,7 @@ class ShelfConfig:
     default_write_min_interval_s: float = 10.0
     # phase 2 (ARCHITECTURE 7.3)
     park_voltage_v: float = 45.6
+    # Must stay below PARK_RESUME_MIN_S (see above); validated in config.py.
     park_keepalive_s: float = 3.5
     release_repeats: int = 3
     release_spacing_s: float = 1.0

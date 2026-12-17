@@ -242,6 +242,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     for name in ("park_keepalive_s", "release_spacing_s"):
         if getattr(shelf, name) <= 0:
             raise ConfigError(f"[timing] {name} must be > 0")
+    _check_keepalive_timing(shelf)
     if shelf.release_repeats < 1:
         raise ConfigError("[timing] release_repeats must be >= 1")
     if shelf.default_write_min_interval_s < 0:
@@ -287,3 +288,40 @@ def replace_interface(cfg: Config, interface: str) -> Config:
     if not interface:
         raise ConfigError("--interface must not be empty")
     return replace(cfg, can=replace(cfg.can, interface=interface))
+
+
+def _check_keepalive_timing(shelf: ShelfConfig) -> None:
+    """Refuse timings that would let a login or a park lapse on the rectifier.
+
+    A late login refresh makes the unit fall back to its EEPROM default; a late
+    park keepalive makes a parked unit resume charging. Both happen silently,
+    so they are hard errors, not warnings. Values close to the limit warn.
+    """
+    from .shelf import (
+        LOGIN_EXPIRY_MIN_S,
+        LOGIN_REFRESH_MAX_S,
+        LOGIN_REFRESH_WARN_S,
+        PARK_KEEPALIVE_MAX_S,
+        PARK_KEEPALIVE_WARN_S,
+        PARK_RESUME_MIN_S,
+    )
+    if shelf.login_refresh_s > LOGIN_REFRESH_MAX_S:
+        raise ConfigError(
+            f"[timing] login_refresh_s = {shelf.login_refresh_s} is too long: rectifiers "
+            f"drop their login ~{LOGIN_EXPIRY_MIN_S} s after the last frame and fall back "
+            f"to their EEPROM default. Use <= {LOGIN_REFRESH_MAX_S} (default 5.0).")
+    if shelf.login_refresh_s > LOGIN_REFRESH_WARN_S:
+        log.warning("[timing] login_refresh_s = %s leaves little margin to the ~%s s "
+                    "login expiry; 5.0 is recommended", shelf.login_refresh_s,
+                    LOGIN_EXPIRY_MIN_S)
+    if shelf.park_keepalive_s > PARK_KEEPALIVE_MAX_S:
+        raise ConfigError(
+            f"[timing] park_keepalive_s = {shelf.park_keepalive_s} is too long: a parked "
+            f"rectifier resumes ~{PARK_RESUME_MIN_S} s after the last keepalive. "
+            f"Use <= {PARK_KEEPALIVE_MAX_S} (default 3.5).")
+    if shelf.park_keepalive_s > PARK_KEEPALIVE_WARN_S:
+        log.warning("[timing] park_keepalive_s = %s leaves little margin to the ~%s s "
+                    "park resume; 3.5 is recommended", shelf.park_keepalive_s,
+                    PARK_RESUME_MIN_S)
+    if shelf.login_valid_s >= LOGIN_EXPIRY_MIN_S:
+        raise ConfigError(f"login_valid_s must be < {LOGIN_EXPIRY_MIN_S}")
