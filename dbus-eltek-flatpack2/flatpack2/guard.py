@@ -3,12 +3,12 @@
 Only the control core (frame handling, policy, shelf tick) may take the process
 down. Everything around it (publishing to D-Bus, velib/ESS callbacks) must not:
 a failure there is logged, rate-limited, and the control loop carries on. See
-docs/ARCHITECTURE.md section 9 (Robustness).
+docs/ARCHITECTURE.md section 7.
 """
 import functools
 import logging
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Tuple
 
 #: Default minimum spacing of repeated error logs of the same kind.
 LOG_INTERVAL_S = 60.0
@@ -56,13 +56,3 @@ def guarded(logger: RateLimitedLog, what: str, default: Any = None,
                 return default
         return wrapper
     return deco
-
-
-def call_guarded(logger: RateLimitedLog, what: str, fn: Callable[..., Any],
-                 *args: Any, default: Optional[Any] = None) -> Any:
-    """Call ``fn(*args)``; on exception log (rate-limited) and return ``default``."""
-    try:
-        return fn(*args)
-    except Exception:
-        logger.error(what, "%s failed", what)
-        return default

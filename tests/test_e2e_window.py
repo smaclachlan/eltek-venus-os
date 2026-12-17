@@ -10,10 +10,11 @@ from datetime import datetime, timedelta
 import pytest
 from flatpack2.control import ControlPolicy, Limits
 from flatpack2.driver import Driver
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
-from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
+from flatpack2.window import ScheduleSlot, WindowController
 
 START = datetime(2026, 12, 17, 20, 0)          # evening, window closed
 OPEN_H, CLOSE_H = 1, 7                         # 01:00 .. 07:00 daily
@@ -23,17 +24,17 @@ STARTUP_GRACE_S = 60.0
 
 
 class DayRig:
-    def __init__(self, n_units=2, failsafe_v=43.7, start=START, dvcc=(53.0, 30.0)):
+    def __init__(self, n_units=2, failsafe_v=43.7, start=START, dvcc=(53.0, 30.0),
+                 park_on_zero=False):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
-        self.policy = ControlPolicy(Limits())
-        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory())
+        self.policy = ControlPolicy(Limits(park_on_zero_current=park_on_zero))
+        self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
-            window=WindowController(WindowConfig()), wall_clock=lambda: self.wall,
-            failsafe_v=failsafe_v)
+            window=WindowController(), wall_clock=lambda: self.wall)
         self.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
         self.now = 0.0
         self.wall = start
@@ -102,18 +103,18 @@ def test_daily_window_cycle_makes_no_eeprom_writes(rig):
     rig.run_until(START + timedelta(minutes=5))        # startup: closed, fail-safe written
     assert all(u.parked for u in rig.units)
     assert all(u.eeprom_default_v == pytest.approx(43.7) for u in rig.units)
-    base = rig.shelf.snapshot(rig.now).eeprom_writes
+    base = rig.shelf.snapshot(rig.now).lifetime_writes
     assert base == 1                                   # the commissioning write
 
     rig.run_until(datetime(2026, 12, 18, 3, 0))        # inside the window
     snap = rig.shelf.snapshot(rig.now)
     assert not any(u.parked for u in rig.units)
-    assert snap.total_current_a > 10.0 and snap.eeprom_writes == base
+    assert snap.total_current_a > 10.0 and snap.lifetime_writes == base
 
     rig.run_until(START + timedelta(days=3))           # three more full daily cycles
     snap = rig.shelf.snapshot(rig.now)
-    assert snap.eeprom_writes == base                  # ZERO writes across the window cycles
-    assert not snap.eeprom_budget_exceeded
+    assert snap.lifetime_writes == base                  # ZERO writes across the window cycles
+    assert not snap.write_blocked
     assert not rig.violations, rig.violations[:3]
     assert rig.charging_seen and max(rig.charging_seen) > 10.0
     assert all(u.parked for u in rig.units)
@@ -152,7 +153,7 @@ def test_schedule_unavailable_mid_window_parks_and_an_override_unparks_it():
     rig = DayRig(start=IN_WINDOW_START)
     rig.run_until(IN_WINDOW_START + timedelta(minutes=3))
     assert _charging(rig) and not any(u.parked for u in rig.units)
-    writes = rig.shelf.snapshot(rig.now).eeprom_writes
+    writes = rig.shelf.snapshot(rig.now).lifetime_writes
 
     rig.driver.set_schedule(None)                  # localsettings restarted / unreadable
     rig.run_until(rig.wall + timedelta(seconds=15))
@@ -171,7 +172,7 @@ def test_schedule_unavailable_mid_window_parks_and_an_override_unparks_it():
     rig.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
     rig.run_until(rig.wall + timedelta(seconds=20))     # schedule is back: open window
     assert _charging(rig) and rig.driver.decision.source == "dvcc"
-    assert rig.shelf.snapshot(rig.now).eeprom_writes == writes      # never an EEPROM write
+    assert rig.shelf.snapshot(rig.now).lifetime_writes == writes      # never an EEPROM write
     rig.pair.close()
 
 
@@ -186,13 +187,14 @@ def test_override_off_and_no_schedule_default_park_inside_open_hours():
     rig.pair.close()
 
 
-def test_startup_with_no_dvcc_parks_then_dvcc_unparks():
+def test_no_dvcc_parks_until_the_link_comes_up():
     rig = DayRig(start=IN_WINDOW_START, dvcc=None)      # window open, DVCC silent
     rig.run_until(IN_WINDOW_START + timedelta(seconds=40))
-    assert rig.driver.decision.source == "zero_current" and rig.driver.decision.park
+    assert rig.driver.decision.source == "startup" and rig.driver.decision.park
     assert all(u.parked for u in rig.units)
     assert not _charging(rig)
-    assert "startup" in rig.sources                      # the first 10 s were the grace
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=70))    # grace over: the fault shows
+    assert rig.driver.decision.source == "dvcc_lost" and rig.driver.decision.error_code != 0
     rig.dvcc = (53.0, 30.0)                              # the BMS link comes up
     rig.run_until(rig.wall + timedelta(seconds=20))
     assert rig.driver.decision.source == "dvcc" and _charging(rig)
@@ -200,8 +202,23 @@ def test_startup_with_no_dvcc_parks_then_dvcc_unparks():
     rig.pair.close()
 
 
-def test_zero_current_hysteresis_does_not_flap_end_to_end():
+def test_bms_limit_of_zero_keeps_the_rectifiers_in_regulation_by_default():
     rig = DayRig(start=IN_WINDOW_START, dvcc=(53.0, 30.0))
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=30))
+    rig.dvcc = (53.0, 0.0)                               # Pylontech: full / balancing
+    rig.run_until(rig.wall + timedelta(minutes=3))
+    assert rig.driver.decision.source == "dvcc" and not rig.driver.decision.park
+    assert not any(u.parked for u in rig.units)
+    assert all(u.limit_a == pytest.approx(0.1) and u.target_v == pytest.approx(53.0)
+               for u in rig.units)                       # the protocol's 0.1 A floor
+    rig.dvcc = (53.0, 20.0)
+    rig.run_until(rig.wall + timedelta(seconds=15))
+    assert _charging(rig)
+    rig.pair.close()
+
+
+def test_zero_current_hysteresis_does_not_flap_end_to_end():
+    rig = DayRig(start=IN_WINDOW_START, dvcc=(53.0, 30.0), park_on_zero=True)
     rig.run_until(IN_WINDOW_START + timedelta(seconds=30))
     assert _charging(rig)
     start = len(rig.sources)

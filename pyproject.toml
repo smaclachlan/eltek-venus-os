@@ -9,7 +9,7 @@ extend-exclude = ["ext"]
 
 [tool.ruff.lint]
 # Explicit rule set so results don't depend on any user-level ruff config.
-# py38 target: typing.Optional/List/Dict are required (ARCHITECTURE D5).
+# py38 target: typing.Optional/List/Dict are required (the GX image runs Python 3.8).
 select = ["E", "F", "W", "B", "I", "UP"]
 ignore = ["UP006", "UP007", "UP035", "UP045"]
 

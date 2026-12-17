@@ -192,14 +192,27 @@ def test_shipped_gxa_and_json_target_generic_alternator():
     pids = {i["productId"] for i in data["integrations"] if "productId" in i}
     assert pids == {"0xB091"}
     with zipfile.ZipFile(os.path.join(SRC, "EltekVenus.gxa")) as z:
-        assert json.loads(z.read("gxapp.json"))["Version"] == "0.3.0"
+        assert json.loads(z.read("gxapp.json"))["Version"] == "0.4.0"
 
 
-def test_qml_gates_on_process_name_and_has_verified_row():
+def test_qml_gates_on_process_name():
     over = open(os.path.join(SRC, "qml", "PageFlatpack2Overview.qml")).read()
     units = open(os.path.join(SRC, "qml", "PageFlatpack2Units.qml")).read()
     for text in (over, units):
         assert "/Mgmt/ProcessName" in text and '"dbus-eltek-flatpack2"' in text
-    assert "/Control/FailsafeVerified" in over and "unverified" in over
+    for path in ("/Control/EepromBlocked", "/Control/StoreHealthy", "/Control/FailsafeVoltage"):
+        assert path in over
+    for gone in ("EepromBudgetExceeded", "FailsafeMode"):
+        assert gone not in over
     assert "PluginAccessLevel.User" not in over and "PluginAccessLevel.Installer" in over
     assert "soc_target" not in over
+
+
+def test_qml_labels_match_the_driver_strings():
+    import re
+
+    from flatpack2 import control, window
+    over = open(os.path.join(SRC, "qml", "PageFlatpack2Overview.qml")).read()
+    names = {v for mod in (control, window) for k, v in vars(mod).items()
+             if k.startswith(("SOURCE_", "REASON_"))}
+    assert set(re.findall(r'case "(\w+)":', over)) == names

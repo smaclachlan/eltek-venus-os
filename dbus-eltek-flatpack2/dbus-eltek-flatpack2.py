@@ -27,18 +27,14 @@ from flatpack2.dbusservice import (  # noqa: E402
     FlatpackDbusService,
     MemorySettings,
     parse_sim_schedule,
-    with_resolved_interface,
+    settings_table,
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
-from flatpack2.shelf import IdStore, ShelfManager  # noqa: E402
+from flatpack2.link import LinkConfigurator, resolve_interface  # noqa: E402
+from flatpack2.shelf import ShelfManager  # noqa: E402
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units  # noqa: E402
-from flatpack2.transport import (  # noqa: E402
-    LinkConfigurator,
-    LoopbackPair,
-    SocketCanTransport,
-    TransportError,
-    resolve_interface,
-)
+from flatpack2.store import DEFAULT_STORE_PATH, UnitStore  # noqa: E402
+from flatpack2.transport import LoopbackPair, SocketCanTransport, TransportError  # noqa: E402
 from flatpack2.window import WindowController  # noqa: E402
 
 log = logging.getLogger("dbus-eltek-flatpack2")
@@ -140,6 +136,22 @@ def make_signal_handler(mainloop, flush, name="signal"):
     return handler
 
 
+def make_store(simulate):
+    """The unit store: in memory when simulating, so a simulation never touches
+    (or counts EEPROM writes into) the real /data file."""
+    return UnitStore() if simulate else UnitStore(DEFAULT_STORE_PATH)
+
+
+def shutdown(flush, close):
+    """Final cleanup: flush settings, close the transport. Never raises, so a
+    localsettings that has gone away cannot turn a clean stop into a traceback."""
+    for what, step in (("flushing settings", flush), ("closing the transport", close)):
+        try:
+            step()
+        except Exception:
+            log.exception("%s failed", what)
+
+
 def fail_slowly(sleep=None):
     """Exit status 2 after ERROR_SLEEP_S, for errors only an edit can fix."""
     (sleep or time.sleep)(ERROR_SLEEP_S)
@@ -176,7 +188,8 @@ def main(argv=None, sleep=None):
     try:
         # --interface / --simulate supply the interface themselves.
         cfg = config_mod.load(args.config,
-                              require_interface=not (args.interface or args.simulate))
+                              require_interface=not (args.interface or args.simulate),
+                              require_current=not args.simulate)
         if args.interface:
             cfg = config_mod.replace_interface(cfg, args.interface)
     except config_mod.InterfaceNotSetError as exc:
@@ -207,37 +220,25 @@ def main(argv=None, sleep=None):
         transport.open()
         pair.simulator.open()
         sim = SimulatedShelf(pair.simulator, make_units(args.simulate), BatteryModel())
-        cfg = with_resolved_interface(cfg, "sim")
+        cfg = config_mod.replace_interface(cfg, "sim")
     else:
         try:
-            ifname = resolve_interface(cfg.can.interface)
+            ifname = resolve_interface(cfg.interface)
         except (TransportError, ValueError, OSError) as exc:
             log.error("cannot resolve CAN interface: %s", exc)
             return fail_slowly(sleep)
-        cfg = with_resolved_interface(cfg, ifname)
+        cfg = config_mod.replace_interface(cfg, ifname)
         # Link configuration is done by the supervisor (rate-limited, re-done on link loss).
-        transport = SocketCanTransport(ifname, bitrate=cfg.can.bitrate, configure_link=False)
-        configurator = LinkConfigurator(force_reconfigure=cfg.can.force_reconfigure)
-        supervisor = SocketCanSupervisor(transport, configurator, cfg.can.bitrate,
-                                         cfg.can.restart_ms, cfg.can.configure_link)
+        transport = SocketCanTransport(ifname)
+        supervisor = SocketCanSupervisor(transport, LinkConfigurator(), config_mod.BITRATE,
+                                         config_mod.RESTART_MS)
 
     policy = ControlPolicy(cfg.limits)
 
-    settings = None
-    if args.simulate:
-        # same bus selection as VeDbusService
-        bus = dbus.SessionBus() if "DBUS_SESSION_BUS_ADDRESS" in os.environ \
-            else dbus.SystemBus()
-        if "com.victronenergy.settings" not in bus.list_names():
-            log.warning("no localsettings service: using in-memory settings (simulate)")
-            settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
+    # A simulation keeps its settings in memory too, never in localsettings.
+    settings = MemorySettings(settings_table(cfg)) if args.simulate else None
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
-    # EEPROM write count survives restarts (wear visibility).
-    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file, legacy_path=cfg.legacy_units_file))
-    # The EEPROM wear history also lives in localsettings: the effective lifetime
-    # count is the max of the unit store's and this one, so losing either file
-    # never resets it.
-    shelf.set_external_lifetime_writes(service.initial_eeprom_writes)
+    shelf = ShelfManager(cfg.shelf, make_store(args.simulate))
 
     def on_readable():
         return exit_on_error(driver.on_readable, clock())
@@ -250,14 +251,13 @@ def main(argv=None, sleep=None):
         if driver.link_ok:
             watch.attach()
 
-    driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
+    driver = Driver(transport, shelf, policy, service.publish, WindowController(),
+                    supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
-                    on_reopen=reattach_watch, window=WindowController(cfg.window),
-                    failsafe_v=cfg.failsafe_voltage,
-                    on_override_reverted=service.clear_override,
+                    on_reopen=reattach_watch,
                     executor=make_thread_executor(GLib.idle_add),
                     on_link_down=watch.detach)
-    service.bind(driver)          # restores the persisted override; routes new writes
+    service.bind(driver)          # routes override writes to the driver
     if sim_slot is not None:
         driver.set_schedule([sim_slot])
         log.info("simulated charge window: %s", args.sim_schedule)
@@ -289,12 +289,11 @@ def main(argv=None, sleep=None):
             return True
         GLib.timeout_add(SIM_TICK_MS, sim_tick)
 
-    log.info("started (%s)", "simulation" if sim else cfg.can.interface)
+    log.info("started (%s)", "simulation" if sim else cfg.interface)
     try:
         mainloop.run()
     finally:
-        service.flush_settings()
-        transport.close()
+        shutdown(service.flush_settings, transport.close)
     log.info("stopped")
     return 0
 

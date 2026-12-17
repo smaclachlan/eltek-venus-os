@@ -3,10 +3,11 @@ from datetime import datetime, timedelta
 import pytest
 from flatpack2.control import ControlPolicy, Limits
 from flatpack2.driver import Driver, LinkSupervisor
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair, TransportError
-from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
+from flatpack2.window import ScheduleSlot, WindowController
 
 
 class FakeSupervisor(LinkSupervisor):
@@ -14,16 +15,18 @@ class FakeSupervisor(LinkSupervisor):
         self.up = True
         self.recovers = 0
         self.recover_ok = True
+        self.reopens = 0
 
     def is_up(self):
         return self.up
 
     def prepare(self, now):
         self.recovers += 1
+        self.up = self.recover_ok        # bringing the interface up works, or it stays down
         return self.recover_ok
 
     def reopen(self):
-        self.up = True
+        self.reopens += 1
         return True
 
 
@@ -34,10 +37,12 @@ class Rig:
         self.published = []
         self.policy = ControlPolicy(Limits())
         self.reopened = 0
+        window = WindowController()
+        window.set_override(1)                   # always open: these tests are about the link
         self.driver = Driver(
-            self.pair.driver, ShelfManager(ShelfConfig(default_voltage_v=52.0),
-                                           IdStore.in_memory()),
-            self.policy, lambda s, d, n, w: self.published.append((n, s, d)),
+            self.pair.driver, ShelfManager(ShelfConfig(failsafe_v=52.0),
+                                           UnitStore()),
+            self.policy, lambda s, d, n, w: self.published.append((n, s, d)), window,
             supervisor=supervisor, on_reopen=self._reopened)
         self.now = 0.0
         self._next_tick = 0.0
@@ -134,10 +139,10 @@ def test_mode_off_providers_are_honoured():
     rig = Rig()
     rig.driver.mode_on = lambda: False
     rig.run(2.0)
-    assert rig.published[-1][2].source == "off"
+    assert rig.published[-1][2].source == "mode_off"
 
 
-# --- phase 2: charge window ---------------------------------------------------
+# --- charge window ---------------------------------------------------
 
 NOON = datetime(2026, 12, 17, 12, 0)
 IN_WINDOW = datetime(2026, 12, 18, 2, 0)
@@ -146,31 +151,26 @@ FAILSAFE_V = 43.7
 
 
 class WindowRig:
-    def __init__(self, wall=NOON, budget=2, window_cfg=None, n_units=1, schedule=(SLOT,),
+    def __init__(self, wall=NOON, n_units=1, schedule=(SLOT,),
                  failsafe_v=FAILSAFE_V):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
         self.sim = SimulatedShelf(self.pair.simulator, self.units,
                                   BatteryModel(ocv=51.0, r_int=0.01))
         self.published = []
-        self.reverted = 0
         self.wall = wall
         self.mode = True
         self.policy = ControlPolicy(Limits())
         self.shelf = ShelfManager(
-            ShelfConfig(eeprom_lifetime_cap=budget), IdStore.in_memory())
+            ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),
-            mode_on=lambda: self.mode, window=WindowController(window_cfg or WindowConfig()),
-            wall_clock=lambda: self.wall, failsafe_v=failsafe_v,
-            on_override_reverted=self._reverted)
+            mode_on=lambda: self.mode, window=WindowController(),
+            wall_clock=lambda: self.wall)
         self.driver.set_schedule(list(schedule))
         self.now = 0.0
         self._next_tick = 0.0
-
-    def _reverted(self):
-        self.reverted += 1
 
     def run(self, seconds):
         end = self.now + seconds
@@ -195,7 +195,7 @@ def test_window_parks_and_releases_with_no_eeprom_writes_after_commissioning():
     assert all(u.parked for u in r.units)
     assert r.units[0].eeprom_default_v == pytest.approx(FAILSAFE_V)
     assert r.snap.total_current_a == pytest.approx(0.0, abs=0.2)
-    assert r.snap.eeprom_writes == 1              # the one fail-safe write
+    assert r.snap.lifetime_writes == 1              # the one fail-safe write
 
     r.wall = IN_WINDOW
     r.run(25.0)
@@ -208,7 +208,7 @@ def test_window_parks_and_releases_with_no_eeprom_writes_after_commissioning():
     assert r.driver.decision.park and r.shelf.units[r.units[0].serial].parked
     r.run(14.0)
     assert r.units[0].eeprom_default_v == pytest.approx(FAILSAFE_V)
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
     assert r.published[-1][3].reason == "schedule_closed"
 
 
@@ -216,32 +216,32 @@ def test_failsafe_voltage_is_passed_to_shelf_once():
     r = WindowRig(wall=NOON, failsafe_v=50.0)
     r.run(15.0)
     assert r.units[0].eeprom_default_v == pytest.approx(50.0)
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
 
 
 def test_no_failsafe_means_no_eeprom_write():
     r = WindowRig(wall=NOON, failsafe_v=None)
     r.run(15.0)
-    assert r.units[0].parked and r.snap.eeprom_writes == 0
+    assert r.units[0].parked and r.snap.lifetime_writes == 0
     assert r.units[0].eeprom_default_v == pytest.approx(53.5)    # simulator factory default
 
 
 def test_schedule_unavailable_parks_without_eeprom_write_and_override_beats_it():
     r = WindowRig(wall=IN_WINDOW)
     r.run(15.0)
-    writes = r.snap.eeprom_writes
+    writes = r.snap.lifetime_writes
     assert writes == 1 and not r.units[0].parked
     r.driver.set_schedule(None)                      # settings vanish / restart
     r.run(8.0)
     assert r.driver.decision.source == "schedule_unavailable" and r.units[0].parked
-    assert r.snap.eeprom_writes == writes
+    assert r.snap.lifetime_writes == writes
     r.driver.set_override(1)
     r.run(8.0)
     assert r.driver.decision.source == "dvcc" and not r.units[0].parked
     r.driver.set_override(0)
     r.driver.set_schedule([ScheduleSlot(7, 0, 86400)])
     r.run(8.0)
-    assert not r.units[0].parked and r.snap.eeprom_writes == writes
+    assert not r.units[0].parked and r.snap.lifetime_writes == writes
 
 
 def test_clock_invalid_parks_and_override_applies_with_no_special_default_handling():
@@ -256,41 +256,29 @@ def test_clock_invalid_parks_and_override_applies_with_no_special_default_handli
     r.driver.set_override(0)                                     # back to auto: parked again
     r.run(8.0)
     assert r.driver.decision.source == "clock_invalid" and r.units[0].parked
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
 
 
-def test_clock_invalid_does_not_hide_mode_off_or_no_schedule():
-    r = WindowRig(wall=datetime(1970, 1, 1), schedule=(),
-                  window_cfg=WindowConfig(no_schedule_policy="on"))
-    r.run(2.0)
-    assert r.driver.window_state.reason == "no_schedule" and r.driver.window_state.open
-    r.mode = False
-    r.run(1.0)
-    assert r.driver.window_state.reason == "mode_off"
-
-
-def test_override_reverted_notifies_once():
+def test_expired_override_reverts_to_auto():
     r = WindowRig(wall=NOON)
     r.driver.set_override(1, NOON + timedelta(seconds=5))
     r.run(1.0)
-    assert r.driver.window_state.reason == "override_on" and r.reverted == 0
+    assert r.driver.window_state.reason == "override_on"
     r.wall = NOON + timedelta(seconds=6)
     r.run(1.0)
-    assert r.reverted == 1
     assert r.driver.window_state.reason == "schedule_closed"
-    r.run(1.0)
-    assert r.reverted == 1
+    assert r.driver.window_state.override_mode == 0
 
 
-def test_budget_exhausted_still_parks_and_surfaces_on_publisher():
-    r = WindowRig(wall=NOON, budget=1)
+def test_budget_exhausted_still_parks_and_surfaces_on_publisher(monkeypatch):
+    monkeypatch.setattr("flatpack2.shelf.LIFETIME_CAP", 1)
+    r = WindowRig(wall=NOON)
     r.run(15.0)                                   # the one allowed write
-    assert r.snap.eeprom_writes == 1 and r.units[0].parked
-    r.shelf.set_default_voltage(50.0)             # e.g. a changed config: over budget
+    assert r.snap.lifetime_writes == 1 and r.units[0].parked
     r.run(12.0)
-    assert r.published[-1][1].eeprom_budget_exceeded
+    assert r.published[-1][1].write_blocked
     assert r.units[0].eeprom_default_v == pytest.approx(FAILSAFE_V)
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
     r.wall = IN_WINDOW
     r.run(25.0)
     assert not r.units[0].parked                  # open still releases
@@ -299,7 +287,7 @@ def test_budget_exhausted_still_parks_and_surfaces_on_publisher():
     assert r.units[0].parked                      # close still parks
 
 
-# --- robustness (ARCHITECTURE 9) ---------------------------------------------------
+# --- robustness ---------------------------------------------------
 
 def test_publish_exceptions_do_not_stop_control_ticks(caplog):
     r = WindowRig(wall=IN_WINDOW)
@@ -317,21 +305,6 @@ def test_publish_exceptions_do_not_stop_control_ticks(caplog):
     failures = [rec for rec in caplog.records if "publish failed" in rec.message]
     assert len(failures) == 1                      # rate-limited: one log per minute
     assert "dbus exploded" in caplog.text
-
-
-def test_override_reverted_callback_errors_are_isolated(caplog):
-    r = WindowRig(wall=NOON)
-
-    def boom():
-        raise RuntimeError("settings gone")
-
-    r.driver.on_override_reverted = boom
-    r.driver.set_override(1, NOON + timedelta(seconds=2))
-    r.run(1.0)
-    r.wall = NOON + timedelta(seconds=3)            # the override lapses
-    r.run(2.0)
-    assert r.driver.window_state.reason == "schedule_closed"
-    assert "clearing the expired override failed" in caplog.text
 
 
 def test_control_core_errors_still_propagate():
@@ -400,3 +373,31 @@ def test_run_inline_executor_turns_worker_errors_into_failure():
     assert got == [False]
     run_inline(lambda: True, got.append)
     assert got == [False, True]
+
+
+def test_no_recovery_is_reported_while_the_link_stays_down(caplog):
+    caplog.set_level("INFO")
+    sup = FakeSupervisor()
+    rig = Rig(supervisor=sup)
+    rig.run(3.0)
+    sup.up = False
+    sup.recover_ok = True               # ``ip`` succeeds, yet the interface stays down
+    sup.prepare = lambda now: (setattr(sup, "recovers", sup.recovers + 1) or True)
+    rig.run(30.0)                       # six recovery attempts
+    assert sup.recovers >= 5
+    assert sup.reopens == 0 and rig.reopened == 0 and not rig.driver.link_ok
+    assert "CAN link recovered" not in caplog.text
+    assert caplog.text.count("CAN link lost") == 1      # reported once, no flapping
+    sup.up = True                                        # the interface comes back
+    rig.run(6.0)
+    assert rig.driver.link_ok and sup.reopens == 1 and rig.reopened == 1
+    assert caplog.text.count("CAN link recovered") == 1
+
+
+def test_startup_recover_needs_the_link_up():
+    sup = FakeSupervisor()
+    sup.up = False
+    sup.prepare = lambda now: True
+    assert LinkSupervisor.recover(sup, 0.0) is False and sup.reopens == 0
+    sup.up = True
+    assert LinkSupervisor.recover(sup, 0.0) is True

@@ -6,23 +6,26 @@ to shelf.set_output.
 """
 import pytest
 from flatpack2.control import ControlPolicy, Limits
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
+from flatpack2.window import WindowState
 
 DT = 0.01        # simulation step
 TICK = 0.1       # driver tick (matches the mainloop's 100 ms timer)
 
 
 class Rig:
-    def __init__(self, n_units=3, ocv=51.0, default_voltage_v=52.0, limits=None):
-        self.driver_end, sim_end = LoopbackPair()
+    def __init__(self, n_units=3, ocv=51.0, failsafe_v=52.0):
+        pair = LoopbackPair()
+        self.driver_end, sim_end = pair.driver, pair.simulator
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
-        self.shelf = ShelfManager(ShelfConfig(default_voltage_v=default_voltage_v),
-                                  IdStore.in_memory())
-        self.policy = ControlPolicy(limits or Limits())
+        self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v),
+                                  UnitStore())
+        self.policy = ControlPolicy(Limits())
         self.now = 0.0
         self.driver_running = True
         self.mode_on = True
@@ -48,8 +51,9 @@ class Rig:
                         self.driver_end.send(reply)
                 if self.now >= self._next_tick:
                     self._next_tick += TICK
-                    self.decision = self.policy.decide(self.now, self.mode_on,
-                                                       self.user_limit)
+                    window = (WindowState(True, "schedule_open") if self.mode_on
+                              else WindowState(False, "mode_off"))
+                    self.decision = self.policy.decide(self.now, self.user_limit, window)
                     self.shelf.set_output(self.decision.voltage_v,
                                           self.decision.current_a)
                     self.shelf.tick(self.now, self.driver_end.send)
@@ -69,7 +73,7 @@ def rig():
 def test_discovers_and_logs_in_all_units(rig):
     rig.run(3.0)
     snap = rig.snap()
-    assert snap.online_count == 3 and snap.logged_in_count == 3
+    assert snap.online_count == 3
     ids = sorted(u.unit_id for u in snap.units)
     assert len(set(ids)) == 3 and all(1 <= i <= 0x3F for i in ids)
     assert all(u.logged_in for u in rig.units)
@@ -123,22 +127,13 @@ def test_unit_dropout_redistributes_current(rig):
         assert u.limit_a == pytest.approx(15.0)
 
 
-def test_stale_dvcc_link_goes_to_fallback():
-    rig = Rig(limits=Limits(fallback_current_a=10.0))     # charging fallback (opt-in)
+def test_stale_dvcc_link_parks_with_an_error(rig):
     rig.run(10.0, dvcc=(53.4, 40.0))
-    rig.run(95.0)  # no further DVCC writes
-    assert rig.decision.source == "fallback" and rig.decision.error_code != 0
-    for u in rig.units:
-        assert u.target_v == pytest.approx(52.0)
-        assert u.limit_a == pytest.approx(10.0 / 3, abs=0.1)
-    rig.driver_end.close()
-
-
-def test_stale_dvcc_link_default_fallback_is_zero_amps_and_parks(rig):
-    rig.run(10.0, dvcc=(53.4, 40.0))
-    rig.run(105.0)                      # stale from ~100 s, then 10 s hold
-    assert rig.decision.source == "zero_current" and rig.decision.park
-    assert rig.decision.current_a == 0.0 and rig.decision.error_code != 0
+    rig.run(95.0)                       # no further DVCC writes
+    assert rig.decision.source == "dvcc_lost" and rig.decision.park
+    assert rig.decision.error_code != 0
+    rig.run(8.0)
+    assert rig.snap().total_current_a == pytest.approx(0.0, abs=0.5)
 
 
 def test_mode_off_drives_to_floor_voltage(rig):

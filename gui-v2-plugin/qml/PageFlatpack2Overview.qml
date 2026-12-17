@@ -5,7 +5,7 @@ import Victron.GuiPlugins
 	Eltek Flatpack2 shelf: control state, charge window and manual override.
 
 	Device-list page for product id 0xB091 (Victron generic alternator, shown by the driver as
-	com.victronenergy.alternator.eltek_<if>). The GUI sets serviceUid when it opens the page. Paths are documented in docs/ARCHITECTURE.md.
+	com.victronenergy.alternator.eltek_<if>). The GUI sets serviceUid when it opens the page. Paths are documented in docs/ARCHITECTURE.md section 6.
 
 	Any other alternator with the same product id would also open this page, so every row is
 	hidden unless /Mgmt/ProcessName is the Flatpack2 driver's (`ours`).
@@ -24,10 +24,9 @@ PluginDevicePage {
 	readonly property PluginDataItem overrideMode: PluginDataItem { uid: root.serviceUid + "/Control/Override" }
 	readonly property PluginDataItem overrideExpires: PluginDataItem { uid: root.serviceUid + "/Control/OverrideExpires" }
 	readonly property PluginDataItem controlSource: PluginDataItem { uid: root.serviceUid + "/Control/Source" }
-	readonly property PluginDataItem failsafeMode: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeMode" }
 	readonly property PluginDataItem failsafeVoltage: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVoltage" }
-	readonly property PluginDataItem eepromExceeded: PluginDataItem { uid: root.serviceUid + "/Control/EepromBudgetExceeded" }
-	readonly property PluginDataItem failsafeVerified: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVerified" }
+	readonly property PluginDataItem eepromBlocked: PluginDataItem { uid: root.serviceUid + "/Control/EepromBlocked" }
+	readonly property PluginDataItem storeHealthy: PluginDataItem { uid: root.serviceUid + "/Control/StoreHealthy" }
 
 	function reasonText(reason) {
 		switch (reason) {
@@ -39,35 +38,38 @@ PluginDevicePage {
 		case "no_schedule": return "No ESS schedule set"
 		case "schedule_unavailable": return "ESS schedule unreadable (parked)"
 		case "zero_current": return "Zero current requested (parked)"
-		case "dvcc_no_voltage": return "DVCC sent no voltage: fallback voltage"
 		case "clock_invalid": return "System clock not set"
 		default: return reason ? String(reason) : "--"
 		}
 	}
 
-	// /Control/Source is a DVCC/standalone/fallback source or a window reason.
+	// /Control/Source is a DVCC state or a window reason.
 	function sourceText(source) {
 		switch (source) {
 		case "dvcc": return "DVCC (BMS limits)"
-		case "standalone": return "Standalone"
 		case "startup": return "Starting up"
-		case "fallback": return "Fallback (DVCC link lost)"
-		case "off": return "Off"
+		case "dvcc_lost": return "DVCC link lost (parked)"
 		default: return root.reasonText(source)
 		}
 	}
 
+	// 43.7 V (the protocol minimum) means off: below any resting battery voltage.
 	function failsafeText() {
-		if (!failsafeMode.valid || !failsafeVoltage.valid) {
+		if (!failsafeVoltage.valid) {
 			return "--"
 		}
 		const volts = parseFloat(Number(failsafeVoltage.value).toFixed(2)) + " V"
-		return failsafeMode.value === 1 ? "Charge at " + volts : "Off (" + volts + ")"
+		return failsafeVoltage.value <= 43.75 ? "Off (" + volts + ")" : "Charge at " + volts
 	}
 
-	// None (no value) means the write has not been confirmed by a read-back.
-	function failsafeVerifiedText() {
-		return failsafeVerified.valid && failsafeVerified.value === 1 ? "Verified" : "unverified"
+	function eepromBlockedText() {
+		if (!eepromBlocked.valid) {
+			return "--"
+		}
+		if (eepromBlocked.value !== 1) {
+			return "OK"
+		}
+		return storeHealthy.valid && storeHealthy.value === 0 ? "STORE UNHEALTHY" : "LIMIT REACHED"
 	}
 
 	function timeText(unixSeconds) {
@@ -199,13 +201,6 @@ PluginDevicePage {
 			secondaryText: root.failsafeText()
 		}
 
-		PluginListText {
-			preferredVisible: root.ours
-			text: "Fail-safe verified"
-			caption: "Whether the written fail-safe voltage was read back from the units"
-			secondaryText: root.failsafeVerifiedText()
-		}
-
 		PluginListQuantity {
 			preferredVisible: root.ours
 			text: "EEPROM writes"
@@ -216,13 +211,15 @@ PluginDevicePage {
 
 		PluginListText {
 			preferredVisible: root.ours
-			text: "EEPROM write limit"
-			secondaryText: root.eepromExceeded.valid ? (root.eepromExceeded.value === 1 ? "REACHED" : "OK") : "--"
+			text: "EEPROM write state"
+			secondaryText: root.eepromBlockedText()
 		}
 
 		PluginPrimaryListLabel {
-			preferredVisible: root.ours && root.eepromExceeded.valid && root.eepromExceeded.value === 1
-			text: "EEPROM write limit reached: the driver will not write the fail-safe voltage. Charging and parking are not affected."
+			preferredVisible: root.ours && root.eepromBlocked.valid && root.eepromBlocked.value === 1
+			text: root.storeHealthy.valid && root.storeHealthy.value === 0
+				? "The unit store is unreadable or cannot be saved: the driver will not write the fail-safe voltage. Charging and parking are not affected."
+				: "EEPROM write limit reached: the driver will not write the fail-safe voltage. Charging and parking are not affected."
 		}
 	}
 }
