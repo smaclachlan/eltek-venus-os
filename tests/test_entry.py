@@ -51,3 +51,137 @@ def test_unresolvable_interface_sleeps(entry, tmp_path):
 def test_usage_error_does_not_sleep(entry, tmp_path):
     rc, slept = run(entry, tmp_path, "", ["--sim-schedule", "01:00+6"])
     assert rc == 2 and slept == []
+
+
+# --- shutdown, watch and worker plumbing (ARCHITECTURE 9) --------------------------
+
+class FakeLoop:
+    def __init__(self):
+        self.quit_calls = 0
+
+    def quit(self):
+        self.quit_calls += 1
+
+
+def test_signal_handler_flushes_then_quits_and_removes_itself(entry, caplog):
+    caplog.set_level("INFO")
+    order = []
+    loop = FakeLoop()
+    handler = entry.make_signal_handler(loop, lambda: order.append("flush"), "SIGTERM")
+    loop.quit = lambda: order.append("quit")
+    assert handler() is False                   # GLib.SOURCE_REMOVE
+    assert order == ["flush", "quit"]
+    assert "SIGTERM received" in caplog.text
+
+
+def test_signal_handler_quits_even_if_flush_fails(entry, caplog):
+    loop = FakeLoop()
+
+    def bad_flush():
+        raise OSError("localsettings gone")
+
+    handler = entry.make_signal_handler(loop, bad_flush, "SIGINT")
+    assert handler(15, None) is False           # accepts (signum, frame) too
+    assert loop.quit_calls == 1
+    assert "flushing settings failed" in caplog.text
+
+
+class FakeGLib:
+    def __init__(self):
+        self.next_id = 1
+        self.sources = {}
+        self.removed = []
+
+    def add(self, fd, cb):
+        sid = self.next_id
+        self.next_id += 1
+        self.sources[sid] = (fd, cb)
+        return sid
+
+    def remove(self, sid):
+        self.removed.append(sid)
+        del self.sources[sid]
+
+
+def test_io_watch_always_removes_and_readds_on_attach(entry):
+    glib = FakeGLib()
+    fds = iter([10, 11, 12])
+    w = entry.IoWatch(glib.add, glib.remove, lambda: next(fds), lambda: True)
+    w.attach()
+    assert [fd for fd, _ in glib.sources.values()] == [10]
+    w.attach()                                  # reopen: new descriptor, old watch removed
+    assert glib.removed == [1] and [fd for fd, _ in glib.sources.values()] == [11]
+    w.detach()
+    w.detach()                                  # idempotent
+    assert glib.sources == {} and not w.attached
+
+
+def test_io_watch_dropped_when_handler_says_link_is_down(entry):
+    glib = FakeGLib()
+    keep = [True]
+    w = entry.IoWatch(glib.add, glib.remove, lambda: 5, lambda: keep[0])
+    w.attach()
+    cb = glib.sources[1][1]
+    assert cb(5, 1) is True and w.attached
+    keep[0] = False
+    assert cb(5, 1) is False and not w.attached    # GLib removes it on False
+    assert glib.removed == []                      # we must not remove it a second time
+
+
+def test_io_watch_detach_inside_callback_returns_false_without_double_remove(entry):
+    glib = FakeGLib()
+    holder = {}
+
+    def handler():
+        holder["w"].detach()                       # Driver._fail -> on_link_down
+        return True                                # whatever the driver returned
+
+    w = entry.IoWatch(glib.add, glib.remove, lambda: 5, handler)
+    holder["w"] = w
+    w.attach()
+    assert glib.sources[1][1](5, 1) is False
+    assert glib.removed == [] and not w.attached
+
+
+def test_thread_executor_hands_result_back_through_idle_add(entry):
+    idle = []
+    started = []
+
+    class InlineThread:
+        def __init__(self, target, name, daemon):
+            self.target, self.name, self.daemon = target, name, daemon
+
+        def start(self):
+            started.append(self.name)
+            self.target()                           # "worker" runs now
+
+    ex = entry.make_thread_executor(lambda fn, *a: idle.append((fn, a)), InlineThread)
+    got = []
+    ex(lambda: True, got.append)
+    assert started == ["link-recovery"] and got == []   # not on the worker's thread yet
+    fn, args = idle.pop()
+    assert fn(*args) is False and got == [True]         # on the mainloop, run once
+
+    def boom():
+        raise OSError("ip hung")
+
+    ex(boom, got.append)
+    fn, args = idle.pop()
+    fn(*args)
+    assert got == [True, False]
+
+
+def test_thread_executor_really_uses_another_thread(entry):
+    import threading
+    seen = {}
+    done_evt = threading.Event()
+    idle = []
+
+    def work():
+        seen["thread"] = threading.current_thread().name
+        return True
+
+    ex = entry.make_thread_executor(lambda fn, *a: (idle.append((fn, a)), done_evt.set()))
+    ex(work, lambda r: None)
+    assert done_evt.wait(5)
+    assert seen["thread"] == "link-recovery" != threading.current_thread().name

@@ -30,6 +30,7 @@ from typing import Any, Callable, Dict, List, Optional
 from . import protocol
 from .config import Config
 from .control import ControlPolicy, Decision
+from .guard import RateLimitedLog, guarded
 from .shelf import ShelfSnapshot
 from .window import (
     DAY_EVERY,
@@ -41,6 +42,8 @@ from .window import (
 )
 
 log = logging.getLogger(__name__)
+#: D-Bus/ESS callbacks never take the process down: errors are logged, rate-limited.
+_errors = RateLimitedLog(log)
 
 PROCESS_NAME = "dbus-eltek-flatpack2"
 PROCESS_VERSION = "0.1.0"
@@ -296,15 +299,23 @@ class EssScheduleMonitor:
         self._monitor = monitor
         self.refresh()
 
+    @guarded(_errors, "ESS schedule change callback")
     def _changed(self, *args: Any) -> None:
         self.refresh()
 
+    @guarded(_errors, "ESS schedule device callback")
     def _device_event(self, *args: Any) -> None:
         self.refresh()
 
     def refresh(self) -> None:
-        values = {p: self._monitor.get_value(SETTINGS_SERVICE, p) for p in schedule_paths()}
-        slots = slots_from_values(values)
+        try:
+            values = {p: self._monitor.get_value(SETTINGS_SERVICE, p)
+                      for p in schedule_paths()}
+            slots = slots_from_values(values)
+        except Exception:
+            # Unreadable means unavailable: the driver parks (never "no schedule").
+            _errors.error("ess_refresh", "reading the ESS schedule failed")
+            slots = None
         if self._first or slots != self._slots:
             self._slots = slots
             self._on_schedule(slots)
@@ -354,6 +365,7 @@ class FlatpackDbusService:
 
         self._service = VeDbusService(self.name, bus, register=False)
         self.settings = settings if settings is not None else self._make_settings(bus)
+        self._clamp_current_limit()
         self._last_energy_t = None  # type: Optional[float]
         self._last_persist_t = clock()
         self._energy_kwh = float(self.settings["EnergyOut"])
@@ -417,6 +429,16 @@ class FlatpackDbusService:
         return SettingsDevice(self._service.dbusconn if bus is None else bus, supported,
                               self._on_setting_changed, timeout=10)
 
+    def _clamp_current_limit(self) -> None:
+        """Re-clamp the persisted /Settings/ChargeCurrentLimit to max_current_a
+        (the config may have been lowered since it was stored)."""
+        top = float(self.cfg.limits.max_current_a)
+        stored = self.settings["ChargeCurrentLimit"]
+        if not _finite_number(stored) or stored < 0 or stored > top:
+            log.warning("stored ChargeCurrentLimit %r is outside 0..%s A; set to %s A",
+                        stored, top, top)
+            self.settings["ChargeCurrentLimit"] = top
+
     @staticmethod
     def default_settings(cfg: Config) -> Dict[str, list]:
         """Defaults for MemorySettings (same keys as the real settings)."""
@@ -427,6 +449,7 @@ class FlatpackDbusService:
                 "OverrideTimeout": ["", 0, 0, 0], "OverrideExpires": ["", 0, 0, 0],
                 "EepromWrites": ["", 0, 0, 0]}
 
+    @guarded(_errors, "localsettings change", None)
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
         """A setting changed in localsettings (e.g. by the GUI): mirror it."""
         mirror = {"CustomName": "/CustomName", "Mode": "/Mode",
@@ -438,33 +461,39 @@ class FlatpackDbusService:
 
     # -- writable path callbacks (return True to accept) ------------------
 
+    @guarded(_errors, "Mode write", False)
     def _on_mode(self, path: str, value: Any) -> bool:
         if value not in (1, 4) or isinstance(value, bool):
             return False
         self.settings["Mode"] = int(value)
         return True
 
+    @guarded(_errors, "CustomName write", False)
     def _on_custom_name(self, path: str, value: Any) -> bool:
         if not isinstance(value, str) or len(value) > 64:
             return False
         self.settings["CustomName"] = value
         return True
 
+    @guarded(_errors, "ChargeCurrentLimit write", False)
     def _on_current_limit(self, path: str, value: Any) -> bool:
         if not _finite_number(value) or not 0 <= value <= self.cfg.limits.max_current_a:
             return False
         self.settings["ChargeCurrentLimit"] = float(value)
         return True
 
+    @guarded(_errors, "NetworkMode write", False)
     def _on_network_mode(self, path: str, value: Any) -> bool:
         return _finite_number(value) and value >= 0
 
+    @guarded(_errors, "Link/ChargeVoltage write", False)
     def _on_link_voltage(self, path: str, value: Any) -> bool:
         if not _finite_number(value):
             return False
         self.policy.update_link(float(value), None, self._clock())
         return True
 
+    @guarded(_errors, "Link/ChargeCurrent write", False)
     def _on_link_current(self, path: str, value: Any) -> bool:
         if not _finite_number(value) or value < 0:
             return False
@@ -482,6 +511,7 @@ class FlatpackDbusService:
             return OVERRIDE_AUTO, None
         return mode, expiry_to_datetime(self.settings["OverrideExpires"])
 
+    @guarded(_errors, "Override write", False)
     def _on_override(self, path: str, value: Any) -> bool:
         if isinstance(value, bool) or value not in (OVERRIDE_AUTO, OVERRIDE_ON, OVERRIDE_OFF):
             return False
@@ -494,6 +524,7 @@ class FlatpackDbusService:
             self._driver.set_override(mode, expiry_to_datetime(expiry))
         return True
 
+    @guarded(_errors, "OverrideTimeout write", False)
     def _on_override_timeout(self, path: str, value: Any) -> bool:
         if not _finite_number(value) or value < 0:
             return False

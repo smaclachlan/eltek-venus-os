@@ -206,11 +206,17 @@ class CommandResult(NamedTuple):
 Runner = Callable[[Sequence[str]], CommandResult]
 
 
-def default_runner(args: Sequence[str]) -> CommandResult:
-    """Run a command without a shell. Never raises on non-zero exit."""
+#: Per-command timeout for ``ip``. Link recovery runs in a worker thread (see
+#: driver.py), but a hung command must still end quickly.
+IP_TIMEOUT_S = 2.0
+
+
+def default_runner(args: Sequence[str], timeout: float = IP_TIMEOUT_S) -> CommandResult:
+    """Run a command without a shell. Never raises on non-zero exit; a command
+    that runs longer than ``timeout`` is killed and reported as rc 127."""
     try:
         proc = subprocess.run(list(args), capture_output=True,
-                              text=True, timeout=10, check=False)
+                              text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return CommandResult(127, "", str(exc))
     return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")

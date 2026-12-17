@@ -18,11 +18,13 @@ class FakeSupervisor(LinkSupervisor):
     def is_up(self):
         return self.up
 
-    def recover(self, now):
+    def prepare(self, now):
         self.recovers += 1
-        if self.recover_ok:
-            self.up = True
         return self.recover_ok
+
+    def reopen(self):
+        self.up = True
+        return True
 
 
 class Rig:
@@ -297,3 +299,106 @@ def test_budget_exhausted_still_parks_and_surfaces_on_publisher():
     r.wall = NOON
     r.run(3.0)
     assert r.units[0].parked                      # close still parks
+
+
+# --- robustness (ARCHITECTURE 9) ---------------------------------------------------
+
+def test_publish_exceptions_do_not_stop_control_ticks(caplog):
+    r = WindowRig(wall=IN_WINDOW)
+    calls = []
+
+    def boom(snapshot, decision, now, window):
+        calls.append(now)
+        raise RuntimeError("dbus exploded")
+
+    r.driver.publisher = boom
+    r.run(30.0)                                    # must not raise
+    assert len(calls) >= 25                        # still attempted every second
+    assert r.driver.decision.source == "dvcc" and not r.units[0].parked
+    assert r.snap.total_current_a > 1.0            # control loop kept the shelf charging
+    failures = [rec for rec in caplog.records if "publish failed" in rec.message]
+    assert len(failures) == 1                      # rate-limited: one log per minute
+    assert "dbus exploded" in caplog.text
+
+
+def test_override_reverted_callback_errors_are_isolated(caplog):
+    r = WindowRig(wall=NOON)
+
+    def boom():
+        raise RuntimeError("settings gone")
+
+    r.driver.on_override_reverted = boom
+    r.driver.set_override(1, NOON + timedelta(seconds=2))
+    r.run(1.0)
+    r.wall = NOON + timedelta(seconds=3)            # the override lapses
+    r.run(2.0)
+    assert r.driver.window_state.reason == "schedule_closed"
+    assert "clearing the expired override failed" in caplog.text
+
+
+def test_control_core_errors_still_propagate():
+    r = WindowRig(wall=NOON)
+    r.driver.mode_on = lambda: (_ for _ in ()).throw(RuntimeError("control bug"))
+    with pytest.raises(RuntimeError, match="control bug"):
+        r.driver.tick(1.0)
+
+
+class DeferredExecutor:
+    """Collects work; the test runs it 'on the worker' and hands back the result."""
+
+    def __init__(self):
+        self.jobs = []
+
+    def __call__(self, work, done):
+        self.jobs.append((work, done))
+
+    def run_all(self):
+        jobs, self.jobs = self.jobs, []
+        for work, done in jobs:
+            done(work())
+
+
+def test_link_recovery_runs_off_the_mainloop_and_hands_back():
+    sup = FakeSupervisor()
+    ex = DeferredExecutor()
+    down = []
+    rig = Rig(supervisor=sup)
+    rig.driver.executor = ex
+    rig.driver.on_link_down = lambda: down.append(rig.now)
+    rig.run(2.0)
+    sup.up = False
+    rig.run(0.3)
+    assert not rig.driver.link_ok and len(down) == 1
+    assert sup.recovers == 0 and len(ex.jobs) == 1       # queued, nothing blocking ran
+    rig.run(6.0)                                         # still one job: no pile-up
+    assert len(ex.jobs) == 1 and sup.recovers == 0 and not rig.driver.link_ok
+    ex.run_all()                                         # worker finishes; result handed back
+    assert sup.recovers == 1 and rig.driver.link_ok and rig.reopened == 1
+    assert len(down) == 1
+
+
+def test_failed_prepare_does_not_reopen_and_retries_later():
+    sup = FakeSupervisor()
+    sup.recover_ok = False
+    ex = DeferredExecutor()
+    rig = Rig(supervisor=sup)
+    rig.driver.executor = ex
+    rig.run(1.0)
+    sup.up = False
+    rig.run(0.3)
+    ex.run_all()
+    assert not rig.driver.link_ok and rig.reopened == 0
+    rig.run(5.5)                                         # next attempt after RECOVER_INTERVAL_S
+    assert len(ex.jobs) == 1
+    sup.recover_ok = True
+    ex.run_all()
+    assert rig.driver.link_ok and rig.reopened == 1
+
+
+def test_run_inline_executor_turns_worker_errors_into_failure():
+    from flatpack2.driver import run_inline
+    got = []
+    run_inline(lambda: (_ for _ in ()).throw(OSError("ip hung")), got.append)
+    assert got == [False]
+    run_inline(lambda: True, got.append)
+    assert got == [False, True]

@@ -253,6 +253,28 @@ def test_ess_monitor_reports_changes_only():
     assert sched[-1] is None
 
 
+def test_ess_monitor_returning_none_or_raising_means_schedule_unavailable():
+    # the monitor (velib DbusMonitor) returns None for every path: unavailable
+    fm = FakeMonitor()
+    got = []
+    EssScheduleMonitor(got.append, monitor=fm)
+    assert got == [None]
+
+    class Exploding:
+        calls = 0
+
+        def get_value(self, service, path, default=None):
+            Exploding.calls += 1
+            raise RuntimeError("dbus hiccup")
+
+    got2 = []
+    mon = EssScheduleMonitor(got2.append, monitor=Exploding())
+    assert got2 == [None]                                 # never raises; parks
+    mon._changed()                                        # the DbusMonitor callbacks too
+    mon._device_event("svc", "name")
+    assert got2 == [None]
+
+
 def test_slots_from_values_none_when_any_value_missing_or_bad():
     full = {f"{PFX}/{n}/{f}": v for n in range(5)
             for f, v in (("Day", -7), ("Start", 0), ("Duration", 0))}
@@ -310,6 +332,8 @@ res["v"] = call("/Link/ChargeVoltage", 53.0)
 res["i"] = call("/Link/ChargeCurrent", 30.0)
 res["i_again"] = call("/Link/ChargeCurrent", 30.0)
 res["lim_bad"] = call("/Settings/ChargeCurrentLimit", 1e6)
+res["name_boom"] = call("/CustomName", "x")      # callback raises: rejected, process survives
+res["after_boom"] = call("/Link/ChargeCurrent", 31.0)
 res["inst"] = int(get("/DeviceInstance"))
 res["ov_bad"] = call("/Control/Override", 3)
 res["ov_bad_str"] = call("/Control/Override", 1.5)
@@ -337,10 +361,21 @@ class FakeDriver:
     def set_override(self, mode, expires):
         self.calls.append((mode, expires))
 
-mem = MemorySettings(FlatpackDbusService.default_settings(cfg))
+class FlakySettings(MemorySettings):
+    # localsettings that refuses CustomName writes (e.g. the settings service died)
+    def __setitem__(self, key, value):
+        if key == "CustomName":
+            raise OSError("localsettings went away")
+        super().__setitem__(key, value)
+
+mem = FlakySettings(FlatpackDbusService.default_settings(cfg))
+mem["ChargeCurrentLimit"] = 5000.0     # stored before the config's max_current_a was lowered
 mem["Override"] = 2                    # persisted from a previous run
 mem["OverrideExpires"] = 5000          # unix ts
 svc = FlatpackDbusService(cfg, policy, lambda: 1.0, settings=mem, time_fn=lambda: 1000.0)
+# the stored limit is re-clamped to max_current_a at start, in settings and on D-Bus
+assert mem["ChargeCurrentLimit"] == cfg.limits.max_current_a, mem["ChargeCurrentLimit"]
+assert svc._service["/Settings/ChargeCurrentLimit"] == cfg.limits.max_current_a
 drv = FakeDriver()
 svc.bind(drv)
 assert drv.calls == [(2, datetime.fromtimestamp(5000))], drv.calls   # restored at startup
@@ -375,8 +410,9 @@ assert res["mode_bad"] != 0 and res["mode_ok"] == 0, res
 assert res["fs_ro"] != 0 and res["fsv_ro"] != 0, res      # fail-safe paths are read-only
 assert res["v"] == 0 and res["i"] == 0 and res["i_again"] == 0, res
 assert res["lim_bad"] != 0, res
+assert res["name_boom"] != 0 and res["after_boom"] == 0, res
 assert res["inst"] == 40, res
-assert calls == [(53.0, None), (None, 30.0), (None, 30.0)], calls  # unchanged write notifies
+assert calls == [(53.0, None), (None, 30.0), (None, 30.0), (None, 31.0)], calls  # unchanged write notifies
 assert svc.mode_on is False
 assert res["ov_bad"] != 0 and res["ov_bad_str"] != 0 and res["to_bad"] != 0, res
 assert res["to_ok"] == 0 and res["ov_on"] == 0 and res["ov_on_again"] == 0, res
