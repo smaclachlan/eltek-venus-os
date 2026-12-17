@@ -208,3 +208,123 @@ def test_format_frame_unknown_and_command():
     assert cli.format_frame(p.Frame(0x12345678, b"\x01"), 1.0).endswith("?")
     line = cli.format_frame(p.setpoint(10.0, 52.0, 52.0, 55.5), 0.0)
     assert "CmdSetpoint" in line
+
+
+# --- park / release / read-default-voltage -------------------------------------
+
+def test_park_holds_units_then_releases(rig):
+    report = cli.park_units(rig.bus, "all", seconds=10.0)
+    assert "while parked:" in report and "after release:" in report
+    while_parked, after = report.split("after release:")
+    assert while_parked.count("park ack: 45.6 V") == 2           # both acked, at the park voltage
+    assert all(u.logged_in for u in rig.units)
+    assert not any(u.parked for u in rig.units)                  # released at the end
+    assert any("parking 2 unit(s)" in line for line in rig.lines)
+    assert "park ack: 45.6" not in after                         # acks cleared by the release
+
+
+def test_park_reports_zero_current_while_parked(rig):
+    # A 12 s hold outlasts the simulator's 5 s park timeout, so ~0 A at the end
+    # of the hold proves the keepalives were sent. Unparked units would be
+    # charging the 51 V battery from their 53.5 V factory default.
+    report = cli.park_units(rig.bus, "all", seconds=12.0)
+    while_parked = report.split("after release:")[0]
+    assert while_parked.count(" 0.0 A") == 2, report
+
+
+def test_park_selects_one_unit_by_serial_and_id(rig):
+    serial = rig.units[1].serial
+    report = cli.park_units(rig.bus, serial.hex(), seconds=5.0)
+    assert report.split("after release:")[0].count("park ack") == 1
+    assert serial.hex() in report and rig.units[0].serial.hex() not in report
+    assert rig.units[1].logged_in and not rig.units[0].logged_in
+    r = Rig(2)
+    for i, u in enumerate(r.units):
+        u.unit_id = i + 1
+    report = cli.park_units(r.bus, "2", seconds=5.0)
+    assert r.units[1].serial.hex() in report and r.units[0].serial.hex() not in report
+    r.pair.close()
+
+
+def test_park_refusals(rig):
+    with pytest.raises(cli.CliError, match="seconds"):
+        cli.park_units(rig.bus, "all", seconds=0)
+    with pytest.raises(cli.CliError):
+        cli.park_units(rig.bus, "all", seconds=5, park_voltage=10.0)
+    with pytest.raises(cli.CliError, match="no unit with serial"):
+        cli.park_units(rig.bus, "aabbccddeeff", seconds=5)
+    with pytest.raises(cli.CliError, match="no unit with id"):
+        cli.park_units(rig.bus, "9", seconds=5)
+    r = Rig(0)
+    with pytest.raises(cli.CliError, match="no units"):
+        cli.park_units(r.bus, "all", seconds=5, discover_s=1.0)
+    r.pair.close()
+
+
+def test_release_unparks_units(rig):
+    ids = cli.select_ids("all", cli.discover(rig.bus, 2.0))
+    cli.login_all(rig.bus, ids, 1.0)
+    for uid in ids.values():
+        rig.bus.send(p.park(uid, 45.6))
+    rig.bus.run_for(0.5)
+    assert all(u.parked for u in rig.units)
+    text = cli.release_units(rig.bus, "all")
+    assert "after release:" in text and "releasing 2 unit(s)" in "\n".join(rig.lines)
+    assert not any(u.parked for u in rig.units)
+
+
+def test_read_default_voltage_reports_replies(rig):
+    rig.units[0].eeprom_default_v = 52.0
+    rig.units[1].eeprom_default_v = 43.5
+    text = cli.read_default_voltage(rig.bus)
+    assert "52.00 V" in text and "43.50 V" in text and "EXPERIMENTAL" in text
+
+
+def test_read_default_voltage_no_reply():
+    r = Rig(1)
+    orig = r.units[0].handle
+
+    def deaf(cmd, now):
+        if isinstance(cmd, p.CmdReadDefaultVoltage):
+            return []
+        return orig(cmd, now)
+    r.units[0].handle = deaf
+    assert cli.read_default_voltage(r.bus) == "no reply: readback not supported by this firmware"
+    r.pair.close()
+
+
+def test_main_new_commands_refuse_while_service_up(capsys):
+    up = lambda a: "/service/dbus-eltek-flatpack2: up (pid 1) 5 seconds"  # noqa: E731
+    for argv in (["park", "all"], ["release", "all"], ["read-default-voltage"]):
+        assert cli.main(["--interface", "vcan0"] + argv, runner=up) == 2
+        assert "second controller" in capsys.readouterr().err
+
+
+def test_main_park_argument_checks(capsys):
+    down = lambda a: ""  # noqa: E731
+    base = ["--interface", "vcan0"]
+    assert cli.main(base + ["park", "all", "--seconds", "0"], runner=down) == 2
+    assert cli.main(base + ["park", "all", "--park-voltage", "10"], runner=down) == 2
+    assert cli.main(base + ["park", "zz"], runner=down) == 2
+    assert cli.main(base + ["release", "99"], runner=down) == 2
+    err = capsys.readouterr().err
+    assert "--seconds" in err and "--park-voltage" in err and "cannot parse" in err
+
+
+def test_set_default_voltage_records_write_in_driver_store(rig, tmp_path):
+    from flatpack2.shelf import IdStore
+    store_path = str(tmp_path / "units.json")
+    store = IdStore(store_path)
+    for i, u in enumerate(rig.units, start=1):
+        store.set(u.serial, i)
+    cli.set_default_voltage(rig.bus, 51.5, confirmed=True, units_file=store_path,
+                            wall_clock=lambda: 1.8e9)
+    again = IdStore(store_path)
+    assert [again.get_default(u.serial) for u in rig.units] == [51.5, 51.5]
+    assert again.write_times == [1.8e9]
+
+
+def test_store_write_failure_does_not_fail_command(rig, tmp_path):
+    bad = str(tmp_path / "missing-dir" / "units.json")
+    frame, n = cli.set_default_voltage(rig.bus, 52.0, confirmed=True, units_file=bad)
+    assert n == 2

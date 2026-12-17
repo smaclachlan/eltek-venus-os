@@ -14,6 +14,8 @@ import math
 from dataclasses import dataclass
 from typing import Optional
 
+from .window import WindowState
+
 #: Lowest voltage the driver ever commands (below any LFP/Li bank's resting
 #: voltage, so the rectifiers source ~0 A). Matches protocol.DEFAULT_VOLTAGE_MIN.
 MIN_VOLTAGE_V = 43.5
@@ -86,9 +88,14 @@ class Limits:
 class Decision:
     voltage_v: float
     current_a: float
-    source: str   # 'dvcc' | 'standalone' | 'startup' | 'fallback' | 'off'
+    #: 'dvcc' | 'standalone' | 'startup' | 'fallback' | 'off', or (window
+    #: closed) one of the window reasons: mode_off, override_off,
+    #: schedule_closed, soc_target, no_schedule.
+    source: str
     state: int
     error_code: int = ERROR_NONE
+    #: Window closed: units must be parked (no current allocated).
+    park: bool = False
 
 
 def _finite(value: object) -> bool:
@@ -127,19 +134,33 @@ class ControlPolicy:
         if seen:
             self._link_seen_at = now
 
+    def link_active(self, now: float) -> bool:
+        """True if DVCC has written within ``link_timeout_s``. Independent of
+        mode and of the charge window (DVCC keeps writing while parked)."""
+        if self._link_seen_at is None or not _finite(now):
+            return False
+        return now - self._link_seen_at <= self.limits.link_timeout_s
+
     def _volts(self, v: float) -> float:
         return _clamp(v, MIN_VOLTAGE_V, self.limits.max_voltage_v)
 
     def _amps(self, a: float) -> float:
         return _clamp(a, 0.0, self.limits.max_current_a)
 
-    def decide(self, now: float, mode_on: bool, user_current_limit: float) -> Decision:
+    def decide(self, now: float, mode_on: bool, user_current_limit: float,
+               window: Optional[WindowState] = None) -> Decision:
         lim = self.limits
         if self._started_at is None and _finite(now):
             self._started_at = now
-        if not mode_on:
+        if window is not None and not window.open:
+            # Closed window (includes mode_off / override_off / soc_target).
             return Decision(self._volts(lim.off_voltage_v), self._amps(lim.off_current_a),
-                            SOURCE_OFF, STATE_OFF)
+                            window.reason, STATE_OFF, ERROR_NONE,
+                            park=True)
+        if not mode_on:
+            # /Mode off always wins, even over an open window.
+            return Decision(self._volts(lim.off_voltage_v), self._amps(lim.off_current_a),
+                            SOURCE_OFF, STATE_OFF, ERROR_NONE, park=window is not None)
 
         user = float(user_current_limit) if _finite(user_current_limit) else lim.max_current_a
         user = max(0.0, user)

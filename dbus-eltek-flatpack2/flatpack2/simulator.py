@@ -290,6 +290,12 @@ class SimulatedRectifier:
             if self.logged_in:
                 self.eeprom_default_v = cmd.voltage_v   # effective at next logout
             return []
+        if isinstance(cmd, p.CmdReadDefaultVoltage):
+            # EXPERIMENTAL, unverified on hardware; only logged-in units answer.
+            if self.logged_in and self.unit_id:
+                return [self._reply(p.FN_CAPABILITY, b"\x2B\x15\x00"
+                                    + _le16(round(self.eeprom_default_v * 100)))]
+            return []
         if isinstance(cmd, p.CmdPark):
             return self._handle_park(cmd, now)
         if isinstance(cmd, p.CmdReadCapability) and self._mine(cmd.unit_id):

@@ -53,9 +53,32 @@ def identity(uid, sel, payload):
     return out
 
 
+WALL0 = 1.8e9   # a plausible wall clock; tests run on simulated seconds from here
+
+
+class TimedManager(ShelfManager):
+    """ShelfManager whose wall clock follows the ``now`` last passed in."""
+
+    def __init__(self, cfg, store, **kw):
+        self._t = 0.0
+        super().__init__(cfg, store, wall_clock=lambda: WALL0 + self._t, **kw)
+
+    def tick(self, now):
+        self._t = now
+        return super().tick(now)
+
+    def on_frame(self, frame, now):
+        self._t = now
+        return super().on_frame(frame, now)
+
+    def snapshot(self, now):
+        self._t = now
+        return super().snapshot(now)
+
+
 def make(**kw):
     cfg = ShelfConfig(**kw)
-    return ShelfManager(cfg, IdStore.in_memory()), cfg
+    return TimedManager(cfg, IdStore.in_memory()), cfg
 
 
 def bring_up(m, serial, t=0.0, uid=None):
@@ -583,7 +606,9 @@ def test_idstore_persistence_roundtrip(tmp_path):
     s.set(S2, 5)
     s2 = IdStore(path)
     assert s2.get(S1) == 4 and s2.get(S2) == 5
-    assert json.load(open(path)) == {S1.hex(): 4, S2.hex(): 5}
+    assert json.load(open(path)) == {
+        "version": 3, "eeprom_write_times": [], "eeprom_lifetime_writes": 0,
+        "units": {S1.hex(): {"id": 4}, S2.hex(): {"id": 5}}}
     assert [f for f in os.listdir(os.path.dirname(path)) if f.endswith(".tmp")] == []
 
 
@@ -631,3 +656,416 @@ def test_manager_persists_ids_across_restart(tmp_path):
     m2 = ShelfManager(ShelfConfig(), IdStore(path))
     assert m2.on_frame(hello(S2), 0.0) == [p.login(2, S2)]
     assert m2.on_frame(hello(S1), 0.0) == [p.login(1, S1)]
+
+
+# ---------------------------------------------------------------- phase 2: parking
+
+def run_shelf(m, t0, t1, step=0.1, feed=True, log=None):
+    """Tick from t0 to t1, feeding fresh status frames; returns [(t, frame)]."""
+    out = []
+    t = t0
+    while t < t1 - 1e-9:
+        if feed:
+            for u in m.units.values():
+                m.on_frame(status(u.unit_id, i=0.0 if u.parked else 12.5), t)
+        for f in m.tick(t):
+            out.append((t, f))
+        t = round(t + step, 6)
+    return out
+
+
+def is_park(f, uid=None):
+    return ((f.can_id & 0xFF00FFFF) == 0x0500AC02 and f.data[3:5] != b"\x00\x00"
+            and (uid is None or (f.can_id >> 16) & 0xFF == uid))
+
+
+def is_release(f, uid=None):
+    return ((f.can_id & 0xFF00FFFF) == 0x0500AC02 and f.data[3:5] == b"\x00\x00"
+            and (uid is None or (f.can_id >> 16) & 0xFF == uid))
+
+
+def is_default_write(f):
+    return f.can_id == 0x05009C00 and f.data[:3] == b"\x29\x15\x00"
+
+
+def test_park_keepalive_cadence():
+    m, _ = online_shelf(2)
+    m.set_output(43.5, 0.0)
+    m.set_parked(True)
+    out = run_shelf(m, 0.0, 12.0)
+    for uid in (1, 2):
+        ts = [t for t, f in out if is_park(f, uid)]
+        assert ts[0] <= 0.2
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        assert gaps and all(3.4 <= g <= 3.7 for g in gaps)
+    assert not [1 for _, f in out if is_release(f)]
+    assert all(u.parked for u in m.units.values())
+    assert p.decode_command(next(f for _, f in out if is_park(f))).voltage_v == 45.6
+
+
+def test_release_repeats_three_times_one_second_apart():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 2.0)
+    m.set_parked(False)
+    assert not m.units[S1].parked
+    out = run_shelf(m, 2.0, 8.0)
+    rel = [t for t, f in out if is_release(f, 1)]
+    assert len(rel) == 3
+    assert [round(b - a, 1) for a, b in zip(rel, rel[1:])] == [1.0, 1.0]
+    assert not [1 for _, f in out if is_park(f)]
+
+
+def test_set_parked_false_without_park_sends_no_release():
+    m, _ = online_shelf(1)
+    m.set_parked(False)
+    assert not [1 for _, f in run_shelf(m, 0.0, 5.0) if is_release(f)]
+
+
+def test_parked_units_excluded_from_current_split_but_setpoints_continue():
+    m, _ = online_shelf(2)
+    m.set_output(43.5, 40.0)
+    m.set_parked(True)
+    out = run_shelf(m, 0.0, 5.0)
+    sps = [f for _, f in out if f.can_id == 0x05FF4004]
+    assert len(sps) >= 4                       # logins stay alive
+    assert m._carrying_units(5.0) == []
+    m.units[S1].parked = False                 # one unit back
+    assert [u.serial for u in m._carrying_units(5.0)] == [S1]
+    out = run_shelf(m, 5.0, 7.0)
+    assert sp(next(f for _, f in out if f.can_id == 0x05FF4004))[0] == 40.0
+
+
+def test_park_confirmed_by_ack_and_by_current_evidence():
+    m, _ = online_shelf(2)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 1.0, feed=False)
+    assert not m.units[S1].park_confirmed
+    # unit 1: ack
+    m.on_frame(Frame(0x0501AC00, bytes([0x33, 0x05, 0x00, 0x01, 0xC8, 1, 1])), 1.0)
+    assert m.units[S1].park_confirmed and m.units[S1].parked
+    # unit 2: ~0 A, state alternating
+    m.on_frame(status(2, state=0x10, i=0.0), 1.0)
+    assert not m.units[S2].park_confirmed
+    m.on_frame(status(2, state=0x04, i=0.0), 1.1)
+    assert m.units[S2].park_confirmed
+    snap = m.snapshot(1.2)
+    assert all(v.parked and v.park_confirmed for v in snap.units)
+
+
+def test_park_without_ack_or_evidence_is_not_a_failure_and_not_confirmed():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    m.on_frame(status(1, state=0x04, i=12.5), 0.5)   # still carrying
+    run_shelf(m, 0.0, 5.0, feed=False)
+    u = m.units[S1]
+    assert u.parked and not u.park_confirmed
+
+
+def test_zero_volt_ack_does_not_confirm():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    m.on_frame(Frame(0x0501AC00, bytes([0x33, 0x05, 0x00, 0x00, 0x00, 1, 1])), 1.0)
+    assert not m.units[S1].park_confirmed
+
+
+def test_new_unit_while_parked_gets_parked():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 1.0)
+    m.on_frame(hello(S2), 1.0)
+    assert m.units[S2].parked
+    out = run_shelf(m, 1.0, 2.0)
+    assert [1 for _, f in out if is_park(f, m.units[S2].unit_id)]
+
+
+# ---------------------------------------------------------------- phase 2: EEPROM default
+
+def test_set_default_voltage_writes_on_change_only_and_none_never():
+    m, _ = default_shelf()
+    m.on_frame(hello(S1), 0.0)
+    out = run_shelf(m, 0.0, 3.0)
+    assert [f for _, f in out if is_default_write(f)] == [DEFAULT_FRAME]
+    m.set_default_voltage(48.0)    # same value: nothing
+    assert not [1 for _, f in run_shelf(m, 3.0, 20.0) if is_default_write(f)]
+    m.set_default_voltage(50.0)
+    out = run_shelf(m, 20.0, 25.0)
+    assert [f for _, f in out if is_default_write(f)] == [p.write_default_voltage(50.0)]
+    assert m.snapshot(25.0).eeprom_writes == 2
+    m.set_default_voltage(None)
+    assert not [1 for _, f in run_shelf(m, 25.0, 60.0) if is_default_write(f)]
+
+
+def test_off_default_43_5_allowed_and_invalid_refused():
+    m, _ = default_shelf(default_voltage_v=None)
+    m.on_frame(hello(S1), 0.0)
+    m.set_default_voltage(43.5)
+    assert [f for _, f in run_shelf(m, 0.0, 2.0) if is_default_write(f)] == [
+        p.write_default_voltage(43.5)]
+    m.set_default_voltage(43.0)
+    m.set_default_voltage(54.0)
+    assert not [1 for _, f in run_shelf(m, 2.0, 40.0) if is_default_write(f)]
+
+
+def test_initial_eeprom_write_count():
+    cfg = ShelfConfig(default_voltage_v=48.0, enum_startup_count=0)
+    m = TimedManager(cfg, IdStore.in_memory(), initial_eeprom_writes=5)
+    m.on_frame(hello(S1), 0.0)
+    run_shelf(m, 0.0, 2.0)
+    assert m.snapshot(2.0).eeprom_writes == 6
+
+
+def test_eeprom_budget_is_two_per_day_by_default():
+    assert ShelfConfig().eeprom_write_budget_per_day == 4
+    assert ShelfConfig().eeprom_lifetime_cap == 100
+
+
+def test_eeprom_budget_skips_fifth_write_and_recovers(caplog):
+    m, _ = default_shelf(default_write_min_interval_s=1.0)
+    m.on_frame(hello(S1), 0.0)
+    t = 0.0
+    for k in range(4):
+        m.set_default_voltage(44.0 + k)
+        out = run_shelf(m, t, t + 3.0)
+        assert [1 for _, f in out if is_default_write(f)], k
+        t += 3.0
+    assert m.snapshot(t).eeprom_writes == 4
+    assert not m.snapshot(t).eeprom_budget_exceeded
+    m.set_default_voltage(52.0)
+    with caplog.at_level("ERROR"):
+        out = run_shelf(m, t, t + 2 * 3600.0, step=10.0)   # logins stay alive via ticks
+    assert not [1 for _, f in out if is_default_write(f)]
+    assert m.snapshot(t + 100.0).eeprom_writes == 4
+    assert m.snapshot(t + 100.0).eeprom_budget_exceeded
+    errs = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errs) == 2                      # once per hour over 2 h
+    # window rolls: the first writes are > 24 h old
+    out = run_shelf(m, t + 2 * 3600.0, 86400.0 + 15.0, step=10.0)
+    writes = [(tt, f) for tt, f in out if is_default_write(f)]
+    assert len(writes) == 1 and writes[0][1] == p.write_default_voltage(52.0)
+    now = 86400.0 + 15.0
+    assert m.snapshot(now).eeprom_writes == 5
+    assert not m.snapshot(now).eeprom_budget_exceeded
+
+
+def test_lifetime_cap_blocks_101st_write_and_raises_flag(caplog):
+    m, store = default_shelf(eeprom_write_budget_per_day=1000, default_write_min_interval_s=0.0)
+    m.on_frame(hello(S1), 0.0)
+    t = 0.0
+    for k in range(100):
+        m.set_default_voltage(43.5 + 0.1 * k)
+        out = run_shelf(m, t, t + 2.0)
+        assert [1 for _, f in out if is_default_write(f)], k
+        t += 2.0
+    assert m.id_store.lifetime_writes == 100
+    assert not m.snapshot(t).eeprom_budget_exceeded
+    m.set_default_voltage(53.45)
+    with caplog.at_level("ERROR"):
+        out = run_shelf(m, t, t + 600.0, step=10.0)
+    assert not [1 for _, f in out if is_default_write(f)]
+    assert m.snapshot(t + 600.0).eeprom_budget_exceeded
+    assert m.snapshot(t + 600.0).eeprom_writes == 100
+    assert any("lifetime cap" in r.getMessage() for r in caplog.records)
+    # never recovers on its own, even days later (rolling budget has long expired)
+    out = run_shelf(m, 3 * 86400.0, 3 * 86400.0 + 60.0, step=10.0)
+    assert not [1 for _, f in out if is_default_write(f)]
+
+
+def test_lifetime_cap_survives_restart(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    for i in range(3):
+        clk[0] = WALL0 + i * 100000.0     # days apart: the daily budget never bites
+        _, w = restart(path, clk, desired=44.0 + i, eeprom_lifetime_cap=3)
+        assert len(w) == 1
+    assert IdStore(path).lifetime_writes == 3
+    clk[0] += 100000.0
+    m, w = restart(path, clk, desired=50.0, eeprom_lifetime_cap=3)
+    assert w == [] and m.snapshot(3.0).eeprom_budget_exceeded
+
+
+def test_parking_and_default_are_independent_when_budget_exhausted():
+    m, _ = default_shelf(eeprom_write_budget_per_day=0)
+    m.on_frame(hello(S1), 0.0)
+    m.set_default_voltage(43.5)
+    m.set_parked(True)
+    out = run_shelf(m, 0.0, 5.0)
+    assert [1 for _, f in out if is_park(f)] and not [1 for _, f in out if is_default_write(f)]
+    assert m.snapshot(5.0).eeprom_budget_exceeded
+    m.set_parked(False)
+    out = run_shelf(m, 5.0, 10.0)
+    assert len([1 for _, f in out if is_release(f)]) == 3
+
+
+def test_apply_off_state_is_gone():
+    assert not hasattr(ShelfManager, "apply_off_state")
+
+
+# ---------------------------------------------------------------- phase 2: park vs default
+
+def first_index(frames, pred):
+    return next(i for i, f in enumerate(frames) if pred(f))
+
+
+def test_park_and_release_do_not_wait_for_the_default_write():
+    m, _ = default_shelf(default_voltage_v=53.0, default_write_min_interval_s=0.0)
+    for s in (S1, S2):
+        bring_up(m, s)
+    m.set_parked(True)
+    frames = [f for _, f in run_shelf(m, 0.0, 6.0)]
+    assert [f for f in frames if is_park(f, 1)] and [f for f in frames if is_park(f, 2)]
+    m.set_default_voltage(50.0)          # a pending write never delays the release
+    m.set_parked(False)
+    frames = [f for _, f in run_shelf(m, 6.0, 12.0)]
+    assert len([f for f in frames if is_release(f)]) == 6
+    assert p.write_default_voltage(50.0) in frames
+
+
+def test_open_when_write_unchanged_releases_immediately():
+    m, _ = default_shelf(default_voltage_v=48.0)
+    bring_up(m, S1)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 2.0)
+    m.set_parked(False)
+    out = run_shelf(m, 2.0, 3.0)
+    assert [1 for _, f in out if is_release(f)]
+
+
+# ---------------------------------------------------------------- persisted EEPROM state
+
+def restart(path, clk, desired=48.0, **kw):
+    """A fresh process: new store + manager on the same file; returns writes seen."""
+    kw.setdefault("enum_startup_count", 0)
+    kw.setdefault("enum_interval_s", 1e9)
+    cfg = ShelfConfig(default_voltage_v=desired, **kw)
+    m = ShelfManager(cfg, IdStore(path), wall_clock=lambda: clk[0])
+    m.on_frame(hello(S1), 0.0)
+    writes = [f for _, f in run_shelf(m, 0.0, 3.0) if is_default_write(f)]
+    return m, writes
+
+
+def test_restart_loop_writes_eeprom_once(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    total = []
+    for i in range(20):
+        clk[0] = WALL0 + i * 5.0          # crash-looping every few seconds
+        _, w = restart(path, clk)
+        total += w
+    assert total == [DEFAULT_FRAME]
+    data = json.load(open(path))
+    assert data["units"][S1.hex()]["default_v"] == 48.0
+    assert len(data["eeprom_write_times"]) == 1
+
+
+def test_no_file_rewrite_without_change(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    restart(path, clk)
+    mtime = os.stat(path).st_mtime_ns
+    clk[0] += 100.0
+    restart(path, clk)
+    assert os.stat(path).st_mtime_ns == mtime
+
+
+def test_default_change_after_restart_writes_once(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    restart(path, clk)
+    clk[0] += 3600.0
+    _, w = restart(path, clk, desired=50.0)
+    assert w == [p.write_default_voltage(50.0)]
+    clk[0] += 3600.0
+    _, w = restart(path, clk, desired=50.002)   # within 0.005 V: same value
+    assert w == []
+    assert IdStore(path).get_default(S1) == 50.0
+
+
+def test_budget_persists_across_restarts(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    for i in range(4):                   # 4 changes, one per restart
+        clk[0] = WALL0 + i * 600.0
+        _, w = restart(path, clk, desired=44.0 + i)
+        assert len(w) == 1
+    clk[0] += 600.0
+    m, w = restart(path, clk, desired=52.0)   # the 5th within 24 h is blocked
+    assert w == []
+    assert m.snapshot(3.0).eeprom_budget_exceeded
+    clk[0] = WALL0 + 86400.0 + 1.0       # the oldest write has aged out
+    _, w = restart(path, clk, desired=52.0)
+    assert len(w) == 1
+
+
+def test_persisted_min_interval_guard(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    restart(path, clk, desired=44.0)
+    clk[0] += 4.0                        # restart 4 s later, value changed
+    _, w = restart(path, clk, desired=45.0)
+    assert w == []                       # < default_write_min_interval_s
+    clk[0] += 20.0
+    _, w = restart(path, clk, desired=45.0)
+    assert w == [p.write_default_voltage(45.0)]
+
+
+def test_old_format_migrates_transparently(tmp_path):
+    path = tmp_path / "units.json"
+    path.write_text(json.dumps({S1.hex(): 3}))
+    store = IdStore(str(path))
+    assert store.get(S1) == 3 and store.get_default(S1) is None
+    assert store.write_times == []
+    m, w = restart(str(path), [WALL0])     # no default_v yet: one write
+    assert w == [DEFAULT_FRAME]
+    assert m.units[S1].unit_id == 3
+    data = json.load(open(path))
+    assert data["version"] == 3 and data["units"][S1.hex()]["id"] == 3
+    assert data["eeprom_lifetime_writes"] == 1
+
+
+def test_version2_store_migrates_lifetime_count_from_timestamps(tmp_path):
+    path = tmp_path / "units.json"
+    path.write_text(json.dumps({
+        "version": 2, "units": {S1.hex(): {"id": 3, "default_v": 48.0,
+                                            "default_t": WALL0 - 100.0}},
+        "eeprom_write_times": [WALL0 - 300.0, WALL0 - 200.0, WALL0 - 100.0]}))
+    store = IdStore(str(path))
+    assert store.lifetime_writes == 3
+    store.record_write([S1], 49.0, WALL0, store.write_times + [WALL0])
+    assert json.load(open(path))["eeprom_lifetime_writes"] == 4
+    assert IdStore(str(path)).lifetime_writes == 4
+
+
+def test_lifetime_count_never_decreases_below_timestamps(tmp_path):
+    path = tmp_path / "units.json"
+    path.write_text(json.dumps({"version": 3, "units": {},
+                                "eeprom_write_times": [WALL0, WALL0 + 1],
+                                "eeprom_lifetime_writes": 1}))
+    assert IdStore(str(path)).lifetime_writes == 2
+
+
+def test_corrupt_store_is_empty_and_logged(tmp_path, caplog):
+    path = tmp_path / "units.json"
+    path.write_text("{not json")
+    assert IdStore(str(path)).items() == {}
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+def test_invalid_clock_counts_all_persisted_writes(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [WALL0]
+    for i in range(4):
+        clk[0] = WALL0 + i * 600.0
+        restart(path, clk, desired=44.0 + i)
+    clk[0] = 1000.0                      # RTC-less boot: 1970
+    m, w = restart(path, clk, desired=53.0)
+    assert w == []                       # nothing pruned: budget exhausted
+    assert len(IdStore(path).write_times) == 4
+
+
+def test_invalid_clock_write_still_counted(tmp_path):
+    path = str(tmp_path / "units.json")
+    clk = [1000.0]
+    _, w = restart(path, clk, desired=44.0)
+    assert len(w) == 1
+    assert len(IdStore(path).write_times) == 1

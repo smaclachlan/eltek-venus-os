@@ -18,10 +18,33 @@ def test_defaults_load_and_validate():
     assert cfg.can.interface == "can1" and cfg.can.bitrate == 125000
     assert cfg.can.configure_link is True and cfg.can.restart_ms == 100
     assert cfg.max_units == 4
-    assert cfg.shelf.default_voltage_v == 52.0
+    assert cfg.shelf.default_voltage_v == 43.5     # fail-safe off
     assert cfg.limits == Limits()
     assert cfg.shelf.max_voltage_v == cfg.limits.max_voltage_v
     assert cfg.shelf.ovp_voltage_v == cfg.limits.ovp_voltage_v
+
+
+def test_window_defaults():
+    cfg = config.load(base_dir=BASE)
+    w = cfg.window
+    assert w.respect_ess_soc_target is True and w.no_schedule_policy == "on"
+    assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_default_voltage_v")
+    assert cfg.shelf.park_voltage_v == 45.6
+    assert cfg.shelf.eeprom_write_budget_per_day == 4 and cfg.shelf.eeprom_lifetime_cap == 100
+    assert cfg.shelf.park_keepalive_s == 3.5 and cfg.shelf.release_repeats == 3
+
+
+def test_window_overrides(tmp_path):
+    cfg = load_with(tmp_path, "[window]\nrespect_ess_soc_target = no\n"
+                              "no_schedule_policy = off\n"
+                              "[shelf]\npark_voltage_v = 46\neeprom_write_budget_per_day = 4\n"
+                              "eeprom_lifetime_cap = 20\n"
+                              "[timing]\npark_keepalive_s = 2.5\nrelease_repeats = 2\n")
+    assert cfg.window.respect_ess_soc_target is False
+    assert cfg.window.no_schedule_policy == "off"
+    assert cfg.shelf.eeprom_lifetime_cap == 20
+    assert cfg.shelf.park_voltage_v == 46.0 and cfg.shelf.eeprom_write_budget_per_day == 4
+    assert cfg.shelf.park_keepalive_s == 2.5 and cfg.shelf.release_repeats == 2
 
 
 def test_override_merges(tmp_path):
@@ -35,9 +58,40 @@ def test_override_merges(tmp_path):
     assert cfg.max_units == 6
 
 
-def test_empty_default_voltage_disables(tmp_path):
+def test_failsafe_defaults():
+    cfg = config.load(base_dir=BASE)
+    assert cfg.failsafe == config.FailsafeConfig("off", 52.0, True)
+    assert cfg.failsafe_voltage == 43.5 and cfg.shelf.default_voltage_v == 43.5
+
+
+def test_failsafe_charge_mode(tmp_path):
+    cfg = load_with(tmp_path, "[failsafe]\nmode = charge\ncharge_voltage = 52.5\n")
+    assert cfg.failsafe.mode == "charge" and cfg.failsafe_voltage == 52.5
+    assert cfg.shelf.default_voltage_v == 52.5
+
+
+def test_failsafe_off_ignores_charge_voltage(tmp_path):
+    cfg = load_with(tmp_path, "[failsafe]\nmode = off\ncharge_voltage = 50\n")
+    assert cfg.failsafe_voltage == 43.5
+
+
+def test_legacy_default_voltage_maps_to_charge(tmp_path, caplog):
+    cfg = load_with(tmp_path, "[shelf]\ndefault_voltage = 51.5\n")
+    assert cfg.failsafe.mode == "charge" and cfg.failsafe_voltage == 51.5
+    assert "deprecated" in caplog.text
+
+
+def test_failsafe_wins_over_legacy(tmp_path, caplog):
+    cfg = load_with(tmp_path, "[shelf]\ndefault_voltage = 51.5\n"
+                              "[failsafe]\nmode = off\n")
+    assert cfg.failsafe.mode == "off" and cfg.failsafe_voltage == 43.5
+    assert "ignored because [failsafe] is set" in caplog.text
+
+
+def test_legacy_empty_default_voltage_never_writes(tmp_path, caplog):
     cfg = load_with(tmp_path, "[shelf]\ndefault_voltage =\n")
-    assert cfg.shelf.default_voltage_v is None
+    assert cfg.failsafe_voltage is None and cfg.shelf.default_voltage_v is None
+    assert "deprecated" in caplog.text
 
 
 @pytest.mark.parametrize("text, msg", [
@@ -48,11 +102,24 @@ def test_empty_default_voltage_disables(tmp_path):
     ("[limits]\nfallback_voltage_v = 60\n", "fallback_voltage_v"),
     ("[shelf]\nmax_units = 0\n", "max_units"),
     ("[shelf]\nmax_units = 17\n", "max_units"),
-    ("[shelf]\ndefault_voltage = 60\n", "default_voltage"),
-    ("[shelf]\ndefault_voltage = 54.0\n", "default_voltage"),   # > max_voltage_v 53.5
+    ("[shelf]\ndefault_voltage = 60\n", "charge_voltage"),
+    ("[shelf]\ndefault_voltage = 54.0\n", "charge_voltage"),   # > max_voltage_v 53.5
+    ("[shelf]\ndefault_voltage = abc\n", "not a number"),
+    ("[failsafe]\nmode = maybe\n", "mode must be"),
+    ("[failsafe]\ncharge_voltage = 43.0\n", "charge_voltage"),     # < 43.5
+    ("[failsafe]\ncharge_voltage = 53.6\n", "charge_voltage"),     # > max_voltage_v
+    ("[failsafe]\ncharge_voltage = nan\n", "charge_voltage"),
+    ("[failsafe]\nbogus = 1\n", "unknown key"),
     ("[can]\nbitrate = fast\n", "bitrate"),
     ("[can]\nconfigure_link = maybe\n", "configure_link"),
     ("[timing]\nstale_s = 0\n", "stale_s"),
+    ("[window]\nno_schedule_policy = maybe\n", "no_schedule_policy"),
+    ("[window]\neeprom_swap = true\n", "unknown key"),
+    ("[window]\noff_default_voltage_v = 44\n", "unknown key"),
+    ("[shelf]\npark_voltage_v = 30\n", "park_voltage_v"),
+    ("[shelf]\neeprom_write_budget_per_day = 0\n", "eeprom_write_budget_per_day"),
+    ("[shelf]\neeprom_lifetime_cap = 0\n", "eeprom_lifetime_cap"),
+    ("[timing]\nrelease_repeats = 0\n", "release_repeats"),
 ])
 def test_invalid_rejected(tmp_path, text, msg):
     with pytest.raises(config.ConfigError, match=msg):
