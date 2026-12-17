@@ -2,55 +2,61 @@
 
 A Venus OS (Victron GX) driver for **Eltek Flatpack2** rectifier shelves over CAN.
 
-The shelf appears in Venus OS as a DVCC-managed charger (`com.victronenergy.alternator`).
-Your BMS's charge voltage and current limits steer the rectifiers automatically, and the
-current is shared correctly with the Multi/Quattro and MPPTs.
+The shelf appears as a DVCC-managed charger (`com.victronenergy.alternator`).
+Your BMS's charge voltage and current limits steer the rectifiers, an ESS
+charge schedule decides when they may run, and anything uncertain parks them.
 
-> Status: **under development, not yet hardware-verified.** Do not connect it to a battery bank yet.
+> Status: **not hardware-verified.** Do not connect it to a battery bank until
+> you have worked through [docs/COMMISSIONING.md](docs/COMMISSIONING.md).
 
-- Design: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md), derived from
-  [ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome) (MIT)
+## Origin
 
-## Acknowledgements / Origin
-
-This driver is a Python port, for Venus OS, of
-[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome),
-an ESP32/ESPHome controller for Flatpack2 rectifiers. The protocol
-reverse-engineering, the CAN behaviour and the controller logic (discovery,
-login, setpoint, parking) come from that project; our
-[docs/PROTOCOL.md](docs/PROTOCOL.md) is derived from its protocol notes.
-It is released under the MIT licence; its notice is reproduced in
-[NOTICE](NOTICE). Many thanks to its author and contributors.
+A Python port, for Venus OS, of
+[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome)
+(ESP32/ESPHome, MIT). The protocol reverse-engineering, CAN behaviour and
+controller logic (discovery, login, setpoint, parking) come from that project,
+and [docs/PROTOCOL.md](docs/PROTOCOL.md) is derived from its notes. Its licence
+notice is in [NOTICE](NOTICE). Many thanks to its author and contributors.
 
 ## Quick start
 
-The service installs **stopped** and stays down until you have chosen a CAN
-interface, so it cannot touch the wrong port (never use the BMS-Can port).
-
-1. Copy `dbus-eltek-flatpack2/` to `/data/etc/` on the GX (`scp -O` if the GX
-   refuses SFTP) and run `install.sh`; the service stays down.
-2. Find the right port (`cat /etc/venus/canbus_ports`,
-   `ip -details link show type can`), set `[can] interface` in `config.ini`,
-   then set `[limits]` and `[failsafe]`.
-3. Dry-run with the simulator, re-run `install.sh`, then `svc -u /service/dbus-eltek-flatpack2`.
+The service installs **stopped** and stays down until `[can] interface` and
+`[limits] max_current_a` are set. Never use the BMS-Can port.
 
 ```sh
 scp -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/
 ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/install.sh     # service stays down
 ```
 
-Full steps: [docs/INSTALL.md](docs/INSTALL.md), then
-[docs/COMMISSIONING.md](docs/COMMISSIONING.md) before connecting a battery.
+Then in `/data/etc/dbus-eltek-flatpack2/config.ini` (find the port with
+`cat /etc/venus/canbus_ports` and `ip -details link show type can`):
 
-The onboard VE.Can port's profile must be set to *Disabled*. Use
-`tools/flatpack2-cli.py` (`scan`, `info`, `sniff`, `set-default-voltage`) for
-commissioning, with the service stopped.
+```ini
+[can]
+interface = can1              ; required; EXAMPLE only
+[limits]
+max_current_a = 40            ; required; your DC cabling or fuse rating
+max_voltage_v = 53.2          ; default 53.5
+park_on_zero_current = false  ; default
+[failsafe]
+voltage = off                 ; default; or a voltage to charge at if the driver stops
+readback = false              ; default
+```
+
+Re-run `install.sh`, then `svc -u /service/dbus-eltek-flatpack2`. Set the
+onboard VE.Can port's profile to *Disabled*.
+
+## Docs
+
+- [INSTALL.md](docs/INSTALL.md): install, configure, run, CLI, GUI pages
+- [COMMISSIONING.md](docs/COMMISSIONING.md): safe bring-up checklist and hardware verification table
+- [ARCHITECTURE.md](docs/ARCHITECTURE.md): modules, control rules, fail-safe, D-Bus paths
+- [PROTOCOL.md](docs/PROTOCOL.md): the CAN protocol
 
 ## Development
 
 ```sh
 git clone --recurse-submodules https://github.com/smaclachlan/eltek-venus-os
 pip install pytest hypothesis ruff
-pytest
+ruff check . && pytest -q
 ```

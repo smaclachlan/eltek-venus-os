@@ -74,11 +74,14 @@ Example, 12.5 A, 53.50 V measured and target, OVP 59.50 V:
 - The current field is **per rectifier**: configured total / active units.
 - `FF FF` = no limit (Smartpack sends it when limitation is off).
 - Field 2 is the measured bus voltage, field 3 the target; sending the target
-  in both works.
+  in both works, and that is what the driver does.
+- Upstream never sends 0 A or `FF FF`; behaviour at 0 is undocumented. The
+  driver floors the per-unit current at **0.1 A** and expresses "no output" by
+  parking.
 - Per-unit `0x05<id>4004` is the ID rectifiers *transmit* status on; sending
   it is ignored.
 
-### Park / release (per unit; phase 2)
+### Park / release (per unit)
     park     0x05XXAC02   7B 04 00 <V*10 BE> 01 01
     ack      0x05XXAC00   33 05 00 <V*10 BE> 01 01   (from the rectifier, 3-33 ms later)
     release  0x05XXAC02   7B 04 00 00 00 01 01       (zero volts)
@@ -103,7 +106,14 @@ Example, 12.5 A, 53.50 V measured and target, OVP 59.50 V:
 Unit byte is 0: reaches every logged-in rectifier. Takes effect when the unit
 next logs out; it is the voltage the rectifier reverts to when the controller
 disappears. Example 48.00 V: `29 15 00 C0 12`. Flash wear: do not repeat in a
-loop.
+loop (the driver writes once per unit, at most 100 times per store). The lowest
+value the driver or CLI writes is 43.7 V (upstream's `voltage_min`), not 43.5 V.
+
+### Read EEPROM default voltage (experimental)
+    ID 0x05009C00   28 15 00
+**Unverified on hardware.** Inferred from the grammar (read op = write op - 1).
+The driver sends it only with `[failsafe] readback = true`, and the CLI for
+`read-default-voltage` and `set-default-voltage --readback`.
 
 ### Read available max current (per unit)
     ID 0x05XX9C00   request 20 01 00  ->  response 23 01 00 <LE16 deci-amps>
@@ -172,7 +182,7 @@ Example: 28 C inlet, 12.5 A, 53.50 V, 230 V in, 41 C outlet:
   gets the same ID.
 - Walk-in ~5-6 s (short) or 60 s (long); release-to-full ~11 s.
 
-## 7. Efficiency management (phase 2 reference)
+## 7. Efficiency management (reference only, not implemented)
 
 Smartpack behaviour: sheds below ~50% of installed capacity, target band
 50-80% per running unit; redundant mode keeps ideal+1 running; shuffle time
@@ -204,7 +214,7 @@ is the upstream document (UPD).
    `x[6]<<8|x[5]`; `x[0]` inlet, `x[7]` outlet (YAML).
 6. **Status rate**: the YAML comment says status arrives "about ten times a
    second" (~100 ms per unit). Online timeout is 3 s (`ONLINE_TIMEOUT_MS`).
-   The ARCHITECTURE simulator figure of 200 ms is a safe conservative value.
+   The simulator also sends status every 100 ms.
 7. **Setpoint**: broadcast on `0x05FF4004` once per second by the 1 s
    allocator while at least one unit is active, with data
    `[I LE][V LE][V LE][OVP LE]` (target sent as both measured and target).
@@ -226,7 +236,7 @@ is the upstream document (UPD).
     selector 00/04 itself (UPD does).
 11. **Login refresh**: every 5 s, only for slots still active; the YAML
     stops refreshing a unit silent for 12 s (`login_grace_ms`) so its login
-    can lapse (YAML). It also says login expires after "roughly 12.8 seconds".
+    can lapse (YAML); this driver gives up after 60 s. It also says login expires after "roughly 12.8 seconds".
 12. **Enumeration prompt**: `0x0500BC02 6D 30 00` three times at boot (4 s
     after start, 1.5 s apart) then every 30 s (YAML).
 13. **Park**: `0x0500AC02 | unit<<16`, data `7B 04 00 hi lo 01 01` with
@@ -237,4 +247,4 @@ is the upstream document (UPD).
     honoured on the unit-byte-zero form" (YAML).
 15. **Adoption**: logged-in units that never hello are adopted by address from
     status frames after a 20 s holdoff; this project instead uses the
-    enumeration prompt to learn serials (design choice, see ARCHITECTURE).
+    enumeration prompt to learn serials (design choice).
