@@ -119,7 +119,7 @@ bitrate of ports with an active profile. The port's profile must be set to
 **Disabled** in *Settings -> Services -> VE.Can port*. The driver then
 configures 125 kbit/s itself. If the link later goes down or the bitrate
 changes under us, log it, reconfigure (rate-limited to once per 30 s), and
-carry on. This is a **hardware verification item**: see section 8.
+carry on. `LinkConfigurator.ensure()` is rate-limited as a whole (30 s); the mainloop additionally checks `is_link_up()` (cheap sysfs read) every tick and catches `TransportError` from send/recv (ENETDOWN) to trigger `ensure()` + reopen. This is a **hardware verification item**: see section 8.
 
 ### 3.3 `shelf.py` (pure state machine, clock injected)
 
@@ -135,11 +135,11 @@ class ShelfManager:
 
 Behaviour (timings from PROTOCOL.md section 8; all in `ShelfConfig`, defaults below):
 - **Discovery**: on `Hello` or `LoginRequest`, register the unit (serial). Assign `unit_id` via `IdStore`. Respect a unit's existing ID if it arrives on `0x05XX4400` with XX != 0; otherwise allocate the lowest free 1..0x3F. Persist the serial->id map (JSON file, atomic write; path configurable, default `/data/etc/dbus-eltek-flatpack2/units.json`).
-- **Login**: send `login()` for every known unit on discovery and every `login_refresh_s=5`. Expiry on the rectifier side is about 15 s.
+- **Login**: send `login()` for every known unit on discovery and every `login_refresh_s=5`. Expiry on the rectifier side is ~12.8 s (YAML) to ~15 s (PROTOCOL.md); 5 s refresh gives margin for both.
 - **Enumeration prompt**: at startup, then every `enum_interval_s=30`.
 - **Setpoint broadcast** every `setpoint_interval_s=1.0` once at least one unit is logged in. measured_v = median of fresh units' voltages (fallback: target). Current field = `total_current / n_carrying_units` (D4: all units carry in v1), capped at each unit's last known capability. `None` = no limit (`FF FF`) only if config allows it; the default sends the configured max.
 - **Polling**: capability every `capability_interval_s=30` per unit. Identity once per unit (model, part number, build date). Warnings/alarms when status state is 08/0C, and every `alarm_poll_s=30` otherwise.
-- **Staleness**: a unit with no `Status` for `stale_s=5` is `online=False`. Remove it from the active count, but keep it in the registry.
+- **Staleness**: a unit with no `Status` for `stale_s=3` (reference YAML online timeout) is `online=False`. Remove it from the active count, but keep it in the registry.
 - **Default-voltage (D3)**: if `cfg.default_voltage_v` is set, send `write_default_voltage()` once per process lifetime after the first unit logs in, and again when a new serial is discovered. EEPROM wear note in the code. Never send it if the value is outside 43.5..57.6 V or above `cfg.max_voltage_v`.
 - Snapshot aggregates: total current, bus voltage (median), total power, AC input V (mean), max temperatures, worst state, OR of alarm/warning bits, online count, total available capability.
 - **Phase-2 hook**: `Unit.parked: bool` (always False in v1), and the carrying-unit set is computed by one method `_carrying_units()` that phase 2 overrides.
@@ -222,7 +222,7 @@ Mapping from ShelfSnapshot+Decision to the path dict must be a **pure function**
 
 `SimulatedRectifier(serial, model='FLATPACK2 48/2000 HE', max_current_a=41.7)`:
 emits hello when logged out, login request every ~16 s; accepts login (stores
-ID); status every 200 ms (ESP shows ~0.2 s; confirm from the YAML) with a simple
+ID); status every 100 ms (reference YAML: ~10 Hz per unit) with a simple
 model: output voltage tracks the setpoint when logged in, else the EEPROM
 default; current from a `LoadModel` (a constant-voltage battery with internal
 resistance, shared between units); login expires 15 s after the last addressed
