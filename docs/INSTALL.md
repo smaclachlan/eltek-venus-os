@@ -203,11 +203,12 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
   and `/Control/OverrideExpires`;
 - `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage`: must
   match your `[failsafe]`;
-- `/Control/FailsafeVerified`: 1 only once a read-back confirmed the written
-  fail-safe voltage; 0 or empty means **unverified** (see "Fail-safe write" below);
+- `/Control/FailsafeVerified`: 1 only once a read-back confirmed the fail-safe
+  voltage; empty means **unverified** (the default); 0 means a mismatch persisted
+  after retries (see "Fail-safe write" below);
 - `/Mgmt/ProcessName` = `dbus-eltek-flatpack2` and `/ProductId` = `0xB091`;
 - `/Control/EepromWrites` (writes so far; expect 1 per unit after commissioning)
-  and `/Control/EepromBudgetExceeded` (1 means a wear guard stopped a write);
+  and `/Control/EepromBudgetExceeded` (1 means the lifetime cap or an unhealthy store stopped a write);
 - `/Units/<n>/Parked` and `/Units/<n>/ParkConfirmed`.
 
 ## Behaviour worth knowing (ARCHITECTURE.md section 9)
@@ -249,14 +250,21 @@ history (the wear counters especially).
 ### Fail-safe write
 
 The driver writes the fail-safe voltage to the rectifiers' EEPROM automatically,
-but only under strict conditions: every target unit online, a status frame seen
-*after* its latest login, at least 3 login refreshes (10 s) logged in, a cleanly
-loaded and saved unit store, a valid clock, and the wear budgets allowing it.
-A write counts only once the frame was actually sent. Until a read-back confirms
-it (`[failsafe] verify_readback = true`, default false because the read-back
-frame is unverified on hardware) `/Control/FailsafeVerified` stays 0 and the
-GUI shows "unverified". Treat it as unverified until you have done the service
-stop test (COMMISSIONING.md section 9).
+in a simple way, per unit: with `[failsafe] readback = true` it first reads the
+unit's current default and skips the write if it already matches; otherwise it
+writes only if the unit store has no matching record for that serial. It waits
+for a status frame *after* the latest login and at least 3 login refreshes
+(10 s) logged in, needs a cleanly loaded and saved unit store, and counts a write
+only once the frame was actually sent. With read-back on it then reads the value
+back, retrying a mismatch at most twice. The only wear guard is the lifetime cap
+(`eeprom_lifetime_cap`, 100). The clock is irrelevant.
+`readback` defaults to false because the read-back frame is unverified on
+hardware: enable it after the bench test with `flatpack2-cli.py
+read-default-voltage` (COMMISSIONING.md). Until a read-back confirms the value
+`/Control/FailsafeVerified` stays empty and the GUI shows "unverified". Treat it
+as unverified until you have done the service stop test (COMMISSIONING.md
+section 9). The old `verify_readback`, `eeprom_write_budget_per_day` and
+`default_write_min_interval_s` keys are ignored with a warning.
 
 ## Overriding the charge window over MQTT
 
