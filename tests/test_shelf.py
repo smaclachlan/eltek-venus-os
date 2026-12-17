@@ -10,6 +10,7 @@ from flatpack2 import protocol as p
 from flatpack2 import shelf as shelf_mod
 from flatpack2.protocol import Frame
 from flatpack2.shelf import ShelfConfig, ShelfManager
+from flatpack2.simulator import decode_command
 from flatpack2.store import UnitStore
 
 S1 = bytes.fromhex("193800123456")
@@ -642,7 +643,7 @@ def test_park_keepalive_cadence():
         assert gaps and all(3.4 <= g <= 3.7 for g in gaps)
     assert not [1 for _, f in out if is_release(f)]
     assert all(u.parked for u in m.units.values())
-    assert p.decode_command(next(f for _, f in out if is_park(f))).voltage_v == 45.6
+    assert decode_command(next(f for _, f in out if is_park(f))).voltage_v == 45.6
 
 
 def test_release_repeats_three_times_one_second_apart():

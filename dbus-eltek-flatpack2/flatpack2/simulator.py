@@ -18,12 +18,143 @@ Python 3.8+ syntax only (ARCHITECTURE D5).
 import argparse
 import logging
 import time
-from typing import Callable, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple, Union
 
 from flatpack2 import protocol as p
 from flatpack2.protocol import Frame
 
 log = logging.getLogger(__name__)
+
+_FN_LOGIN_BASE = 0x4800     # | (unit_id << 2)
+
+
+def _rd_le16(data: bytes, i: int) -> int:
+    return data[i] | (data[i + 1] << 8)
+
+
+def _rd_be16(data: bytes, i: int) -> int:
+    return (data[i] << 8) | data[i + 1]
+
+
+def _valid_unit(uu: int) -> bool:
+    return p.UNIT_ID_MIN <= uu <= p.UNIT_ID_MAX
+
+
+# --------------------------------------------------------------------------
+# Controller -> rectifier frames, decoded (the simulator is their only consumer)
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class CmdLogin:
+    unit_id: int
+    serial: bytes
+
+
+@dataclass(frozen=True)
+class CmdSetpoint:
+    current_a: Optional[float]   # None = FF FF (no limit)
+    measured_v: float
+    target_v: float
+    ovp_v: float
+
+
+@dataclass(frozen=True)
+class CmdEnumerate:
+    pass
+
+
+@dataclass(frozen=True)
+class CmdReadCapability:
+    unit_id: int
+
+
+@dataclass(frozen=True)
+class CmdReadIdentity:
+    unit_id: int
+    selector: int
+
+
+@dataclass(frozen=True)
+class CmdReadAlarms:
+    unit_id: int
+    kind: str  # 'warning' | 'alarm'
+
+
+@dataclass(frozen=True)
+class CmdWriteDefaultVoltage:
+    voltage_v: float
+
+
+@dataclass(frozen=True)
+class CmdReadDefaultVoltage:
+    """EXPERIMENTAL, unverified on hardware."""
+
+
+@dataclass(frozen=True)
+class CmdPark:
+    unit_id: int       # 0 = broadcast release
+    voltage_v: float   # 0.0 = release
+
+
+Command = Union[CmdLogin, CmdSetpoint, CmdEnumerate, CmdReadCapability,
+                CmdReadIdentity, CmdReadAlarms, CmdWriteDefaultVoltage,
+                CmdPark, CmdReadDefaultVoltage]
+
+
+# --------------------------------------------------------------------------
+# Command decoder
+# --------------------------------------------------------------------------
+
+def decode_command(frame: Frame) -> Optional[Command]:
+    """Decode a frame sent *to* the rectifiers. Never raises."""
+    try:
+        return _decode_command(frame)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _decode_command(frame: Frame) -> Optional[Command]:
+    can_id = frame.can_id
+    data = bytes(frame.data)
+    if not isinstance(can_id, int) or can_id < 0 or can_id > p.CAN_EFF_MASK:
+        return None
+    if (can_id >> 24) != p.CLASS_RECTIFIER:
+        return None
+    n = len(data)
+    uu = p.unit_id_of(can_id)
+    fn = can_id & 0xFFFF
+
+    if can_id == 0x05FF4004:
+        if n != 8:
+            return None
+        i10 = _rd_le16(data, 0)
+        return CmdSetpoint(None if i10 == 0xFFFF else i10 / 10.0,
+                           _rd_le16(data, 2) / 100.0, _rd_le16(data, 4) / 100.0,
+                           _rd_le16(data, 6) / 100.0)
+    if uu == 0 and (fn & 0xFF03) == _FN_LOGIN_BASE and (fn & 0xFC) != 0:
+        if n >= 6:
+            return CmdLogin((fn & 0xFF) >> 2, data[:6])
+        return None
+    if can_id == 0x0500BC02:
+        return CmdEnumerate() if data == b"\x6D\x30\x00" else None
+    if can_id == 0x05009C00 and n >= 3 and data[:3] == b"\x28\x15\x00":
+        return CmdReadDefaultVoltage()   # EXPERIMENTAL, unverified
+    if can_id == 0x05009C00 and n >= 5 and data[:3] == b"\x29\x15\x00":
+        return CmdWriteDefaultVoltage(_rd_le16(data, 3) / 100.0)
+    if fn == p.FN_PARK and n >= 5 and data[:3] == b"\x7B\x04\x00" and uu <= p.UNIT_ID_MAX:
+        return CmdPark(uu, _rd_be16(data, 3) / 10.0)
+    if not _valid_unit(uu):
+        return None
+    if fn == p.FN_CAPABILITY and n >= 3 \
+            and data[:3] == b"\x20\x01\x00":
+        return CmdReadCapability(uu)
+    if fn == p.FN_IDENTITY and n >= 3 and data[0] == 0x50:
+        return CmdReadIdentity(uu, data[1])
+    if fn == p.FN_ALARMS and n >= 3 and data[0] == 0x08 and data[1] in (0x04, 0x08):
+        return CmdReadAlarms(uu, "warning" if data[1] == 0x04 else "alarm")
+    return None
+
 
 HELLO_PERIOD_S = 16.0
 STATUS_PERIOD_S = 0.1
@@ -61,6 +192,7 @@ class SimulatedRectifier:
         self.part_number = part_number      # None: unit does not answer sel 04
         self.build_date = build_date
         self.max_current_a = float(max_current_a)
+        #: Input-limited capability (e.g. 25.5 A at 117 VAC); None = nameplate.
         self.input_limit_a = None  # type: Optional[float]
         self.eeprom_default_v = float(eeprom_default_v)
         self.unit_id = unit_id              # remembered across logouts
@@ -93,10 +225,6 @@ class SimulatedRectifier:
 
     # -- configuration / fault injection ---------------------------------
 
-    def set_input_limit_a(self, amps: Optional[float]) -> None:
-        """Input-limited capability (e.g. 25.5 A at 117 VAC); None = nameplate."""
-        self.input_limit_a = amps
-
     def set_warning_bits(self, bits: int) -> None:
         self.warning_inject = bits & 0xFFFF
 
@@ -109,9 +237,6 @@ class SimulatedRectifier:
         if not on:
             self._next_status = None
             self._next_hello = None
-
-    def set_input_vac(self, vac: int) -> None:
-        self.input_vac = int(vac)
 
     # -- derived state -----------------------------------------------------
 
@@ -266,7 +391,7 @@ class SimulatedRectifier:
         self.update(now)
         if self.silent:
             return []
-        if isinstance(cmd, p.CmdLogin):
+        if isinstance(cmd, CmdLogin):
             if cmd.serial == self.serial:
                 if not self.logged_in:
                     self.logged_in = True
@@ -278,7 +403,7 @@ class SimulatedRectifier:
                 self.unit_id = cmd.unit_id
                 self._last_addressed = now
             return []
-        if isinstance(cmd, p.CmdSetpoint):
+        if isinstance(cmd, CmdSetpoint):
             if self.logged_in:
                 self._last_addressed = now
                 if abs(cmd.target_v - self.target_v) > WALKIN_STEP_V \
@@ -292,32 +417,32 @@ class SimulatedRectifier:
                 self.ovp_v = cmd.ovp_v
                 self.ovp_lockout = cmd.target_v > cmd.ovp_v
             return []
-        if isinstance(cmd, p.CmdEnumerate):
+        if isinstance(cmd, CmdEnumerate):
             return [self._login_request()]
-        if isinstance(cmd, p.CmdWriteDefaultVoltage):
+        if isinstance(cmd, CmdWriteDefaultVoltage):
             if self.logged_in:
                 self.eeprom_default_v = cmd.voltage_v   # effective at next logout
             return []
-        if isinstance(cmd, p.CmdReadDefaultVoltage):
+        if isinstance(cmd, CmdReadDefaultVoltage):
             # EXPERIMENTAL, unverified on hardware; only logged-in units answer.
             if self.logged_in and self.unit_id:
                 return [self._reply(p.FN_CAPABILITY, b"\x2B\x15\x00"
                                     + _le16(round(self.eeprom_default_v * 100)))]
             return []
-        if isinstance(cmd, p.CmdPark):
+        if isinstance(cmd, CmdPark):
             return self._handle_park(cmd, now)
-        if isinstance(cmd, p.CmdReadCapability) and self._mine(cmd.unit_id):
+        if isinstance(cmd, CmdReadCapability) and self._mine(cmd.unit_id):
             return [self._reply(p.FN_CAPABILITY,
                                 b"\x23\x01\x00" + _le16(round(self.capability_a * 10)))]
-        if isinstance(cmd, p.CmdReadIdentity) and self._mine(cmd.unit_id):
+        if isinstance(cmd, CmdReadIdentity) and self._mine(cmd.unit_id):
             return self._identity_frames(cmd.selector)
-        if isinstance(cmd, p.CmdReadAlarms) and self._mine(cmd.unit_id):
+        if isinstance(cmd, CmdReadAlarms) and self._mine(cmd.unit_id):
             if cmd.kind == "warning":
                 return [self._reply(p.FN_ALARMS, b"\x0E\x04\x00" + _le16(self.warning_bits))]
             return [self._reply(p.FN_ALARMS, b"\x0E\x08\x00" + _le16(self.alarm_bits))]
         return []
 
-    def _handle_park(self, cmd: "p.CmdPark", now: float) -> List[Frame]:
+    def _handle_park(self, cmd: "CmdPark", now: float) -> List[Frame]:
         broadcast = cmd.unit_id == 0
         if not self.logged_in or not (broadcast or self._mine(cmd.unit_id)):
             return []
@@ -384,9 +509,6 @@ class BatteryModel:
                                     / self.capacity_ah))
 
 
-LoadModel = BatteryModel
-
-
 class SimulatedShelf:
     """N rectifiers plus a battery on one transport."""
 
@@ -399,7 +521,7 @@ class SimulatedShelf:
 
     def step(self, now: float) -> None:
         for frame in self.transport.recv_all():
-            cmd = p.decode_command(frame)
+            cmd = decode_command(frame)
             if cmd is None:
                 continue
             for u in self.units:

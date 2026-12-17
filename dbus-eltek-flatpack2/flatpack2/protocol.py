@@ -41,14 +41,10 @@ _STATES = (STATE_NORMAL, STATE_WARNING, STATE_ALARM, STATE_WALKIN)
 
 UNIT_ID_MIN = 1
 UNIT_ID_MAX = 0x3F
-UNIT_BROADCAST = 0xFF
 
 # Function codes (low 16 bits of the ID).
 FN_LOGIN_REQUEST = 0x4400
-FN_LOGIN_BASE = 0x4800  # | (unit_id << 2)
-FN_SETPOINT = 0x4004
 FN_CAPABILITY = 0x9C00
-FN_CAPABILITY_ALT = 0x9FFC
 FN_IDENTITY = 0xBC00
 FN_ALARMS = 0xBFFC
 FN_ENUMERATE = 0xBC02
@@ -75,9 +71,6 @@ VOLTAGE_MAX_V = 57.6
 # FF FF; behaviour at 0 is undocumented, so "no output" is expressed as 0.1 A
 # (and, in the driver, by parking).
 CURRENT_MIN_A = 0.1
-# Backward-compatible names (older callers).
-DEFAULT_VOLTAGE_MIN = VOLTAGE_MIN_V
-DEFAULT_VOLTAGE_MAX = VOLTAGE_MAX_V
 PARK_VOLTAGE_MIN = 40.0
 PARK_VOLTAGE_MAX = 57.6
 
@@ -171,74 +164,13 @@ class ParkAck:
 
 @dataclass(frozen=True)
 class DefaultVoltage:
-    """EXPERIMENTAL, unverified on hardware: reply to read_default_voltage()."""
+    """Reply to read_default_voltage(). EXPERIMENTAL: unverified on hardware."""
     unit_id: int
     voltage_v: float
 
 
 Message = Union[Hello, LoginRequest, Status, Capability, IdentityChunk,
                 AlarmBits, ParkAck, DefaultVoltage]
-
-
-# --------------------------------------------------------------------------
-# Decoded commands (controller -> rectifier), for the simulator and tools
-# --------------------------------------------------------------------------
-
-@dataclass(frozen=True)
-class CmdLogin:
-    unit_id: int
-    serial: bytes
-
-
-@dataclass(frozen=True)
-class CmdSetpoint:
-    current_a: Optional[float]   # None = FF FF (no limit)
-    measured_v: float
-    target_v: float
-    ovp_v: float
-
-
-@dataclass(frozen=True)
-class CmdEnumerate:
-    pass
-
-
-@dataclass(frozen=True)
-class CmdReadCapability:
-    unit_id: int
-
-
-@dataclass(frozen=True)
-class CmdReadIdentity:
-    unit_id: int
-    selector: int
-
-
-@dataclass(frozen=True)
-class CmdReadAlarms:
-    unit_id: int
-    kind: str  # 'warning' | 'alarm'
-
-
-@dataclass(frozen=True)
-class CmdWriteDefaultVoltage:
-    voltage_v: float
-
-
-@dataclass(frozen=True)
-class CmdReadDefaultVoltage:
-    """EXPERIMENTAL, unverified on hardware."""
-
-
-@dataclass(frozen=True)
-class CmdPark:
-    unit_id: int       # 0 = broadcast release
-    voltage_v: float   # 0.0 = release
-
-
-Command = Union[CmdLogin, CmdSetpoint, CmdEnumerate, CmdReadCapability,
-                CmdReadIdentity, CmdReadAlarms, CmdWriteDefaultVoltage,
-                CmdPark, CmdReadDefaultVoltage]
 
 
 # --------------------------------------------------------------------------
@@ -374,8 +306,9 @@ def read_default_voltage() -> Frame:
     """EXPERIMENTAL, UNVERIFIED ON HARDWARE: read the EEPROM default voltage.
 
     0x05009C00, 28 15 00. Inferred from the grammar (read op = write op 0x29
-    minus 1, as 0x20/0x23 vs capability). The driver must never send this in
-    normal operation; it exists for the CLI only.
+    minus 1, as 0x20/0x23 vs capability). The driver sends it only when
+    ``[failsafe] readback`` is on (before its one fail-safe write); the CLI
+    sends it for read-default-voltage and ``--readback``.
     """
     return Frame(0x05009C00, b"\x28\x15\x00")
 
@@ -383,7 +316,8 @@ def read_default_voltage() -> Frame:
 def park(unit_id: int, voltage_v: float) -> Frame:
     """Park (standby) a unit: 0x05XXAC02, 7B 04 00 <V*10 BE> 01 01.
 
-    Must be repeated as a keepalive (~3.5 s). Phase 2; unused in v1.
+    The unit resumes ~5 s after the last one, so repeat it as a keepalive
+    (the shelf sends one every 3.5 s).
     """
     _check_unit(unit_id)
     dv = _scaled(voltage_v, "voltage_v", 10, PARK_VOLTAGE_MIN, PARK_VOLTAGE_MAX)
@@ -460,8 +394,8 @@ def _decode(frame: Frame) -> Optional[Message]:
             and data[2] == 0x00:
         return DefaultVoltage(uu, _le16(data, 3) / 100.0)
 
-    # Capability response 23 01 00 <LE16 deci-amps> on 9C00 or 9FFC.
-    if fn in (FN_CAPABILITY, FN_CAPABILITY_ALT):
+    # Capability response 23 01 00 <LE16 deci-amps> on 9C00.
+    if fn == FN_CAPABILITY:
         if n >= 5 and data[0] == 0x23 and data[1] == 0x01:
             return Capability(uu, _le16(data, 3) / 10.0)
         return None
@@ -484,60 +418,6 @@ def _decode(frame: Frame) -> Optional[Message]:
             return ParkAck(uu, _be16(data, 3) / 10.0)
         return None
 
-    return None
-
-
-# --------------------------------------------------------------------------
-# Command decoder (controller -> rectifier): used by simulator and tools
-# --------------------------------------------------------------------------
-
-def decode_command(frame: Frame) -> Optional[Command]:
-    """Decode a frame sent *to* the rectifiers. Never raises."""
-    try:
-        return _decode_command(frame)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _decode_command(frame: Frame) -> Optional[Command]:
-    can_id = frame.can_id
-    data = bytes(frame.data)
-    if not isinstance(can_id, int) or can_id < 0 or can_id > CAN_EFF_MASK:
-        return None
-    if (can_id >> 24) != CLASS_RECTIFIER:
-        return None
-    n = len(data)
-    uu = unit_id_of(can_id)
-    fn = can_id & 0xFFFF
-
-    if can_id == 0x05FF4004:
-        if n != 8:
-            return None
-        i10 = _le16(data, 0)
-        return CmdSetpoint(None if i10 == 0xFFFF else i10 / 10.0,
-                           _le16(data, 2) / 100.0, _le16(data, 4) / 100.0,
-                           _le16(data, 6) / 100.0)
-    if uu == 0 and (fn & 0xFF03) == FN_LOGIN_BASE and (fn & 0xFC) != 0:
-        if n >= 6:
-            return CmdLogin((fn & 0xFF) >> 2, data[:6])
-        return None
-    if can_id == 0x0500BC02:
-        return CmdEnumerate() if data == b"\x6D\x30\x00" else None
-    if can_id == 0x05009C00 and n >= 3 and data[:3] == b"\x28\x15\x00":
-        return CmdReadDefaultVoltage()   # EXPERIMENTAL, unverified
-    if can_id == 0x05009C00 and n >= 5 and data[:3] == b"\x29\x15\x00":
-        return CmdWriteDefaultVoltage(_le16(data, 3) / 100.0)
-    if fn == FN_PARK and n >= 5 and data[:3] == b"\x7B\x04\x00" and uu <= UNIT_ID_MAX:
-        return CmdPark(uu, _be16(data, 3) / 10.0)
-    if not _valid_unit_field(uu):
-        return None
-    if fn in (FN_CAPABILITY, FN_CAPABILITY_ALT) and n >= 3 \
-            and data[:3] == b"\x20\x01\x00":
-        return CmdReadCapability(uu)
-    if fn == FN_IDENTITY and n >= 3 and data[0] == 0x50:
-        return CmdReadIdentity(uu, data[1])
-    if fn == FN_ALARMS and n >= 3 and data[0] == 0x08 and data[1] in (0x04, 0x08):
-        return CmdReadAlarms(uu, "warning" if data[1] == 0x04 else "alarm")
     return None
 
 
@@ -581,9 +461,6 @@ class IdentityAssembler:
             return bytes(buf)
         self._partial[key] = (count - 1, buf)
         return None
-
-    def reset(self) -> None:
-        self._partial.clear()
 
 
 def identity_text(raw: bytes) -> str:

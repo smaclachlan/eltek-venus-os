@@ -2,11 +2,23 @@
 from flatpack2 import protocol as p
 from flatpack2.simulator import (
     BatteryModel,
+    CmdEnumerate,
+    CmdLogin,
+    CmdPark,
+    CmdReadAlarms,
+    CmdReadCapability,
+    CmdReadDefaultVoltage,
+    CmdReadIdentity,
+    CmdSetpoint,
+    CmdWriteDefaultVoltage,
     SimulatedRectifier,
     SimulatedShelf,
+    decode_command,
     make_units,
 )
 from flatpack2.transport import LoopbackPair
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 SERIAL = bytes([1, 2, 3, 4, 5, 6])
 
@@ -197,7 +209,7 @@ def test_capability_identity_and_alarm_replies():
     b.run(0.01)
     caps = b.take(p.Capability)
     assert len(caps) == 1 and caps[0].unit_id == 2 and caps[0].max_current_a == 41.7
-    u.set_input_limit_a(25.5)
+    u.input_limit_a = 25.5
     b.send(p.read_capability(2))
     b.run(0.01)
     assert b.take(p.Capability)[0].max_current_a == 25.5
@@ -323,7 +335,7 @@ def test_fault_injection():
     b.run(7.0, sp)
     u1.set_warning_bits(1 << 5)
     u2.set_alarm_bits(1 << 9)
-    u1.set_input_vac(180)
+    u1.input_vac = 180
     b.clear()
     b.run(0.3, sp)
     st = {s.unit_id: s for s in b.take(p.Status)}
@@ -491,3 +503,31 @@ def test_default_voltage_write_then_readback_matches():
     b.send(p.read_default_voltage())
     b.run(0.05)
     assert b.take(p.DefaultVoltage) == [p.DefaultVoltage(1, 48.0)]
+
+
+# ------------------------------------------------- command decoding
+
+def test_decode_command_roundtrips():
+    assert decode_command(p.login(3, SERIAL)) == CmdLogin(3, SERIAL)
+    assert decode_command(p.setpoint(12.5, 53.5, 53.5, 59.5)) == \
+        CmdSetpoint(12.5, 53.5, 53.5, 59.5)
+    assert decode_command(p.setpoint(None, 52, 52, 59.5)).current_a is None
+    assert decode_command(p.setpoint(0.0, 52, 52, 59.5)).current_a == 0.1   # floored
+    assert decode_command(p.enumeration_prompt()) == CmdEnumerate()
+    assert decode_command(p.read_capability(2)) == CmdReadCapability(2)
+    assert decode_command(p.read_identity(2, 4)) == CmdReadIdentity(2, 4)
+    assert decode_command(p.read_warnings(2)) == CmdReadAlarms(2, "warning")
+    assert decode_command(p.read_alarms(2)) == CmdReadAlarms(2, "alarm")
+    assert decode_command(p.write_default_voltage(48.0)) == CmdWriteDefaultVoltage(48.0)
+    assert decode_command(p.read_default_voltage()) == CmdReadDefaultVoltage()
+    assert decode_command(p.park(1, 45.6)) == CmdPark(1, 45.6)
+    assert decode_command(p.release(1)) == CmdPark(1, 0.0)
+    assert decode_command(p.Frame(0x05014004, bytes(8))) is None
+
+
+@settings(max_examples=500, deadline=None)
+@given(st.integers(min_value=0, max_value=0xFFFF), st.integers(min_value=0, max_value=0xFF),
+       st.binary(max_size=8))
+def test_decode_command_never_raises(fn, uu, data):
+    decode_command(p.Frame(0x05000000 | (uu << 16) | fn, data))
+    decode_command(p.Frame(fn << 13 | uu, data))

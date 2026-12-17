@@ -44,6 +44,7 @@ if _ROOT not in sys.path:
 
 from flatpack2 import protocol as p  # noqa: E402
 from flatpack2.protocol import Frame  # noqa: E402
+from flatpack2.simulator import decode_command  # noqa: E402
 
 SERVICE_PATH = "/service/dbus-eltek-flatpack2"
 DEFAULT_BITRATE = 125000
@@ -589,7 +590,7 @@ def format_frame(frame: Frame, ts: float, raw: bool = False) -> str:
         return head.rstrip()
     msg = p.decode(frame)
     if msg is None:
-        cmd = p.decode_command(frame)
+        cmd = decode_command(frame)
         return "{}  > {}".format(head, cmd if cmd is not None else "?")
     if isinstance(msg, p.Status):
         return (f"{head}  status id={msg.unit_id} {state_name(msg.state)} V={msg.voltage_v} "

@@ -101,7 +101,6 @@ def test_write_default_voltage_bounds_ok():
 def test_voltage_floor_is_43_7_single_source():
     # ARCHITECTURE 9: upstream's voltage_min; 43.5 V is unverified.
     assert p.VOLTAGE_MIN_V == 43.7
-    assert p.DEFAULT_VOLTAGE_MIN == p.VOLTAGE_MIN_V   # legacy alias
     assert p.write_default_voltage(43.7).data[3:] == (4370).to_bytes(2, "little")
 
 
@@ -109,7 +108,7 @@ def test_voltage_floor_is_43_7_single_source():
 def test_setpoint_current_floored_at_0_1_a(amps):
     f = p.setpoint(amps, 52.0, 52.0, 59.5)
     assert f.data[:2] == h("01 00")            # 0.1 A = 1 deci-amp, never 0
-    assert p.decode_command(f).current_a == 0.1
+    assert (f.data[1] << 8 | f.data[0]) == 1
 
 
 def test_setpoint_floor_does_not_touch_other_values():
@@ -200,9 +199,8 @@ def test_decode_status_wrong_length():
 
 
 def test_decode_capability():
-    for fn in (0x9C00, 0x9FFC):
-        f = Frame(0x05000000 | (1 << 16) | fn, h("23 01 00 A6 01"))  # 0x01A6 = 42.2 A
-        assert p.decode(f) == p.Capability(1, 42.2)
+    f = Frame(0x05019C00, h("23 01 00 A6 01"))  # 0x01A6 = 42.2 A
+    assert p.decode(f) == p.Capability(1, 42.2)
     assert p.decode(Frame(0x05019C00, h("23 15 00 A6 01"))) is None
     assert p.decode(Frame(0x05019C00, h("23 01 00 A6"))) is None
 
@@ -321,31 +319,12 @@ def test_state_constants():
     assert (p.STATE_NORMAL, p.STATE_WARNING, p.STATE_ALARM, p.STATE_WALKIN) == (4, 8, 12, 16)
 
 
-# ------------------------------------------------- command round trips
-
-def test_decode_command_roundtrips():
-    assert p.decode_command(p.login(3, SERIAL)) == p.CmdLogin(3, SERIAL)
-    assert p.decode_command(p.setpoint(12.5, 53.5, 53.5, 59.5)) == \
-        p.CmdSetpoint(12.5, 53.5, 53.5, 59.5)
-    assert p.decode_command(p.setpoint(None, 52, 52, 59.5)).current_a is None
-    assert p.decode_command(p.enumeration_prompt()) == p.CmdEnumerate()
-    assert p.decode_command(p.read_capability(2)) == p.CmdReadCapability(2)
-    assert p.decode_command(p.read_identity(2, 4)) == p.CmdReadIdentity(2, 4)
-    assert p.decode_command(p.read_warnings(2)) == p.CmdReadAlarms(2, "warning")
-    assert p.decode_command(p.read_alarms(2)) == p.CmdReadAlarms(2, "alarm")
-    assert p.decode_command(p.write_default_voltage(48.0)) == p.CmdWriteDefaultVoltage(48.0)
-    assert p.decode_command(p.park(1, 45.6)) == p.CmdPark(1, 45.6)
-    assert p.decode_command(p.release(1)) == p.CmdPark(1, 0.0)
-    assert p.decode_command(Frame(0x05014004, bytes(8))) is None
-
-
 # ------------------------------------------------------------------- fuzz
 
 @settings(max_examples=500, deadline=None)
 @given(st.integers(min_value=0, max_value=0x1FFFFFFF), st.binary(max_size=8))
 def test_decode_never_raises(can_id, data):
     p.decode(Frame(can_id, data))
-    p.decode_command(Frame(can_id, data))
 
 
 @settings(max_examples=500, deadline=None)
@@ -354,7 +333,6 @@ def test_decode_never_raises(can_id, data):
 def test_decode_never_raises_class5(fn, uu, data):
     f = Frame(0x05000000 | (uu << 16) | fn, data)
     p.decode(f)
-    p.decode_command(f)
 
 
 @settings(max_examples=300, deadline=None)
@@ -381,7 +359,6 @@ def test_setpoint_raises_only_valueerror(i, vm, vt, vo):
 def test_read_default_voltage_frame_experimental():
     f = p.read_default_voltage()
     assert f == Frame(0x05009C00, h("28 15 00"))
-    assert isinstance(p.decode_command(f), p.CmdReadDefaultVoltage)
 
 
 def test_default_voltage_response_decodes_experimental():

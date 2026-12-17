@@ -78,7 +78,7 @@ class FailsafeConfig:
         """The EEPROM default to hold, or None if the driver must not write it."""
         if not self.managed:
             return None
-        return protocol.DEFAULT_VOLTAGE_MIN if self.mode == "off" else self.charge_voltage_v
+        return protocol.VOLTAGE_MIN_V if self.mode == "off" else self.charge_voltage_v
 
 
 @dataclass(frozen=True)
@@ -166,7 +166,7 @@ def _failsafe(data: Dict[str, object], legacy: Optional[str],
               limits: Limits) -> FailsafeConfig:
     """Build the [failsafe] config; ``legacy`` is the raw [shelf] default_voltage
     (None if the key is absent)."""
-    lo, hi = protocol.DEFAULT_VOLTAGE_MIN, limits.max_voltage_v
+    lo, hi = protocol.VOLTAGE_MIN_V, limits.max_voltage_v
     mode = str(data.get("mode", "off")).lower()
     if mode not in ("off", "charge"):
         raise ConfigError("[failsafe] mode must be 'off' or 'charge'")

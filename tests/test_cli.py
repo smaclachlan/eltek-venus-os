@@ -4,7 +4,13 @@ import os
 
 import pytest
 from flatpack2 import protocol as p
-from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.simulator import (
+    BatteryModel,
+    CmdReadDefaultVoltage,
+    SimulatedShelf,
+    decode_command,
+    make_units,
+)
 from flatpack2.transport import LoopbackPair
 
 _PATH = os.path.join(os.path.dirname(__file__), os.pardir, "dbus-eltek-flatpack2",
@@ -286,7 +292,7 @@ def test_read_default_voltage_no_reply():
     orig = r.units[0].handle
 
     def deaf(cmd, now):
-        if isinstance(cmd, p.CmdReadDefaultVoltage):
+        if isinstance(cmd, CmdReadDefaultVoltage):
             return []
         return orig(cmd, now)
     r.units[0].handle = deaf
@@ -454,8 +460,8 @@ def test_write_waits_for_ten_seconds_of_logins(rig):
     cli.set_default_voltage(rig.bus, 52.0, confirmed=True)
     write = p.write_default_voltage(52.0)
     idx = sent.index(write)
-    logins = [f for f in sent[:idx] if p.decode_command(f) is not None
-              and type(p.decode_command(f)).__name__ == "CmdLogin"]
+    logins = [f for f in sent[:idx] if decode_command(f) is not None
+              and type(decode_command(f)).__name__ == "CmdLogin"]
     # >= 3 refresh rounds for each of the two units before the write
     assert len(logins) >= 3 * 2
     assert rig.clock.now - t0 >= cli.MIN_LOGGED_IN_S
