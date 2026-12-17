@@ -24,12 +24,13 @@ STARTUP_GRACE_S = 60.0
 
 
 class DayRig:
-    def __init__(self, n_units=2, failsafe_v=43.7, start=START, dvcc=(53.0, 30.0)):
+    def __init__(self, n_units=2, failsafe_v=43.7, start=START, dvcc=(53.0, 30.0),
+                 park_on_zero=False):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
-        self.policy = ControlPolicy(Limits())
+        self.policy = ControlPolicy(Limits(park_on_zero_current=park_on_zero))
         self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
@@ -201,8 +202,23 @@ def test_no_dvcc_parks_until_the_link_comes_up():
     rig.pair.close()
 
 
-def test_zero_current_hysteresis_does_not_flap_end_to_end():
+def test_bms_limit_of_zero_keeps_the_rectifiers_in_regulation_by_default():
     rig = DayRig(start=IN_WINDOW_START, dvcc=(53.0, 30.0))
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=30))
+    rig.dvcc = (53.0, 0.0)                               # Pylontech: full / balancing
+    rig.run_until(rig.wall + timedelta(minutes=3))
+    assert rig.driver.decision.source == "dvcc" and not rig.driver.decision.park
+    assert not any(u.parked for u in rig.units)
+    assert all(u.limit_a == pytest.approx(0.1) and u.target_v == pytest.approx(53.0)
+               for u in rig.units)                       # the protocol's 0.1 A floor
+    rig.dvcc = (53.0, 20.0)
+    rig.run_until(rig.wall + timedelta(seconds=15))
+    assert _charging(rig)
+    rig.pair.close()
+
+
+def test_zero_current_hysteresis_does_not_flap_end_to_end():
+    rig = DayRig(start=IN_WINDOW_START, dvcc=(53.0, 30.0), park_on_zero=True)
     rig.run_until(IN_WINDOW_START + timedelta(seconds=30))
     assert _charging(rig)
     start = len(rig.sources)

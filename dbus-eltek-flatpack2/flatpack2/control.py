@@ -57,16 +57,22 @@ class Limits:
     link_timeout_s: float = 90.0
     #: After start, wait this long for DVCC's first write before reporting a fault.
     startup_grace_s: float = 60.0
-    #: A decision whose total current is <= park_below_a for park_hold_s parks
-    #: the shelf; it is released once the decision is >= release_above_a.
+    #: Off by default. A DVCC limit of ~0 A (a Pylontech BMS asks for it at full
+    #: and repeatedly while balancing) is then passed on, and the shelf's 0.1 A
+    #: per-unit floor keeps the rectifiers in regulation. When on, a decision
+    #: whose total current is <= park_below_a for park_hold_s parks the shelf; it
+    #: is released once the decision is >= release_above_a and the shelf has been
+    #: parked for park_min_s (stops cycling).
+    park_on_zero_current: bool = False
     park_below_a: float = 0.5
     park_hold_s: float = 10.0
     release_above_a: float = 1.0
+    park_min_s: float = 60.0
 
     def validate(self) -> None:
         """Raise ValueError if the limits are unsafe or inconsistent."""
         for name in ("max_voltage_v", "max_current_a", "link_timeout_s", "startup_grace_s",
-                     "park_below_a", "park_hold_s", "release_above_a"):
+                     "park_below_a", "park_hold_s", "release_above_a", "park_min_s"):
             if not _finite(getattr(self, name)):
                 raise ValueError(f"{name} must be a finite number")
         if self.max_voltage_v < MIN_VOLTAGE_V:
@@ -75,8 +81,8 @@ class Limits:
             raise ValueError("max_current_a and startup_grace_s must be >= 0")
         if self.link_timeout_s <= 0:
             raise ValueError("link_timeout_s must be > 0")
-        if self.park_below_a < 0 or self.park_hold_s < 0:
-            raise ValueError("park_below_a and park_hold_s must be >= 0")
+        if self.park_below_a < 0 or self.park_hold_s < 0 or self.park_min_s < 0:
+            raise ValueError("park_below_a, park_hold_s and park_min_s must be >= 0")
         if self.release_above_a <= self.park_below_a:
             raise ValueError("release_above_a must be > park_below_a (hysteresis)")
 
@@ -115,6 +121,7 @@ class ControlPolicy:
         self._started_at = None  # type: Optional[float]
         self._low_since = None  # type: Optional[float]
         self._zero_parked = False
+        self._parked_at = 0.0
 
     def update_link(self, charge_voltage: Optional[float], charge_current: Optional[float],
                     now: float) -> None:
@@ -163,16 +170,16 @@ class ControlPolicy:
             else lim.max_current_a
         amps = _clamp(min(self._link_current, user), 0.0, lim.max_current_a)
         volts = _clamp(self._link_voltage, MIN_VOLTAGE_V, lim.max_voltage_v)
-        return self._zero_current_rule(
-            Decision(volts, amps, SOURCE_DVCC, STATE_EXTERNAL_CONTROL), now)
+        d = Decision(volts, amps, SOURCE_DVCC, STATE_EXTERNAL_CONTROL)
+        return self._zero_current_rule(d, now) if lim.park_on_zero_current else d
 
     def _zero_current_rule(self, d: Decision, now: float) -> Decision:
-        """Park while the decided current is ~0, with hysteresis (no flapping)."""
+        """Park while the decided current is ~0, with hysteresis and a minimum dwell."""
         lim = self.limits
         if not _finite(now):
             return d
         if self._zero_parked:
-            if d.current_a >= lim.release_above_a:
+            if d.current_a >= lim.release_above_a and now - self._parked_at >= lim.park_min_s:
                 self._zero_parked = False
                 self._low_since = None
                 return d
@@ -185,4 +192,5 @@ class ControlPolicy:
             if now - self._low_since < lim.park_hold_s:
                 return d
             self._zero_parked = True
+            self._parked_at = now
         return self._park(SOURCE_ZERO_CURRENT)

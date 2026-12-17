@@ -23,6 +23,14 @@ def test_defaults():
     assert cfg.failsafe_v == 43.7
     assert cfg.shelf.failsafe_v == 43.7 and cfg.shelf.ovp_voltage_v == 55.5   # max + 2 V
     assert cfg.shelf.max_voltage_v == 53.5 and not cfg.shelf.readback
+    assert cfg.limits.park_on_zero_current is False
+
+
+def test_park_on_zero_current_option(tmp_path):
+    assert load_with(tmp_path, "[limits]\npark_on_zero_current = true\n"
+                     ).limits.park_on_zero_current is True
+    with pytest.raises(config.ConfigError, match="park_on_zero_current"):
+        load_with(tmp_path, "[limits]\npark_on_zero_current = maybe\n")
 
 
 def test_empty_interface_is_a_specific_error():

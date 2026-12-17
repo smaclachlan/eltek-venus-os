@@ -126,29 +126,44 @@ def test_nan_inputs():
 
 # ---------------------------------------------------------------- zero current
 
-def test_zero_current_parks_after_hold_and_releases_with_hysteresis():
+def zpol(**kw):
+    return ControlPolicy(Limits(park_on_zero_current=True, **kw))
+
+
+def test_zero_current_never_parks_by_default():
     pol = ControlPolicy(Limits())
+    for step in range(3000):                             # 5 min of a BMS limit of 0 A
+        t = step * 0.1
+        dvcc(pol, 0.0, t)
+        d = decide(pol, t)
+        assert (d.source, d.park, d.voltage_v, d.current_a) == ("dvcc", False, 52.0, 0.0)
+
+
+def test_zero_current_parks_after_hold_and_releases_after_the_dwell():
+    pol = zpol()
     for t in (0.0, 5.0, 9.9):
         dvcc(pol, 0.2, t)
         assert decide(pol, t).source == "dvcc"           # still inside park_hold_s
     dvcc(pol, 0.2, 10.0)
     d = decide(pol, 10.0)
     assert (d.source, d.park, d.state, d.current_a) == ("zero_current", True, 0, 0.0)
-    for amps in (0.6, 0.9):                              # between the thresholds: stays parked
-        dvcc(pol, amps, 11.0)
-        assert decide(pol, 11.0).source == "zero_current"
-    dvcc(pol, 1.0, 12.0)
-    d = decide(pol, 12.0)
+    for t, amps in ((11.0, 0.6), (12.0, 0.9), (30.0, 5.0), (69.9, 40.0)):
+        dvcc(pol, amps, t)                               # bouncing above 1 A inside 60 s
+        assert decide(pol, t).source == "zero_current"
+    dvcc(pol, 0.9, 70.0)
+    assert decide(pol, 70.0).source == "zero_current"    # dwell over, but below release_above_a
+    dvcc(pol, 1.0, 70.1)
+    d = decide(pol, 70.1)
     assert d.source == "dvcc" and not d.park and d.current_a == 1.0
 
 
 def test_zero_current_does_not_flap_around_the_thresholds():
-    pol = ControlPolicy(Limits())
+    pol = zpol()
     for step in range(600):                              # 0.4 A <-> 0.9 A: hold restarts
         t = step * 0.1
         dvcc(pol, 0.4 if step % 2 == 0 else 0.9, t)
         assert decide(pol, t).source == "dvcc"
-    pol = ControlPolicy(Limits())
+    pol = zpol()
     sources = []
     for step in range(900):                              # parked, then jitter below 1.0 A
         t = step * 0.1
@@ -159,18 +174,23 @@ def test_zero_current_does_not_flap_around_the_thresholds():
     assert all(x == "zero_current" for x in sources[first:])
 
 
-def test_user_current_limit_zero_parks_too():
-    pol = ControlPolicy(Limits())
+def test_user_current_limit_zero_parks_only_when_enabled():
+    pol = zpol()
     dvcc(pol, 40.0, 0.0)
     assert decide(pol, 0.0, user=0.0).source == "dvcc"
     dvcc(pol, 40.0, 10.0)
     assert decide(pol, 10.0, user=0.0).source == "zero_current"
-    dvcc(pol, 40.0, 11.0)
-    assert decide(pol, 11.0, user=50.0).source == "dvcc"
+    dvcc(pol, 40.0, 71.0)
+    assert decide(pol, 71.0, user=50.0).source == "dvcc"
+    pol = ControlPolicy(Limits())
+    dvcc(pol, 40.0, 0.0)
+    assert decide(pol, 0.0, user=0.0).source == "dvcc"
+    dvcc(pol, 40.0, 100.0)
+    assert decide(pol, 100.0, user=0.0).source == "dvcc"
 
 
 def test_closed_window_resets_the_hold_timer_but_keeps_zero_park():
-    pol = ControlPolicy(Limits())
+    pol = zpol()
     dvcc(pol, 0.0, 0.0)
     decide(pol, 0.0)
     decide(pol, 5.0, window=closed())
@@ -198,9 +218,10 @@ window_st = st.one_of(
 @st.composite
 def limits_st(draw):
     return Limits(max_voltage_v=draw(st.floats(43.7, 57.6)), max_current_a=draw(st.floats(0, 500)),
+                  park_on_zero_current=draw(st.booleans()),
                   link_timeout_s=draw(st.floats(1, 1000)), startup_grace_s=draw(st.floats(0, 100)),
                   park_below_a=draw(st.floats(0, 5)), park_hold_s=draw(st.floats(0, 30)),
-                  release_above_a=6.0)
+                  release_above_a=6.0, park_min_s=draw(st.floats(0, 100)))
 
 
 @settings(max_examples=300, deadline=None)

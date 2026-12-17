@@ -31,7 +31,7 @@ OVP_MARGIN_V = 2.0
 #: section -> allowed keys.
 _KEYS = {
     "can": {"interface"},
-    "limits": {"max_voltage_v", "max_current_a"},
+    "limits": {"max_voltage_v", "max_current_a", "park_on_zero_current"},
     "failsafe": {"voltage", "readback"},
 }
 
@@ -115,6 +115,12 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
         except ValueError:
             raise ConfigError(f"[{section}] {key} = {text!r}: not a number") from None
 
+    def boolean(section: str, key: str) -> bool:
+        text = raw.get(section, {}).get(key, "false").lower()
+        if text not in ("true", "false"):
+            raise ConfigError(f"[{section}] {key} = {text!r}: use true or false")
+        return text == "true"
+
     interface = raw.get("can", {}).get("interface", "")
     if interface:
         validate_interface(interface)
@@ -127,7 +133,8 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
 
     try:
         limits = Limits(max_voltage_v=number("limits", "max_voltage_v", 53.5),
-                        max_current_a=number("limits", "max_current_a", 100.0))
+                        max_current_a=number("limits", "max_current_a", 100.0),
+                        park_on_zero_current=boolean("limits", "park_on_zero_current"))
         limits.validate()
     except ValueError as exc:
         raise ConfigError(f"[limits] {exc}") from exc
@@ -144,10 +151,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
             raise ConfigError(f"[failsafe] voltage must be 'off' or within "
                               f"{protocol.VOLTAGE_MIN_V}..{limits.max_voltage_v} V "
                               "([limits] max_voltage_v)")
-    readback = fs.get("readback", "false").lower()
-    if readback not in ("true", "false"):
-        raise ConfigError(f"[failsafe] readback = {readback!r}: use true or false")
-    return Config(interface, limits, failsafe_v, readback == "true")
+    return Config(interface, limits, failsafe_v, boolean("failsafe", "readback"))
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None,
