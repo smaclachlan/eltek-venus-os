@@ -40,12 +40,10 @@ if [ -f "$RCLOCAL" ] && grep -qF "$BEGIN" "$RCLOCAL"; then
 fi
 
 if [ "$PURGE" = 1 ]; then
-    rm -f "$INSTALL_DIR/config.ini" "$INSTALL_DIR/units.json"
-    # Unit store (outside the program directory) and its backup.
-    rm -f "$ROOT/data/conf/$NAME/units.json" "$ROOT/data/conf/$NAME/units.json.bak"
+    rm -f "$INSTALL_DIR/config.ini" "$ROOT/data/conf/$NAME/units.json"
     rmdir "$ROOT/data/conf/$NAME" 2>/dev/null || true
     rm -rf "$ROOT/var/log/$NAME"
-    echo "Purged config.ini, the unit store (units.json, units.json.bak) and logs."
+    echo "Purged config.ini, the unit store (units.json) and logs."
 else
     echo "Kept config.ini and the unit store in /data/conf/$NAME (use --purge to delete them)."
 fi

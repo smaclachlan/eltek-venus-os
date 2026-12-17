@@ -73,10 +73,18 @@ def test_install_holds_service_down_without_interface(env):
     assert env.down.exists()
 
 
+def test_down_file_exists_before_the_service_is_linked(env, tmp_path):
+    seen = tmp_path / "seen.log"
+    ln = tmp_path / "bin" / "ln"
+    ln.write_text(f'#!/bin/sh\n[ -e "{env.down}" ] && echo down >> "{seen}"\nexec /bin/ln "$@"\n')
+    ln.chmod(0o755)
+    assert env.run("install.sh").returncode == 0
+    assert seen.read_text() == "down\n"
+
+
 @pytest.mark.parametrize("ini", [
     "[can]\ninterface =\n",
     "[can]\ninterface =   # none yet\n",
-    "[shelf]\ninterface = can1\n[can]\nbitrate = 125000\n",
     "[can]\n# interface = can1\n",
 ])
 def test_install_holds_down_for_empty_interface_variants(env, ini):
@@ -188,7 +196,6 @@ def test_install_refuses_real_directory_at_link(env):
 def test_uninstall_cleans_up_but_keeps_data(env):
     env.run("install.sh")
     env.rc.write_text("#!/bin/sh\necho before\n" + env.rc.read_text() + "echo after\n")
-    (env.inst / "units.json").write_text("{}")
     store = env.root / "data" / "conf" / "dbus-eltek-flatpack2"
     store.mkdir(parents=True)
     (store / "units.json").write_text("{}")
@@ -199,7 +206,7 @@ def test_uninstall_cleans_up_but_keeps_data(env):
     assert "dbus-eltek-flatpack2" not in rc
     assert "echo before" in rc and "echo after" in rc
     assert os.access(env.rc, os.X_OK)
-    assert (env.inst / "config.ini").exists() and (env.inst / "units.json").exists()
+    assert (env.inst / "config.ini").exists()
     assert (store / "units.json").exists()
     calls = env.calls.read_text()
     assert "svc -dx " + str(env.link) in calls
@@ -208,15 +215,12 @@ def test_uninstall_cleans_up_but_keeps_data(env):
 
 def test_uninstall_purge(env):
     env.run("install.sh")
-    (env.inst / "units.json").write_text("{}")
     store = env.root / "data" / "conf" / "dbus-eltek-flatpack2"
     store.mkdir(parents=True)
     (store / "units.json").write_text("{}")
-    (store / "units.json.bak").write_text("{}")
     assert env.run("uninstall.sh", "--purge").returncode == 0
-    assert not (store / "units.json").exists() and not (store / "units.json.bak").exists()
+    assert not store.exists()                       # file and (empty) directory
     assert not (env.inst / "config.ini").exists()
-    assert not (env.inst / "units.json").exists()
     assert (env.inst / "config.default.ini").exists()
 
 

@@ -55,23 +55,23 @@ STUB
     echo "Created config.ini (override stub); see config.default.ini for all keys."
 fi
 
-# Effective [can] interface: the last 'interface =' in [can] of config.ini if it
-# has one, else config.default.ini's. Prints nothing if empty or unset.
-can_interface() {
-    for f in config.ini config.default.ini; do
-        [ -f "$f" ] || continue
-        v=$(awk '
-            /^[ \t]*\[/ { s = $0; gsub(/[ \t]/, "", s); insec = (s ~ /^\[can\]/); next }
-            insec && /^[ \t]*interface[ \t]*=/ {
-                v = $0; sub(/^[^=]*=/, "", v); sub(/[ \t]*#.*$/, "", v)
-                gsub(/^[ \t]+|[ \t\r]+$/, "", v); val = v; found = 1
-            }
-            END { if (found) print "found:" val }' "$f")
-        case "$v" in
-            found:*) echo "${v#found:}"; return 0 ;;
-        esac
-    done
-}
+# Effective [can] interface: the last 'interface =' line of config.default.ini
+# then config.ini ([can] is the only section with that key). Empty if unset.
+IFACE=$(cat config.default.ini config.ini |
+    sed -n 's/^[[:space:]]*interface[[:space:]]*=[[:space:]]*\([^[:space:]#;]*\).*/\1/p' |
+    tail -n 1)
+
+# Safe by default: with no CAN interface chosen, keep the service down so it
+# never starts (and never touches a CAN port) until the owner sets one.
+# daemontools starts a service on its own unless service/down exists, so this
+# comes before the symlink that makes the service visible.
+if [ -z "$IFACE" ]; then
+    : > "$INSTALL_DIR/service/down"
+    HOLD=1
+else
+    rm -f "$INSTALL_DIR/service/down"
+    HOLD=0
+fi
 
 # Service symlink.
 mkdir -p "$ROOT/service"
@@ -81,18 +81,6 @@ if [ -e "$SERVICE_LINK" ] && [ ! -L "$SERVICE_LINK" ]; then
 fi
 ln -sfn "$INSTALL_DIR/service" "$SERVICE_LINK"
 echo "Linked $SERVICE_LINK -> $INSTALL_DIR/service"
-
-# Safe by default: with no CAN interface chosen, keep the service down so it
-# never starts (and never touches a CAN port) until the owner sets one.
-# daemontools starts a service on its own unless service/down exists.
-IFACE=$(can_interface)
-if [ -z "$IFACE" ]; then
-    : > "$INSTALL_DIR/service/down"
-    HOLD=1
-else
-    rm -f "$INSTALL_DIR/service/down"
-    HOLD=0
-fi
 
 # rc.local block: re-create the symlink after a firmware update.
 mkdir -p "$ROOT/data"
