@@ -117,10 +117,9 @@ def _r(value: Optional[float], digits: int) -> Optional[float]:
 
 def empty_snapshot() -> ShelfSnapshot:
     return ShelfSnapshot(
-        units=(), known_count=0, online_count=0, logged_in_count=0, total_current_a=None,
-        bus_voltage_v=None, total_power_w=None, ac_input_v=None, max_intake_c=None,
-        max_exhaust_c=None, worst_state=None, warning_bits=0, alarm_bits=0,
-        total_capability_a=None)
+        units=(), known_count=0, online_count=0, total_current_a=None,
+        bus_voltage_v=None, total_power_w=None, max_exhaust_c=None, worst_state=None,
+        warning_bits=0, alarm_bits=0)
 
 
 def _unix(dt: Optional[datetime]) -> Optional[int]:

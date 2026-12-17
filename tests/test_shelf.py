@@ -504,9 +504,9 @@ def test_snapshot_empty():
     s = m.snapshot(0.0)
     assert s.units == () and s.online_count == 0 and s.known_count == 0
     assert s.total_current_a is None and s.bus_voltage_v is None
-    assert s.total_power_w is None and s.ac_input_v is None
+    assert s.total_power_w is None
     assert s.max_exhaust_c is None and s.worst_state is None
-    assert s.total_capability_a is None and s.warning_bits == 0 and s.alarm_bits == 0
+    assert s.warning_bits == 0 and s.alarm_bits == 0
 
 
 def test_snapshot_aggregation():
@@ -520,15 +520,13 @@ def test_snapshot_aggregation():
     m.on_frame(alarm_bits(2, "warning", 0x80), 1.0)
     m.on_frame(alarm_bits(3, "alarm", 0x200), 1.0)
     s = m.snapshot(1.5)
-    assert s.online_count == 3 and s.known_count == 3 and s.logged_in_count == 3
+    assert s.online_count == 3 and s.known_count == 3
     assert s.total_current_a == 35.0
     assert s.bus_voltage_v == 53.0
     assert s.total_power_w == 10 * 52 + 20 * 54 + 5 * 53
-    assert s.ac_input_v == 230.0
-    assert s.max_intake_c == 25 and s.max_exhaust_c == 50
+    assert s.max_exhaust_c == 50
     assert s.worst_state == p.STATE_WARNING
     assert s.warning_bits == 0x81 and s.alarm_bits == 0x200
-    assert s.total_capability_a == 55.0
     assert [v.unit_id for v in s.units] == [1, 2, 3]
     assert s.units[1].state == p.STATE_WARNING
 

@@ -70,7 +70,7 @@ def rig():
 def test_discovers_and_logs_in_all_units(rig):
     rig.run(3.0)
     snap = rig.snap()
-    assert snap.online_count == 3 and snap.logged_in_count == 3
+    assert snap.online_count == 3
     ids = sorted(u.unit_id for u in snap.units)
     assert len(set(ids)) == 3 and all(1 <= i <= 0x3F for i in ids)
     assert all(u.logged_in for u in rig.units)

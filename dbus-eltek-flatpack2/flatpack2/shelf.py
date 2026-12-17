@@ -168,7 +168,6 @@ class UnitView:
     serial: bytes
     unit_id: Optional[int]
     online: bool
-    logged_in: bool
     state: Optional[int]
     voltage_v: Optional[float]
     current_a: Optional[float]
@@ -189,17 +188,13 @@ class ShelfSnapshot:
     units: Tuple[UnitView, ...]
     known_count: int
     online_count: int
-    logged_in_count: int
     total_current_a: Optional[float]
     bus_voltage_v: Optional[float]      # median of fresh unit voltages
     total_power_w: Optional[float]
-    ac_input_v: Optional[float]         # mean over online units
-    max_intake_c: Optional[int]
     max_exhaust_c: Optional[int]
     worst_state: Optional[int]
     warning_bits: int                   # OR over all known units
     alarm_bits: int
-    total_capability_a: Optional[float]  # sum of known capabilities of online units
     lifetime_writes: int = 0             # EEPROM default writes ever recorded
     write_blocked: bool = False          # lifetime cap reached: no more writes
     store_healthy: bool = True           # unit store loaded cleanly and last save OK
@@ -378,7 +373,7 @@ class ShelfManager:
                        key=lambda u: (u.unit_id is None, u.unit_id or 0, u.serial))
         views = tuple(UnitView(
             serial=u.serial, unit_id=u.unit_id, online=u.online,
-            logged_in=self._is_logged_in(u, now), state=u.state, voltage_v=u.voltage_v,
+            state=u.state, voltage_v=u.voltage_v,
             current_a=u.current_a, input_vac=u.input_vac, intake_c=u.intake_c,
             exhaust_c=u.exhaust_c, capability_a=u.capability_a, model=u.model,
             part_number=u.part_number, build_date=u.build_date,
@@ -393,11 +388,8 @@ class ShelfManager:
             v = u.voltage_v if u.voltage_v is not None else bus_v
             if u.current_a is not None and v is not None:
                 power = (power or 0.0) + u.current_a * v
-        vacs = [u.input_vac for u in online if u.input_vac is not None]
-        intakes = [u.intake_c for u in online if u.intake_c is not None]
         exhausts = [u.exhaust_c for u in online if u.exhaust_c is not None]
         states = [u.state for u in online if u.state is not None]
-        caps = [u.capability_a for u in online if u.capability_a is not None]
         worst = max(states, key=lambda s: STATE_SEVERITY.get(s, 0)) if states else None
         wbits = 0
         abits = 0
@@ -406,14 +398,10 @@ class ShelfManager:
             abits |= u.alarm_bits
         return ShelfSnapshot(
             units=views, known_count=len(units), online_count=len(online),
-            logged_in_count=sum(1 for v in views if v.logged_in),
             total_current_a=sum(currents) if currents else None,
             bus_voltage_v=bus_v, total_power_w=power,
-            ac_input_v=(sum(vacs) / len(vacs)) if vacs else None,
-            max_intake_c=max(intakes) if intakes else None,
             max_exhaust_c=max(exhausts) if exhausts else None,
             worst_state=worst, warning_bits=wbits, alarm_bits=abits,
-            total_capability_a=sum(caps) if caps else None,
             lifetime_writes=self.store.lifetime_writes,
             write_blocked=self._write_blocked(),
             store_healthy=self.store.healthy)

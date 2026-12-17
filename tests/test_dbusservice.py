@@ -31,7 +31,7 @@ CFG = config.replace_interface(config.load(base_dir=BASE, require_interface=Fals
 
 def uv(i, **kw):
     d = dict(serial=bytes([0x1A, 0x2B, 0x3C, 0x4D, 0, i]), unit_id=i, online=True,
-             logged_in=True, state=4, voltage_v=52.123, current_a=10.04, input_vac=230,
+             state=4, voltage_v=52.123, current_a=10.04, input_vac=230,
              intake_c=25, exhaust_c=40 + i, capability_a=41.7, model="FLATPACK2 48/2000 HE",
              part_number="241115.111", build_date="2020-01-01", warning_bits=0,
              alarm_bits=0, parked=False)
@@ -42,10 +42,10 @@ def uv(i, **kw):
 def snap(units, **kw):
     online = [u for u in units if u.online]
     d = dict(units=tuple(units), known_count=len(units), online_count=len(online),
-             logged_in_count=len(online), total_current_a=30.12, bus_voltage_v=52.123,
-             total_power_w=1570.4, ac_input_v=230.0, max_intake_c=25,
+             total_current_a=30.12, bus_voltage_v=52.123,
+             total_power_w=1570.4,
              max_exhaust_c=max([u.exhaust_c for u in online] or [0]), worst_state=4,
-             warning_bits=0, alarm_bits=0, total_capability_a=125.1)
+             warning_bits=0, alarm_bits=0)
     d.update(kw)
     return ShelfSnapshot(**d)
 
