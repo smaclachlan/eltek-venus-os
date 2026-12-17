@@ -10,8 +10,10 @@ import os
 from dataclasses import dataclass, fields, replace
 from typing import Dict, List, Optional
 
+from . import protocol
 from .control import Limits
 from .shelf import ShelfConfig
+from .window import WindowConfig
 
 DEFAULT_FILE = "config.default.ini"
 USER_FILE = "config.ini"
@@ -37,6 +39,12 @@ class Config:
     limits: Limits
     max_units: int
     units_file: Optional[str]
+    window: WindowConfig = WindowConfig()
+
+    @property
+    def on_default_voltage(self) -> Optional[float]:
+        """EEPROM default while the window is open (the [shelf] default_voltage)."""
+        return self.shelf.default_voltage_v
 
 
 def _bool(s: str) -> bool:
@@ -64,12 +72,17 @@ def _str(s: str) -> str:
 _SCHEMA = {
     "can": {"interface": _str, "bitrate": _int, "configure_link": _bool, "restart_ms": _int},
     "shelf": {"max_units": _int, "units_file": _str, "default_voltage": _str,
-              "max_unit_current": _float},
+              "max_unit_current": _float, "park_voltage_v": _float,
+              "eeprom_write_budget_per_day": _int},
+    "window": {"respect_ess_soc_target": _bool, "no_schedule_policy": _str,
+               "eeprom_swap": _bool, "off_default_voltage_v": _float},
     "limits": {f.name: (_bool if f.type in (bool, "bool") else _float) for f in fields(Limits)},
     "timing": {"login_refresh_s": _float, "enum_interval_s": _float,
                "setpoint_interval_s": _float, "capability_interval_s": _float,
                "alarm_poll_s": _float, "alarm_poll_active_s": _float, "stale_s": _float,
-               "max_frames_per_tick": _int},
+               "max_frames_per_tick": _int, "park_keepalive_s": _float,
+               "release_repeats": _int, "release_spacing_s": _float,
+               "default_write_min_interval_s": _float},
 }  # type: Dict[str, Dict[str, Callable[[str], object]]]
 
 
@@ -111,6 +124,7 @@ def parse(parser: configparser.ConfigParser) -> Config:
     shelf_d = data.get("shelf", {})
     limits_d = data.get("limits", {})
     timing_d = data.get("timing", {})
+    window_d = data.get("window", {})
 
     can = CanConfig(**can_d)  # type: ignore[arg-type]
     if not can.interface:
@@ -144,11 +158,13 @@ def parse(parser: configparser.ConfigParser) -> Config:
     if not 0 < unit_a < 6553.4:
         raise ConfigError("[shelf] max_unit_current must be > 0")
 
+    park_d = {k: shelf_d[k] for k in ("park_voltage_v", "eeprom_write_budget_per_day")
+              if k in shelf_d}
     try:
         shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v,
                             ovp_voltage_v=limits.ovp_voltage_v,
                             max_unit_current_a=unit_a, default_voltage_v=default_v,
-                            **timing_d)  # type: ignore[arg-type]
+                            **park_d, **timing_d)  # type: ignore[arg-type]
     except TypeError as exc:  # pragma: no cover - schema guards this
         raise ConfigError(str(exc)) from exc
     for name in ("login_refresh_s", "enum_interval_s", "setpoint_interval_s",
@@ -157,8 +173,32 @@ def parse(parser: configparser.ConfigParser) -> Config:
             raise ConfigError(f"[timing] {name} must be > 0")
     if shelf.max_frames_per_tick < 1:
         raise ConfigError("[timing] max_frames_per_tick must be >= 1")
+    for name in ("park_keepalive_s", "release_spacing_s"):
+        if getattr(shelf, name) <= 0:
+            raise ConfigError(f"[timing] {name} must be > 0")
+    if shelf.release_repeats < 1:
+        raise ConfigError("[timing] release_repeats must be >= 1")
+    if shelf.default_write_min_interval_s < 0:
+        raise ConfigError("[timing] default_write_min_interval_s must be >= 0")
+    if not protocol.PARK_VOLTAGE_MIN <= shelf.park_voltage_v <= protocol.PARK_VOLTAGE_MAX:
+        raise ConfigError(f"[shelf] park_voltage_v must be within "
+                          f"{protocol.PARK_VOLTAGE_MIN}..{protocol.PARK_VOLTAGE_MAX} V")
+    if shelf.eeprom_write_budget_per_day < 1:
+        raise ConfigError("[shelf] eeprom_write_budget_per_day must be >= 1")
+
+    try:
+        window = WindowConfig(**window_d)  # type: ignore[arg-type]
+    except (ValueError, TypeError) as exc:
+        raise ConfigError(f"[window] {exc}") from exc
+    off_v = window.off_default_voltage_v
+    if not protocol.DEFAULT_VOLTAGE_MIN <= off_v <= limits.max_voltage_v:
+        raise ConfigError(f"[window] off_default_voltage_v must be within "
+                          f"{protocol.DEFAULT_VOLTAGE_MIN}..[limits] max_voltage_v")
+    if default_v is not None and not off_v < default_v:
+        raise ConfigError("[window] off_default_voltage_v must be below the on default "
+                          "([shelf] default_voltage)")
     return Config(can=can, shelf=shelf, limits=limits, max_units=max_units,
-                  units_file=units_file)
+                  units_file=units_file, window=window)
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None) -> Config:

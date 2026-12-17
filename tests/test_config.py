@@ -24,6 +24,29 @@ def test_defaults_load_and_validate():
     assert cfg.shelf.ovp_voltage_v == cfg.limits.ovp_voltage_v
 
 
+def test_window_defaults():
+    cfg = config.load(base_dir=BASE)
+    w = cfg.window
+    assert w.respect_ess_soc_target is True and w.no_schedule_policy == "on"
+    assert w.eeprom_swap is True and w.off_default_voltage_v == 43.5
+    assert cfg.on_default_voltage == cfg.shelf.default_voltage_v == 52.0
+    assert cfg.shelf.park_voltage_v == 45.6 and cfg.shelf.eeprom_write_budget_per_day == 8
+    assert cfg.shelf.park_keepalive_s == 3.5 and cfg.shelf.release_repeats == 3
+
+
+def test_window_overrides(tmp_path):
+    cfg = load_with(tmp_path, "[window]\nrespect_ess_soc_target = no\n"
+                              "no_schedule_policy = off\neeprom_swap = false\n"
+                              "off_default_voltage_v = 44.0\n"
+                              "[shelf]\npark_voltage_v = 46\neeprom_write_budget_per_day = 4\n"
+                              "[timing]\npark_keepalive_s = 2.5\nrelease_repeats = 2\n")
+    assert cfg.window.respect_ess_soc_target is False
+    assert cfg.window.no_schedule_policy == "off" and cfg.window.eeprom_swap is False
+    assert cfg.window.off_default_voltage_v == 44.0
+    assert cfg.shelf.park_voltage_v == 46.0 and cfg.shelf.eeprom_write_budget_per_day == 4
+    assert cfg.shelf.park_keepalive_s == 2.5 and cfg.shelf.release_repeats == 2
+
+
 def test_override_merges(tmp_path):
     cfg = load_with(tmp_path, "[can]\ninterface = driver:gs_usb\n"
                               "[limits]\nmax_voltage_v = 54.0\novp_voltage_v = 56.0\n"
@@ -53,10 +76,26 @@ def test_empty_default_voltage_disables(tmp_path):
     ("[can]\nbitrate = fast\n", "bitrate"),
     ("[can]\nconfigure_link = maybe\n", "configure_link"),
     ("[timing]\nstale_s = 0\n", "stale_s"),
+    ("[window]\noff_default_voltage_v = 43.0\n", "off_default_voltage_v"),   # < 43.5
+    ("[window]\noff_default_voltage_v = 54.0\n", "off_default_voltage_v"),   # > max_voltage
+    ("[window]\noff_default_voltage_v = 52.0\n", "below the on default"),
+    ("[window]\noff_default_voltage_v = 53.0\n", "below the on default"),
+    ("[window]\nno_schedule_policy = maybe\n", "no_schedule_policy"),
+    ("[window]\noff_default_voltage_v = nan\n", "off_default_voltage_v"),
+    ("[window]\neeprom_swap = perhaps\n", "eeprom_swap"),
+    ("[window]\non_default_voltage = 52\n", "unknown key"),
+    ("[shelf]\npark_voltage_v = 30\n", "park_voltage_v"),
+    ("[shelf]\neeprom_write_budget_per_day = 0\n", "eeprom_write_budget_per_day"),
+    ("[timing]\nrelease_repeats = 0\n", "release_repeats"),
 ])
 def test_invalid_rejected(tmp_path, text, msg):
     with pytest.raises(config.ConfigError, match=msg):
         load_with(tmp_path, text)
+
+
+def test_off_default_unconstrained_when_on_default_disabled(tmp_path):
+    cfg = load_with(tmp_path, "[shelf]\ndefault_voltage =\n[window]\noff_default_voltage_v = 50\n")
+    assert cfg.on_default_voltage is None and cfg.window.off_default_voltage_v == 50.0
 
 
 def test_missing_explicit_file(tmp_path):
