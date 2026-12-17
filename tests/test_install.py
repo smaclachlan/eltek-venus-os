@@ -94,8 +94,8 @@ def test_install_holds_down_for_empty_interface_variants(env, ini):
 
 
 @pytest.mark.parametrize("ini", [
-    "[can]\ninterface = can2\n",
-    "[limits]\nmax_voltage_v = 53\n[can]\n  interface=driver:gs_usb  # usb\n",
+    "[can]\ninterface = can2\n[limits]\nmax_current_a = 60\n",
+    "[limits]\nmax_voltage_v = 53\nmax_current_a = 60\n[can]\n  interface=driver:gs_usb  # usb\n",
 ])
 def test_install_enables_service_with_interface(env, ini):
     env.run("install.sh")
@@ -108,9 +108,17 @@ def test_install_enables_service_with_interface(env, ini):
 
 
 def test_install_uses_interface_from_default_ini(env):
-    (env.inst / "config.default.ini").write_text("[can]\ninterface = can5\n")
+    (env.inst / "config.default.ini").write_text("[can]\ninterface = can5\n"
+                                                 "[limits]\nmax_current_a = 60\n")
     env.run("install.sh")
     assert not env.down.exists()
+
+
+def test_install_holds_service_without_max_current(env):
+    (env.inst / "config.ini").write_text("[can]\ninterface = can2\n")
+    res = env.run("install.sh")
+    assert res.returncode == 0, res.stdout
+    assert env.down.exists() and "max_current_a" in res.stdout
 
 
 def test_config_ini_empty_overrides_default_interface(env):

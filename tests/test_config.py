@@ -83,14 +83,16 @@ def test_missing_explicit_file(tmp_path):
 def test_user_config_next_to_default_is_picked_up(tmp_path):
     (tmp_path / "config.default.ini").write_text(
         open(os.path.join(BASE, "config.default.ini")).read())
-    (tmp_path / "config.ini").write_text("[can]\ninterface = can0\n")
+    (tmp_path / "config.ini").write_text("[can]\ninterface = can0\n"
+                                         "[limits]\nmax_current_a = 60\n")
     assert config.load(base_dir=str(tmp_path)).interface == "can0"
 
 
 @pytest.mark.parametrize("name", ["can0", "vcan0", "driver:gs_usb", "driver:slcan", "can-1",
                                   "a.b_c", "CAN0"])
 def test_interface_names_accepted(tmp_path, name):
-    cfg = load_with(tmp_path, f"[can]\ninterface = {name}\n", require_interface=True)
+    cfg = load_with(tmp_path, f"[can]\ninterface = {name}\n[limits]\nmax_current_a = 60\n",
+                    require_interface=True)
     assert cfg.interface == name
     assert config.replace_interface(cfg, name).interface == name
 
@@ -104,3 +106,16 @@ def test_interface_names_rejected(tmp_path, name):
         load_with(tmp_path, f"[can]\ninterface = {name}\n")
     with pytest.raises(config.ConfigError, match="invalid CAN interface"):
         config.validate_interface(name)
+
+
+def test_max_current_required_for_the_service(tmp_path):
+    with pytest.raises(config.ConfigError, match="max_current_a is not set"):
+        load_with(tmp_path, "[can]\ninterface = can0\n", require_interface=True)
+    cfg = load_with(tmp_path, "[can]\ninterface = can0\n[limits]\nmax_current_a = 60\n",
+                    require_interface=True)
+    assert cfg.limits.max_current_a == 60
+
+
+def test_max_current_not_required_for_simulate(tmp_path):
+    # --simulate (require_interface=False) runs without site settings.
+    assert load_with(tmp_path, "", require_interface=False).limits.max_current_a > 0

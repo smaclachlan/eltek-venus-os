@@ -131,6 +131,11 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
             "'cat /etc/venus/canbus_ports' and 'ip -details link show type can'. "
             "Never use the BMS-Can (Pylontech) port.")
 
+    if require_interface and not raw.get("limits", {}).get("max_current_a", ""):
+        raise ConfigError(
+            "[limits] max_current_a is not set. Set it in config.ini to the lowest "
+            "current rating of the Flatpack2 DC cabling, fuse or busbar (A). DVCC limits "
+            "battery charging, not your wiring, so there is no safe default.")
     try:
         limits = Limits(max_voltage_v=number("limits", "max_voltage_v", 53.5),
                         max_current_a=number("limits", "max_current_a", 100.0),
