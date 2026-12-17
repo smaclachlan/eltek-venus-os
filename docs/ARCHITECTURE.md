@@ -329,14 +329,20 @@ Independent reviews of `main` found the issues below; these rules supersede anyt
 - Unit IDs: assign from **our own persisted map**, then the first free ID; never trust the ID a unit reports. A departed unit's ID is not reused for 30 s (`address_reuse_s`).
 - Current divisor counts logged-in, unparked units (not just "online"), so a brief status gap cannot raise the per-unit share above the total.
 
-**Automatic fail-safe EEPROM write (owner decision: automatic, strict)**
-A write is sent only when **all** hold: every target unit is online, has sent a status frame *after* its most recent login, and has been refreshed at least 3 times (>= 10 s logged in); the unit store loaded cleanly and its last save succeeded; the wall clock is valid; the budget, lifetime cap and per-unit interval allow it. The write is **recorded only after `transport.send()` returns True**; a failed send is retried on a later tick (still budget-limited). The write stays marked `unverified` on D-Bus (`/Control/FailsafeVerified` = 0) until a read-back (experimental frame) confirms it; read-back is attempted only if `[failsafe] verify_readback = true` (default false until bench-verified).
+**Automatic fail-safe EEPROM write (owner decision: automatic, kept simple)**
 
-**Unit store and wear guards**
-- Default path `/data/conf/dbus-eltek-flatpack2/units.json` (outside the package directory), with `units.json.bak` written before each save.
-- If the store (and its backup) cannot be read, or a save fails: **block EEPROM writes**, set `/Control/EepromBudgetExceeded` = 1 and log an error until it is fixed. Never "start empty" and keep writing.
-- The lifetime write count is mirrored to localsettings (`/Settings/Devices/.../EepromLifetimeWrites`); the effective count is the max of both.
-- An ID collision moves the ID only; it never deletes another serial's `default_v` record. Writes stamped while the clock is invalid are counted in a separate, never-pruned counter.
+The aim is only that each rectifier holds the configured fail-safe value, with no needless writes. Per unit:
+1. **Read back first** (when `[failsafe] readback = true`): request the unit's current EEPROM default. If it already equals the desired value (within 0.05 V), record it in the store and do **not** write. If the unit doesn't answer within 2 s, treat read-back as unavailable for that unit and use step 2.
+2. **Otherwise use the store**: write only if the store has no record for this serial, or its recorded value differs from the desired value.
+3. **Preconditions for a write**: the unit has sent a status frame after its latest login, and has been logged in for >= 10 s (3 refreshes). The write is recorded only after `transport.send()` returned True.
+4. **Confirm**: with read-back on, read again after the write (allow ~15 s, since the new default takes effect at logout but the stored value should read back immediately); on a mismatch retry, at most 2 further writes per unit per process, then stop and flag `/Control/FailsafeVerified` = 0.
+5. **One wear guard**: a persisted lifetime cap (`eeprom_lifetime_cap`, default 100, mirrored to localsettings, effective count = max of both). Over the cap the driver stops writing and raises `/Control/EepromBudgetExceeded`.
+
+Removed (owner decision, simplicity): the wall-clock validity gate, the daily budget, the per-unit minimum interval, and the persisted write timestamps. Read-back-before-write makes restarts and crash loops write-free; the lifetime cap bounds everything else. The store's health rules stay (unreadable or unsaveable store means no writes), since the store holds the lifetime count.
+
+`[failsafe] readback` defaults to **false** until the experimental read frame has been bench-verified with `flatpack2-cli.py read-default-voltage`; then set it to true. `/Control/FailsafeVerified`: 1 = all units read back OK, 0 = a mismatch after retries, None = not verified (read-back off or unanswered).
+
+The wall clock is still used only by the charge window (year check, section 7.4).
 
 **Robustness**
 - `publish()` and D-Bus/ESS callbacks are isolated (try/except + rate-limited log); only control-core errors may end the process.
