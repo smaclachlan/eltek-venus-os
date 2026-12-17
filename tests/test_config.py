@@ -93,7 +93,7 @@ def test_override_merges(tmp_path):
 
 def test_failsafe_defaults():
     cfg = load_defaults()
-    assert cfg.failsafe == config.FailsafeConfig("off", 52.0, True)
+    assert cfg.failsafe == config.FailsafeConfig("off", 52.0, False, True)
     assert cfg.failsafe_voltage == 43.7 and cfg.shelf.default_voltage_v == 43.7
 
 
@@ -211,3 +211,61 @@ def test_inline_semicolon_and_hash_comments_accepted(tmp_path):
                               "[failsafe]\nmode = off   ; off | charge\n")
     assert cfg.limits.max_voltage_v == 53.2 and cfg.limits.ovp_voltage_v == 54.2
     assert cfg.failsafe.mode == "off"
+
+
+# ---------------------------------------------------------------- review findings (ARCHITECTURE 9)
+
+def test_units_file_defaults_to_the_shelf_store_path_and_migrates_legacy(tmp_path):
+    from flatpack2 import shelf
+    cfg = load_defaults()
+    assert cfg.units_file == shelf.DEFAULT_STORE_PATH
+    assert cfg.legacy_units_file == shelf.LEGACY_STORE_PATH
+    custom = load_with(tmp_path, "[shelf]\nunits_file = /tmp/x/units.json\n")
+    assert custom.units_file == "/tmp/x/units.json" and custom.legacy_units_file is None
+    old = load_with(tmp_path, f"[shelf]\nunits_file = {shelf.LEGACY_STORE_PATH}\n")
+    assert old.legacy_units_file is None          # already the old place: nothing to migrate
+
+
+def test_verify_readback_option(tmp_path):
+    assert load_defaults().failsafe.verify_readback is False
+    assert load_defaults().shelf.verify_readback is False
+    cfg = load_with(tmp_path, "[failsafe]\nverify_readback = true\n")
+    assert cfg.failsafe.verify_readback is True and cfg.shelf.verify_readback is True
+    assert cfg.failsafe.mode == "off" and cfg.failsafe_voltage == 43.7
+
+
+def test_zero_current_hysteresis_keys(tmp_path):
+    lim = load_defaults().limits
+    assert (lim.park_below_a, lim.park_hold_s, lim.release_above_a) == (0.5, 10.0, 1.0)
+    assert lim.fallback_current_a == 0.0 and lim.off_voltage_v == 43.7
+    cfg = load_with(tmp_path, "[limits]\npark_below_a = 0.2\npark_hold_s = 30\n"
+                              "release_above_a = 2\n")
+    assert (cfg.limits.park_below_a, cfg.limits.park_hold_s,
+            cfg.limits.release_above_a) == (0.2, 30.0, 2.0)
+    with pytest.raises(config.ConfigError, match="release_above_a"):
+        load_with(tmp_path, "[limits]\npark_below_a = 2\nrelease_above_a = 1\n")
+
+
+@pytest.mark.parametrize("name", ["can0", "can1", "vcan0", "driver:gs_usb", "driver:slcan",
+                                  "can-1", "a.b_c", "CAN0"])
+def test_interface_names_accepted(tmp_path, name):
+    cfg = load_with(tmp_path, f"[can]\ninterface = {name}\n", require_interface=True)
+    assert cfg.can.interface == name
+    assert config.replace_interface(cfg, name).can.interface == name
+
+
+@pytest.mark.parametrize("name", ["-h", "--version", "-can0", "can 0", "can0;reboot",
+                                  "can0/../x", "can0$(id)", "can0\\n", "ca\u00f1"])
+def test_interface_names_rejected(tmp_path, name):
+    cfg = load_defaults()
+    with pytest.raises(config.ConfigError, match="invalid CAN interface"):
+        config.replace_interface(cfg, name)
+    if "\n" not in name and "\\" not in name:     # ini can carry it; a newline cannot
+        with pytest.raises(config.ConfigError, match="invalid CAN interface"):
+            load_with(tmp_path, f"[can]\ninterface = {name}\n")
+
+
+def test_default_ini_has_no_soc_target_and_names_install_doc():
+    text = open(os.path.join(BASE, "config.default.ini")).read()
+    assert "\nrespect_ess_soc_target" not in text
+    assert "docs/INSTALL.md" in text and "schedule_unavailable" in text

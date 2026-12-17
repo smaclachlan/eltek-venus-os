@@ -8,12 +8,13 @@ Pure: no dbus, no velib.
 import configparser
 import logging
 import os
+import re
 from dataclasses import dataclass, fields, replace
 from typing import Dict, List, Optional
 
 from . import protocol
 from .control import Limits
-from .shelf import ShelfConfig
+from .shelf import DEFAULT_STORE_PATH, LEGACY_STORE_PATH, ShelfConfig
 from .window import WindowConfig
 
 log = logging.getLogger(__name__)
@@ -21,6 +22,18 @@ log = logging.getLogger(__name__)
 DEFAULT_FILE = "config.default.ini"
 USER_FILE = "config.ini"
 MAX_UNITS_LIMIT = 16
+#: A CAN interface spec: a netdev name or ``driver:<name>``. No leading '-'
+#: (it would be taken for an option by ``ip``), nothing outside this set.
+_IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+
+
+def validate_interface(name: str) -> str:
+    """Return ``name`` if it is a plausible interface spec, else raise ConfigError."""
+    if not _IFACE_RE.match(name) or name.startswith("-"):
+        raise ConfigError(
+            f"invalid CAN interface {name!r}: use letters, digits and _ . : - only, "
+            "not starting with '-' (e.g. can1 or driver:gs_usb)")
+    return name
 
 
 class ConfigError(ValueError):
@@ -51,6 +64,9 @@ class FailsafeConfig:
     """Comms-failure fail-safe: the EEPROM default voltage (ARCHITECTURE 7.3a)."""
     mode: str = "off"                 # 'off' | 'charge'
     charge_voltage_v: float = 52.0
+    #: Try to read the written EEPROM default back (experimental frame, not
+    #: bench-verified; /Control/FailsafeVerified stays 0 until it confirms).
+    verify_readback: bool = False
     #: False only for a legacy empty ``[shelf] default_voltage``: the driver
     #: then never writes the EEPROM default.
     managed: bool = True
@@ -72,6 +88,12 @@ class Config:
     units_file: Optional[str]
     window: WindowConfig = WindowConfig()
     failsafe: FailsafeConfig = FailsafeConfig()
+
+    @property
+    def legacy_units_file(self) -> Optional[str]:
+        """Where earlier versions kept the store, to migrate from; only when
+        ``units_file`` is the (new) default location."""
+        return LEGACY_STORE_PATH if self.units_file == DEFAULT_STORE_PATH else None
 
     @property
     def failsafe_voltage(self) -> Optional[float]:
@@ -107,7 +129,7 @@ _SCHEMA = {
     "shelf": {"max_units": _int, "units_file": _str, "default_voltage": _str,
               "max_unit_current": _float, "park_voltage_v": _float,
               "eeprom_write_budget_per_day": _int, "eeprom_lifetime_cap": _int},
-    "failsafe": {"mode": _str, "charge_voltage": _float},
+    "failsafe": {"mode": _str, "charge_voltage": _float, "verify_readback": _bool},
     "window": {"respect_ess_soc_target": _bool, "no_schedule_policy": _str},
     "limits": {f.name: (_bool if f.type in (bool, "bool") else _float) for f in fields(Limits)},
     "timing": {"login_refresh_s": _float, "enum_interval_s": _float,
@@ -180,7 +202,7 @@ def _failsafe(data: Dict[str, object], legacy: Optional[str],
     if not (lo <= volts <= hi):  # also rejects NaN
         raise ConfigError(f"[failsafe] charge_voltage must be within {lo}..{hi} V "
                           "([limits] max_voltage_v)")
-    return FailsafeConfig(mode, volts, managed)
+    return FailsafeConfig(mode, volts, bool(data.get("verify_readback", False)), managed)
 
 
 def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> Config:
@@ -198,6 +220,8 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     failsafe_d = data.get("failsafe", {})
 
     can = CanConfig(**can_d)  # type: ignore[arg-type]
+    if can.interface:
+        validate_interface(can.interface)
     if require_interface and not can.interface:
         raise InterfaceNotSetError(
             "[can] interface is not set. Choose the CAN port the Flatpack2 bus is "
@@ -210,7 +234,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     max_units = int(shelf_d.get("max_units", 4))  # type: ignore[call-overload]
     if not 1 <= max_units <= MAX_UNITS_LIMIT:
         raise ConfigError(f"[shelf] max_units must be 1..{MAX_UNITS_LIMIT}")
-    units_file = str(shelf_d.get("units_file", "")) or None
+    units_file = str(shelf_d.get("units_file", DEFAULT_STORE_PATH)) or None
 
     try:
         limits = Limits(**limits_d)  # type: ignore[arg-type]
@@ -230,6 +254,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
         shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v,
                             ovp_voltage_v=limits.ovp_voltage_v,
                             max_unit_current_a=unit_a, default_voltage_v=failsafe.voltage_v,
+                            verify_readback=failsafe.verify_readback,
                             **park_d, **timing_d)  # type: ignore[arg-type]
     except TypeError as exc:  # pragma: no cover - schema guards this
         raise ConfigError(str(exc)) from exc
@@ -294,6 +319,7 @@ def replace_interface(cfg: Config, interface: str) -> Config:
     """cfg with [can] interface overridden (the --interface option)."""
     if not interface:
         raise ConfigError("--interface must not be empty")
+    validate_interface(interface)
     return replace(cfg, can=replace(cfg.can, interface=interface))
 
 
