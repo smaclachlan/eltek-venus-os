@@ -318,11 +318,24 @@ def test_set_default_voltage_records_write_in_driver_store(rig, tmp_path):
     store = IdStore(store_path)
     for i, u in enumerate(rig.units, start=1):
         store.set(u.serial, i)
-    cli.set_default_voltage(rig.bus, 51.5, confirmed=True, units_file=store_path,
-                            wall_clock=lambda: 1.8e9)
+    cli.set_default_voltage(rig.bus, 51.5, confirmed=True, units_file=store_path)
     again = IdStore(store_path)
     assert [again.get_default(u.serial) for u in rig.units] == [51.5, 51.5]
-    assert again.write_times == [1.8e9]
+    assert again.lifetime_writes == 1
+
+
+def test_set_default_voltage_readback_skips_the_write_when_already_held(rig, tmp_path):
+    from flatpack2.shelf import IdStore
+    store_path = str(tmp_path / "units.json")
+    for u in rig.units:
+        u.eeprom_default_v = 51.5
+    frame, n = cli.set_default_voltage(rig.bus, 51.5, confirmed=True, readback=True,
+                                       units_file=store_path)
+    assert frame is None and n == 2
+    assert not any("EEPROM default write" in line for line in rig.lines)
+    assert IdStore(store_path).lifetime_writes == 0
+    frame, _ = cli.set_default_voltage(rig.bus, 50.0, confirmed=True, readback=True)
+    assert frame is not None and all(u.eeprom_default_v == 50.0 for u in rig.units)
 
 
 def test_store_write_failure_does_not_fail_command(rig, tmp_path):
