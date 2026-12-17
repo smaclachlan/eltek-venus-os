@@ -121,7 +121,7 @@ def test_offline_unit_still_listed():
     assert p["/Units/1/Online"] == 0 and p["/Connected"] == 1
 
 
-CLOSED = Decision(43.5, 0.0, "schedule_closed", 0, park=True)
+CLOSED = Decision(43.7, 0.0, "schedule_closed", 0, park=True)
 
 
 def test_window_paths_open_and_closed():
@@ -149,6 +149,51 @@ def test_failsafe_paths_off_and_charge():
     unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
     p = build_paths(snap([uv(1)]), DVCC, unmanaged, 4)
     assert p["/Control/FailsafeMode"] is None and p["/Control/FailsafeVoltage"] is None
+
+
+def test_product_id_is_the_generic_alternator_id():
+    from flatpack2 import dbusservice
+    assert dbusservice.PRODUCT_ID == 0xB091
+    assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/ProductId"] == 0xB091
+
+
+def test_failsafe_verified_path_tristate():
+    def verified(*flags):
+        s = snap([uv(i + 1, failsafe_verified=f) for i, f in enumerate(flags)])
+        return build_paths(s, DVCC, CFG, 4)["/Control/FailsafeVerified"]
+    assert verified(True, True) == 1                    # all known units verified
+    assert verified(True, False) == 0                   # any mismatch
+    assert verified(False, None) == 0
+    assert verified(None, None) is None                 # unverified (no read-back yet)
+    assert verified(True, None) is None                 # partially verified is not verified
+    assert build_paths(empty_snapshot(), DVCC, CFG, 4)["/Control/FailsafeVerified"] is None
+    unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
+    s = snap([uv(1, failsafe_verified=True)])
+    assert build_paths(s, DVCC, unmanaged, 4)["/Control/FailsafeVerified"] is None
+
+
+def test_store_healthy_path():
+    assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/Control/StoreHealthy"] == 1
+    p = build_paths(snap([uv(1)], store_healthy=False), DVCC, CFG, 4)
+    assert p["/Control/StoreHealthy"] == 0
+
+
+@pytest.mark.parametrize("reason", ["mode_off", "override_on", "override_off", "schedule_open",
+                                    "schedule_closed", "schedule_unavailable", "no_schedule",
+                                    "clock_invalid"])
+def test_window_reason_values_pass_through(reason):
+    w = WindowState(reason in ("override_on", "schedule_open"), reason)
+    assert build_paths(snap([uv(1)]), DVCC, CFG, 4, w)["/Control/WindowReason"] == reason
+
+
+def test_control_source_zero_current_and_no_voltage():
+    z = Decision(43.7, 0.0, "zero_current", 0, park=True)
+    p = build_paths(snap([uv(1)]), z, CFG, 4, WindowState(True, "schedule_open"))
+    assert p["/Control/Source"] == "zero_current" and p["/State"] == 0
+    nv = Decision(52.0, 30.0, "dvcc_no_voltage", 252)
+    p = build_paths(snap([uv(1)]), nv, CFG, 4)
+    assert p["/Control/Source"] == "dvcc_no_voltage" and p["/ErrorCode"] == 0
+    assert p["/Link/NetworkStatus"] == NETWORK_SLAVE        # link_active unknown: still DVCC
 
 
 def test_link_paths_follow_link_active_not_window():
@@ -370,6 +415,7 @@ class FlakySettings(MemorySettings):
 
 mem = FlakySettings(FlatpackDbusService.default_settings(cfg))
 mem["ChargeCurrentLimit"] = 5000.0     # stored before the config's max_current_a was lowered
+mem["EepromLifetimeWrites"] = 7        # wear history kept in localsettings
 mem["Override"] = 2                    # persisted from a previous run
 mem["OverrideExpires"] = 5000          # unix ts
 svc = FlatpackDbusService(cfg, policy, lambda: 1.0, settings=mem, time_fn=lambda: 1000.0)
@@ -383,12 +429,17 @@ drv.calls.clear()
 svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0)
 assert svc._service["/Control/Override"] == 2
 assert svc._service["/Control/OverrideExpires"] == 5000
-assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 0
+assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
+assert svc._service["/ProductId"] == 0xB091
+assert svc._service["/Control/StoreHealthy"] == 1 and svc._service["/Control/FailsafeVerified"] is None
 assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.7
-# EEPROM write count is persisted when the snapshot's count changes
+# The lifetime EEPROM write count is mirrored to localsettings, and only ever grows
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), eeprom_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
-assert mem["EepromWrites"] == 3 and svc._service["/Control/EepromWrites"] == 3
+assert mem["EepromLifetimeWrites"] == 7 and svc._service["/Control/EepromWrites"] == 3
+svc.publish(replace(empty_snapshot(), eeprom_writes=9, store_healthy=False),
+            Decision(52.0, 0.0, "startup", 0), 2.5)
+assert mem["EepromLifetimeWrites"] == 9 and svc._service["/Control/StoreHealthy"] == 0
 # BmsPresent follows the policy's link state, not the (closed-window) decision
 real(52.0, 10.0, 2.0)
 svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 3.0)

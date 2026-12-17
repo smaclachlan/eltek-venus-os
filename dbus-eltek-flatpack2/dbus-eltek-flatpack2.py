@@ -233,8 +233,11 @@ def main(argv=None, sleep=None):
             settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
     # EEPROM write count survives restarts (budget/wear visibility).
-    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file, legacy_path=cfg.legacy_units_file),
-                         initial_eeprom_writes=service.initial_eeprom_writes)
+    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file, legacy_path=cfg.legacy_units_file))
+    # The EEPROM wear history also lives in localsettings: the effective lifetime
+    # count is the max of the unit store's and this one, so losing either file
+    # never resets it.
+    shelf.set_external_lifetime_writes(service.initial_eeprom_writes)
 
     def on_readable():
         return exit_on_error(driver.on_readable, clock())

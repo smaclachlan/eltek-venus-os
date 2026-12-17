@@ -48,8 +48,10 @@ _errors = RateLimitedLog(log)
 PROCESS_NAME = "dbus-eltek-flatpack2"
 PROCESS_VERSION = "0.1.0"
 PRODUCT_NAME = "Eltek Flatpack2 shelf"
-#: Placeholder product id for a third-party driver (not allocated by Victron).
-PRODUCT_ID = 0xA1F2
+#: Victron's "generic alternator" product id: the stock gui-v2 alternator page
+#: then shows Mode/State/Error, and the Flatpack2 GUI plugin is keyed to it (its
+#: pages check /Mgmt/ProcessName before showing Flatpack-specific rows).
+PRODUCT_ID = 0xB091
 DEFAULT_CLASS_AND_INSTANCE = "alternator:40"
 DEFAULT_INSTANCE = 40
 
@@ -126,6 +128,18 @@ def _unix(dt: Optional[datetime]) -> Optional[int]:
     return None if dt is None else int(dt.timestamp())
 
 
+def failsafe_verified(snapshot: ShelfSnapshot) -> Optional[int]:
+    """/Control/FailsafeVerified: 0 if any unit's read-back disagreed with the
+    written value, 1 if every known unit was verified, None (invalid: unverified)
+    otherwise, including before any write and when read-back is off."""
+    flags = [u.failsafe_verified for u in snapshot.units]
+    if any(f is False for f in flags):
+        return 0
+    if flags and all(f is True for f in flags):
+        return 1
+    return None
+
+
 def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
                 max_units: int, window: Optional[WindowState] = None,
                 link_active: Optional[bool] = None) -> Dict[str, Any]:
@@ -136,7 +150,8 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     of the window (``ControlPolicy.link_active``); None falls back to
     ``decision.source == "dvcc"``.
     """
-    dvcc = (decision.source == "dvcc") if link_active is None else bool(link_active)
+    dvcc = (decision.source in ("dvcc", "dvcc_no_voltage") if link_active is None
+            else bool(link_active))
     units = list(snapshot.units)
     first = units[0] if units else None
     p = {}  # type: Dict[str, Any]
@@ -181,6 +196,8 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     fs = cfg.failsafe
     p["/Control/FailsafeMode"] = (1 if fs.mode == "charge" else 0) if fs.managed else None
     p["/Control/FailsafeVoltage"] = _r(fs.voltage_v, 2)
+    p["/Control/FailsafeVerified"] = failsafe_verified(snapshot) if fs.managed else None
+    p["/Control/StoreHealthy"] = int(snapshot.store_healthy)
 
     p["/Units/Count"] = snapshot.known_count
     p["/Units/NotShown"] = max(0, snapshot.known_count - max_units)
@@ -369,7 +386,7 @@ class FlatpackDbusService:
         self._last_energy_t = None  # type: Optional[float]
         self._last_persist_t = clock()
         self._energy_kwh = float(self.settings["EnergyOut"])
-        self._persisted_writes = int(self.settings["EepromWrites"])
+        self._persisted_writes = int(self.settings["EepromLifetimeWrites"])
 
         instance = parse_instance(self.settings["ClassAndVrmInstance"])
         svc = self._service
@@ -424,7 +441,9 @@ class FlatpackDbusService:
             "Override": [base + "/Override", 0, 0, 2],
             "OverrideTimeout": [base + "/OverrideTimeout", 0, 0, 0],
             "OverrideExpires": [base + "/OverrideExpires", 0, 0, 0],
-            "EepromWrites": [base + "/EepromWrites", 0, 0, 0],
+            # Mirror of the unit store's lifetime EEPROM write count (the wear
+            # history survives a lost or reset units.json: effective = max of both).
+            "EepromLifetimeWrites": [base + "/EepromLifetimeWrites", 0, 0, 0],
         }
         return SettingsDevice(self._service.dbusconn if bus is None else bus, supported,
                               self._on_setting_changed, timeout=10)
@@ -447,7 +466,7 @@ class FlatpackDbusService:
                 "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
                 "EnergyOut": ["", 0.0, 0, 0], "Override": ["", 0, 0, 2],
                 "OverrideTimeout": ["", 0, 0, 0], "OverrideExpires": ["", 0, 0, 0],
-                "EepromWrites": ["", 0, 0, 0]}
+                "EepromLifetimeWrites": ["", 0, 0, 0]}
 
     @guarded(_errors, "localsettings change", None)
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
@@ -547,7 +566,8 @@ class FlatpackDbusService:
 
     @property
     def initial_eeprom_writes(self) -> int:
-        """Persisted EEPROM write count, for ShelfManager(initial_eeprom_writes=)."""
+        """Persisted lifetime EEPROM write count (localsettings), to hand to
+        ``ShelfManager.set_external_lifetime_writes`` at start."""
         return self._persisted_writes
 
     # -- driver-facing API ------------------------------------------------
@@ -579,9 +599,9 @@ class FlatpackDbusService:
         if window is None:
             # No window controller: the override paths are owned by the write callbacks.
             paths.pop("/Control/OverrideExpires", None)
-        if snapshot.eeprom_writes != self._persisted_writes:
+        if snapshot.eeprom_writes > self._persisted_writes:      # the count only grows
             self._persisted_writes = snapshot.eeprom_writes
-            self.settings["EepromWrites"] = self._persisted_writes
+            self.settings["EepromLifetimeWrites"] = self._persisted_writes
         self._integrate_energy(snapshot.total_power_w, now)
         paths["/History/EnergyOut"] = round(self._energy_kwh, 3)
         self.apply(paths)
