@@ -4,8 +4,8 @@ Pure: the clock is injected (``now`` arguments, any monotonic float seconds),
 there are no sockets, no sleeping and no dbus. See docs/ARCHITECTURE.md
 section 3.3.
 
-Frame ordering inside ``tick``: setpoint, logins, enumeration prompt,
-default-voltage write, then at most one poll. At most
+Frame ordering inside ``tick``: setpoint, park keepalives, releases, logins,
+enumeration prompt, default-voltage write, then at most one poll. At most
 ``ShelfConfig.max_frames_per_tick`` frames are returned; anything that does
 not fit stays due and is sent on a later tick.
 """
@@ -53,6 +53,16 @@ class ShelfConfig:
     allow_unlimited_current: bool = False  # total None -> FF FF instead of the cap
     default_voltage_v: Optional[float] = None
     default_write_min_interval_s: float = 10.0
+    # phase 2 (ARCHITECTURE 7.3)
+    park_voltage_v: float = 45.6
+    park_keepalive_s: float = 3.5
+    release_repeats: int = 3
+    release_spacing_s: float = 1.0
+    eeprom_write_budget_per_day: int = 8
+    eeprom_budget_window_s: float = 86400.0
+    eeprom_budget_log_interval_s: float = 3600.0
+    park_evidence_current_a: float = 0.3   # "~0 A" for ack-less park detection
+    park_evidence_window_s: float = 1.0
 
 
 # --------------------------------------------------------------------------
@@ -159,7 +169,13 @@ class Unit:
     build_day: Optional[int] = None
     warning_bits: int = 0
     alarm_bits: int = 0
-    parked: bool = False   # phase 2; always False in v1
+    parked: bool = False          # *commanded* state (phase 2)
+    park_confirmed: bool = False  # ack or ~0 A / 0x10-0x04 evidence seen
+    park_sent_at: Optional[float] = None
+    park_ack_at: Optional[float] = None
+    release_left: int = 0
+    release_sent_at: Optional[float] = None
+    park_state_seen: Dict[int, float] = field(default_factory=dict)
     # scheduling bookkeeping
     polled: Dict[Tuple[str, int], float] = field(default_factory=dict)
     identity_attempts: Dict[int, int] = field(default_factory=dict)
@@ -190,6 +206,7 @@ class UnitView:
     warning_bits: int
     alarm_bits: int
     parked: bool
+    park_confirmed: bool = False
 
 
 @dataclass(frozen=True)
@@ -208,6 +225,8 @@ class ShelfSnapshot:
     warning_bits: int                   # OR over all known units
     alarm_bits: int
     total_capability_a: Optional[float]  # sum of known capabilities of online units
+    eeprom_writes: int = 0               # EEPROM default writes (lifetime + initial count)
+    eeprom_budget_exceeded: bool = False  # a wanted write is being skipped (budget)
 
 
 # --------------------------------------------------------------------------
@@ -219,7 +238,8 @@ def _finite(x: object) -> bool:
 
 
 class ShelfManager:
-    def __init__(self, cfg: ShelfConfig, id_store: IdStore) -> None:
+    def __init__(self, cfg: ShelfConfig, id_store: IdStore,
+                 initial_eeprom_writes: int = 0) -> None:
         self.cfg = cfg
         self.id_store = id_store
         self._units = {}  # type: Dict[bytes, Unit]
@@ -235,6 +255,12 @@ class ShelfManager:
         self._default_pending = set()  # type: Set[bytes]
         self._default_last_write = None  # type: Optional[float]
         self._default_invalid_warned = False
+        self._desired_default_v = cfg.default_voltage_v  # type: Optional[float]
+        self._default_written_v = None  # type: Optional[float]
+        self._write_times = []  # type: List[float]
+        self._eeprom_writes = max(0, int(initial_eeprom_writes))
+        self._budget_logged_at = None  # type: Optional[float]
+        self._parked_cmd = False
 
     # -- public API --------------------------------------------------------
 
@@ -265,6 +291,41 @@ class ShelfManager:
         self._target_v = v
         self._have_output = True
 
+    def set_parked(self, parked: bool) -> None:
+        """Command every unit parked (True) or released (False).
+
+        Parked units get a keepalive park frame every ``park_keepalive_s``;
+        released units get ``release_repeats`` release frames, spaced
+        ``release_spacing_s``. ``Unit.parked`` is the commanded state;
+        ``Unit.park_confirmed`` is what the bus showed.
+        """
+        parked = bool(parked)
+        self._parked_cmd = parked
+        for u in self._units.values():
+            if parked:
+                if not u.parked:
+                    self._start_park(u)
+            elif u.parked:
+                u.parked = False
+                u.park_confirmed = False
+                u.park_sent_at = None
+                u.release_left = max(1, self.cfg.release_repeats)
+                u.release_sent_at = None
+
+    def set_default_voltage(self, voltage_v: Optional[float]) -> None:
+        """Set the desired EEPROM default (None: never write). Written when it
+        differs from the last value written, or when a new serial appears."""
+        if voltage_v != self._desired_default_v:
+            self._default_invalid_warned = False
+        self._desired_default_v = voltage_v
+
+    def apply_off_state(self, parked: bool, default_v: float) -> None:
+        """Set park state and EEPROM default together. Frame order is enforced
+        in ``tick``: park frames before the write when closing, the write
+        before the release when opening (even if ticks truncate frames)."""
+        self.set_default_voltage(default_v)
+        self.set_parked(parked)
+
     def on_frame(self, frame: Frame, now: float) -> List[Frame]:
         msg = protocol.decode(frame)
         if msg is None:
@@ -284,6 +345,10 @@ class ShelfManager:
                 unit.capability_a = msg.max_current_a
         elif isinstance(msg, protocol.IdentityChunk):
             self._on_identity(unit, msg)
+        elif isinstance(msg, protocol.ParkAck):
+            if unit.parked and msg.voltage_v > 0:
+                unit.park_ack_at = now
+                unit.park_confirmed = True
         elif isinstance(msg, protocol.AlarmBits):
             if msg.kind == "warning":
                 unit.warning_bits = msg.bits
@@ -300,6 +365,8 @@ class ShelfManager:
         sp = self._setpoint_candidate(now)
         if sp is not None:
             cands.append(sp)
+        cands.extend(self._park_candidates(now))
+        cands.extend(self._release_candidates(now))
         cands.extend(self._login_candidates(now))
         enum = self._enum_candidate(now)
         if enum is not None:
@@ -327,7 +394,8 @@ class ShelfManager:
             current_a=u.current_a, input_vac=u.input_vac, intake_c=u.intake_c,
             exhaust_c=u.exhaust_c, capability_a=u.capability_a, model=u.model,
             part_number=u.part_number, build_date=u.build_date,
-            warning_bits=u.warning_bits, alarm_bits=u.alarm_bits, parked=u.parked)
+            warning_bits=u.warning_bits, alarm_bits=u.alarm_bits, parked=u.parked,
+            park_confirmed=u.park_confirmed)
             for u in units)
         online = [u for u in units if u.online]
         volts = [u.voltage_v for u in online if u.voltage_v is not None]
@@ -358,14 +426,25 @@ class ShelfManager:
             max_intake_c=max(intakes) if intakes else None,
             max_exhaust_c=max(exhausts) if exhausts else None,
             worst_state=worst, warning_bits=wbits, alarm_bits=abits,
-            total_capability_a=sum(caps) if caps else None)
+            total_capability_a=sum(caps) if caps else None,
+            eeprom_writes=self._eeprom_writes,
+            eeprom_budget_exceeded=self._budget_blocked(now))
 
-    # -- phase 2 hook --------------------------------------------------------
+    # -- phase 2 -------------------------------------------------------------
+
+    def _start_park(self, u: Unit) -> None:
+        u.parked = True
+        u.park_confirmed = False
+        u.park_sent_at = None
+        u.park_ack_at = None
+        u.release_left = 0
+        u.release_sent_at = None
+        u.park_state_seen.clear()
 
     def _carrying_units(self, now: float) -> List[Unit]:
-        """Units that share the output current. v1: every logged-in, unparked
+        """Units that share the output current: every logged-in, unparked
         unit that is online (or, before any status arrives, every logged-in
-        unit). Phase 2 overrides this to implement parking."""
+        unit). Parked units (commanded) carry nothing."""
         logged = [u for u in self._units.values()
                   if not u.parked and self._is_logged_in(u, now)]
         online = [u for u in logged if u.online]
@@ -421,8 +500,10 @@ class ShelfManager:
             unit = Unit(serial=serial)
             self._units[serial] = unit
             log.info("Discovered rectifier %s", serial.hex())
-            if self.cfg.default_voltage_v is not None:
+            if self._desired_default_v is not None:
                 self._default_pending.add(serial)
+            if self._parked_cmd:
+                self._start_park(unit)
         if unit.unit_id != chosen:
             if unit.unit_id is not None and self._by_id.get(unit.unit_id) == serial:
                 del self._by_id[unit.unit_id]
@@ -445,6 +526,8 @@ class ShelfManager:
         unit.current_a = msg.current_a
         unit.voltage_v = msg.voltage_v
         unit.input_vac = msg.input_vac
+        if unit.parked:
+            self._park_evidence(unit, msg, now)
         if (msg.state == protocol.STATE_NORMAL
                 and prev in (protocol.STATE_WARNING, protocol.STATE_ALARM)):
             # Recovered: drop stale bits and re-read soon (reference YAML clears on 04).
@@ -452,6 +535,26 @@ class ShelfManager:
             unit.alarm_bits = 0
             unit.polled.pop(("bits", 0x04), None)
             unit.polled.pop(("bits", 0x08), None)
+
+    def _park_evidence(self, unit: Unit, msg: protocol.Status, now: float) -> None:
+        """Ack-less park detection: ~0 A with state alternating 0x10 / 0x04."""
+        cfg = self.cfg
+        cur = msg.current_a
+        if cur is not None and cur >= 1.0:
+            # Still sourcing. Tolerate the moment before the first status
+            # after an ack, but not a stale confirmation.
+            if unit.park_ack_at is None or now - unit.park_ack_at > cfg.park_evidence_window_s:
+                unit.park_confirmed = False
+            unit.park_state_seen.clear()
+            return
+        if cur is None or cur > cfg.park_evidence_current_a:
+            return
+        if msg.state in (protocol.STATE_NORMAL, protocol.STATE_WALKIN):
+            unit.park_state_seen[msg.state] = now
+        seen = unit.park_state_seen
+        if all(now - seen.get(s, -math.inf) <= cfg.park_evidence_window_s
+               for s in (protocol.STATE_NORMAL, protocol.STATE_WALKIN)):
+            unit.park_confirmed = True
 
     def _on_identity(self, unit: Unit, chunk: protocol.IdentityChunk) -> None:
         raw = self._assembler.feed(chunk)
@@ -531,34 +634,107 @@ class ShelfManager:
             self._enum_last = now
         return protocol.enumeration_prompt(), commit
 
+    def _park_candidates(self, now: float):
+        cfg = self.cfg
+        res = []
+        for u in sorted(self._units.values(), key=lambda x: x.unit_id or 0):
+            if not u.parked or u.unit_id is None or not self._is_logged_in(u, now):
+                continue
+            if u.park_sent_at is not None and now - u.park_sent_at < cfg.park_keepalive_s:
+                continue
+
+            def commit(u: Unit = u) -> None:
+                u.park_sent_at = now
+            res.append((protocol.park(u.unit_id, cfg.park_voltage_v), commit))
+        return res
+
+    def _release_candidates(self, now: float):
+        cfg = self.cfg
+        if self._default_write_wanted(now):
+            return []   # open sequence: the EEPROM write goes out first
+        res = []
+        for u in sorted(self._units.values(), key=lambda x: x.unit_id or 0):
+            if (u.parked or u.release_left <= 0 or u.unit_id is None
+                    or not self._is_logged_in(u, now)):
+                continue
+            if (u.release_sent_at is not None
+                    and now - u.release_sent_at < cfg.release_spacing_s):
+                continue
+
+            def commit(u: Unit = u) -> None:
+                u.release_sent_at = now
+                u.release_left -= 1
+            res.append((protocol.release(u.unit_id), commit))
+        return res
+
     def _default_voltage_ok(self) -> bool:
-        v = self.cfg.default_voltage_v
+        v = self._desired_default_v
         ok = (_finite(v)
               and protocol.DEFAULT_VOLTAGE_MIN <= v <= protocol.DEFAULT_VOLTAGE_MAX  # type: ignore[operator]
               and v <= self.cfg.max_voltage_v)  # type: ignore[operator]
         if not ok and v is not None and not self._default_invalid_warned:
-            log.warning("default_voltage_v %r is out of range; EEPROM default not written", v)
+            log.warning("default voltage %r is out of range; EEPROM default not written", v)
             self._default_invalid_warned = True
         return ok
 
+    def _default_want(self, now: float) -> List[bytes]:
+        """Serials a write would reach now, or [] if no write is wanted."""
+        v = self._desired_default_v
+        if v is None or not self._default_voltage_ok():
+            return []
+        ready = [s for s, u in self._units.items() if self._is_logged_in(u, now)]
+        if not ready:
+            return []
+        w = self._default_written_v
+        changed = w is None or abs(v - w) > 1e-9
+        if not changed and not self._default_pending.intersection(ready):
+            return []
+        return ready
+
+    def _budget_room(self, now: float) -> bool:
+        win = self.cfg.eeprom_budget_window_s
+        self._write_times = [t for t in self._write_times if now - t < win]
+        return len(self._write_times) < self.cfg.eeprom_write_budget_per_day
+
+    def _budget_blocked(self, now: float) -> bool:
+        return bool(self._default_want(now)) and not self._budget_room(now)
+
+    def _default_write_wanted(self, now: float) -> bool:
+        return bool(self._default_want(now)) and self._budget_room(now)
+
     def _default_candidate(self, now: float):
-        # EEPROM wear: written at most once per newly discovered serial per process,
-        # and a burst of discoveries is coalesced into a single broadcast write
-        # (unit byte 0 reaches every logged-in rectifier).
-        if not self._default_pending or not self._default_voltage_ok():
+        # EEPROM wear: written only when the desired value changed or a new
+        # serial appeared; a burst is coalesced into one broadcast write (unit
+        # byte 0 reaches every logged-in rectifier); capped by a rolling budget.
+        ready = self._default_want(now)
+        if not ready:
+            return None
+        if not self._budget_room(now):
+            cfg = self.cfg
+            if (self._budget_logged_at is None
+                    or now - self._budget_logged_at >= cfg.eeprom_budget_log_interval_s):
+                log.error("EEPROM write budget (%d per %.0f s) exhausted; "
+                          "default voltage write skipped",
+                          cfg.eeprom_write_budget_per_day, cfg.eeprom_budget_window_s)
+                self._budget_logged_at = now
             return None
         if (self._default_last_write is not None
                 and now - self._default_last_write < self.cfg.default_write_min_interval_s):
             return None
-        ready = [s for s in self._default_pending
-                 if self._is_logged_in(self._units[s], now)]
-        if not ready:
+        # Close sequence: every logged-in parked unit must have had a park frame
+        # (committed on an earlier tick) before the default is rewritten.
+        if any(self._units[s].parked and self._units[s].park_sent_at is None
+               for s in ready):
             return None
-        frame = protocol.write_default_voltage(self.cfg.default_voltage_v)  # type: ignore[arg-type]
+        v = self._desired_default_v
+        frame = protocol.write_default_voltage(v)  # type: ignore[arg-type]
 
         def commit() -> None:
             self._default_last_write = now
+            self._default_written_v = v
             self._default_pending.difference_update(ready)
+            self._write_times.append(now)
+            self._eeprom_writes += 1
         return frame, commit
 
     def _poll_candidate(self, now: float):

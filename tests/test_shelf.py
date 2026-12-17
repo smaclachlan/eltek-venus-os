@@ -631,3 +631,273 @@ def test_manager_persists_ids_across_restart(tmp_path):
     m2 = ShelfManager(ShelfConfig(), IdStore(path))
     assert m2.on_frame(hello(S2), 0.0) == [p.login(2, S2)]
     assert m2.on_frame(hello(S1), 0.0) == [p.login(1, S1)]
+
+
+# ---------------------------------------------------------------- phase 2: parking
+
+def run_shelf(m, t0, t1, step=0.1, feed=True, log=None):
+    """Tick from t0 to t1, feeding fresh status frames; returns [(t, frame)]."""
+    out = []
+    t = t0
+    while t < t1 - 1e-9:
+        if feed:
+            for u in m.units.values():
+                m.on_frame(status(u.unit_id, i=0.0 if u.parked else 12.5), t)
+        for f in m.tick(t):
+            out.append((t, f))
+        t = round(t + step, 6)
+    return out
+
+
+def is_park(f, uid=None):
+    return ((f.can_id & 0xFF00FFFF) == 0x0500AC02 and f.data[3:5] != b"\x00\x00"
+            and (uid is None or (f.can_id >> 16) & 0xFF == uid))
+
+
+def is_release(f, uid=None):
+    return ((f.can_id & 0xFF00FFFF) == 0x0500AC02 and f.data[3:5] == b"\x00\x00"
+            and (uid is None or (f.can_id >> 16) & 0xFF == uid))
+
+
+def is_default_write(f):
+    return f.can_id == 0x05009C00 and f.data[:3] == b"\x29\x15\x00"
+
+
+def test_park_keepalive_cadence():
+    m, _ = online_shelf(2)
+    m.set_output(43.5, 0.0)
+    m.set_parked(True)
+    out = run_shelf(m, 0.0, 12.0)
+    for uid in (1, 2):
+        ts = [t for t, f in out if is_park(f, uid)]
+        assert ts[0] <= 0.2
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        assert gaps and all(3.4 <= g <= 3.7 for g in gaps)
+    assert not [1 for _, f in out if is_release(f)]
+    assert all(u.parked for u in m.units.values())
+    assert p.decode_command(next(f for _, f in out if is_park(f))).voltage_v == 45.6
+
+
+def test_release_repeats_three_times_one_second_apart():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 2.0)
+    m.set_parked(False)
+    assert not m.units[S1].parked
+    out = run_shelf(m, 2.0, 8.0)
+    rel = [t for t, f in out if is_release(f, 1)]
+    assert len(rel) == 3
+    assert [round(b - a, 1) for a, b in zip(rel, rel[1:])] == [1.0, 1.0]
+    assert not [1 for _, f in out if is_park(f)]
+
+
+def test_set_parked_false_without_park_sends_no_release():
+    m, _ = online_shelf(1)
+    m.set_parked(False)
+    assert not [1 for _, f in run_shelf(m, 0.0, 5.0) if is_release(f)]
+
+
+def test_parked_units_excluded_from_current_split_but_setpoints_continue():
+    m, _ = online_shelf(2)
+    m.set_output(43.5, 40.0)
+    m.set_parked(True)
+    out = run_shelf(m, 0.0, 5.0)
+    sps = [f for _, f in out if f.can_id == 0x05FF4004]
+    assert len(sps) >= 4                       # logins stay alive
+    assert m._carrying_units(5.0) == []
+    m.units[S1].parked = False                 # one unit back
+    assert [u.serial for u in m._carrying_units(5.0)] == [S1]
+    out = run_shelf(m, 5.0, 7.0)
+    assert sp(next(f for _, f in out if f.can_id == 0x05FF4004))[0] == 40.0
+
+
+def test_park_confirmed_by_ack_and_by_current_evidence():
+    m, _ = online_shelf(2)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 1.0, feed=False)
+    assert not m.units[S1].park_confirmed
+    # unit 1: ack
+    m.on_frame(Frame(0x0501AC00, bytes([0x33, 0x05, 0x00, 0x01, 0xC8, 1, 1])), 1.0)
+    assert m.units[S1].park_confirmed and m.units[S1].parked
+    # unit 2: ~0 A, state alternating
+    m.on_frame(status(2, state=0x10, i=0.0), 1.0)
+    assert not m.units[S2].park_confirmed
+    m.on_frame(status(2, state=0x04, i=0.0), 1.1)
+    assert m.units[S2].park_confirmed
+    snap = m.snapshot(1.2)
+    assert all(v.parked and v.park_confirmed for v in snap.units)
+
+
+def test_park_without_ack_or_evidence_is_not_a_failure_and_not_confirmed():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    m.on_frame(status(1, state=0x04, i=12.5), 0.5)   # still carrying
+    run_shelf(m, 0.0, 5.0, feed=False)
+    u = m.units[S1]
+    assert u.parked and not u.park_confirmed
+
+
+def test_zero_volt_ack_does_not_confirm():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    m.on_frame(Frame(0x0501AC00, bytes([0x33, 0x05, 0x00, 0x00, 0x00, 1, 1])), 1.0)
+    assert not m.units[S1].park_confirmed
+
+
+def test_new_unit_while_parked_gets_parked():
+    m, _ = online_shelf(1)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 1.0)
+    m.on_frame(hello(S2), 1.0)
+    assert m.units[S2].parked
+    out = run_shelf(m, 1.0, 2.0)
+    assert [1 for _, f in out if is_park(f, m.units[S2].unit_id)]
+
+
+# ---------------------------------------------------------------- phase 2: EEPROM default
+
+def test_set_default_voltage_writes_on_change_only_and_none_never():
+    m, _ = default_shelf()
+    m.on_frame(hello(S1), 0.0)
+    out = run_shelf(m, 0.0, 3.0)
+    assert [f for _, f in out if is_default_write(f)] == [DEFAULT_FRAME]
+    m.set_default_voltage(48.0)    # same value: nothing
+    assert not [1 for _, f in run_shelf(m, 3.0, 20.0) if is_default_write(f)]
+    m.set_default_voltage(50.0)
+    out = run_shelf(m, 20.0, 25.0)
+    assert [f for _, f in out if is_default_write(f)] == [p.write_default_voltage(50.0)]
+    assert m.snapshot(25.0).eeprom_writes == 2
+    m.set_default_voltage(None)
+    assert not [1 for _, f in run_shelf(m, 25.0, 60.0) if is_default_write(f)]
+
+
+def test_off_default_43_5_allowed_and_invalid_refused():
+    m, _ = default_shelf(default_voltage_v=None)
+    m.on_frame(hello(S1), 0.0)
+    m.set_default_voltage(43.5)
+    assert [f for _, f in run_shelf(m, 0.0, 2.0) if is_default_write(f)] == [
+        p.write_default_voltage(43.5)]
+    m.set_default_voltage(43.0)
+    m.set_default_voltage(54.0)
+    assert not [1 for _, f in run_shelf(m, 2.0, 40.0) if is_default_write(f)]
+
+
+def test_initial_eeprom_write_count():
+    cfg = ShelfConfig(default_voltage_v=48.0, enum_startup_count=0)
+    m = ShelfManager(cfg, IdStore.in_memory(), initial_eeprom_writes=5)
+    m.on_frame(hello(S1), 0.0)
+    run_shelf(m, 0.0, 2.0)
+    assert m.snapshot(2.0).eeprom_writes == 6
+
+
+def test_eeprom_budget_skips_ninth_write_and_recovers(caplog):
+    m, _ = default_shelf(default_write_min_interval_s=1.0)
+    m.on_frame(hello(S1), 0.0)
+    t = 0.0
+    for k in range(8):
+        m.set_default_voltage(44.0 + k)
+        out = run_shelf(m, t, t + 3.0)
+        assert [1 for _, f in out if is_default_write(f)], k
+        t += 3.0
+    assert m.snapshot(t).eeprom_writes == 8
+    assert not m.snapshot(t).eeprom_budget_exceeded
+    m.set_default_voltage(52.0)
+    with caplog.at_level("ERROR"):
+        out = run_shelf(m, t, t + 2 * 3600.0, step=10.0)   # logins stay alive via ticks
+    assert not [1 for _, f in out if is_default_write(f)]
+    assert m.snapshot(t + 100.0).eeprom_writes == 8
+    assert m.snapshot(t + 100.0).eeprom_budget_exceeded
+    errs = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert len(errs) == 2                      # once per hour over 2 h
+    # window rolls: the first writes are > 24 h old
+    out = run_shelf(m, t + 2 * 3600.0, 86400.0 + 5.0, step=10.0)
+    writes = [(tt, f) for tt, f in out if is_default_write(f)]
+    assert len(writes) == 1 and writes[0][1] == p.write_default_voltage(52.0)
+    now = 86400.0 + 5.0
+    assert m.snapshot(now).eeprom_writes == 9
+    assert not m.snapshot(now).eeprom_budget_exceeded
+
+
+def test_budget_exceeded_does_not_block_park_or_release():
+    m, _ = default_shelf(eeprom_write_budget_per_day=0)
+    m.on_frame(hello(S1), 0.0)
+    m.apply_off_state(True, 43.5)
+    out = run_shelf(m, 0.0, 5.0)
+    assert [1 for _, f in out if is_park(f)] and not [1 for _, f in out if is_default_write(f)]
+    assert m.snapshot(5.0).eeprom_budget_exceeded
+    m.apply_off_state(False, 48.0)
+    out = run_shelf(m, 5.0, 10.0)
+    assert len([1 for _, f in out if is_release(f)]) == 3
+
+
+# ---------------------------------------------------------------- phase 2: sequencing
+
+def first_index(frames, pred):
+    return next(i for i, f in enumerate(frames) if pred(f))
+
+
+def last_first_park_index(frames, uids):
+    return max(first_index(frames, lambda f, u=u: is_park(f, u)) for u in uids)
+
+
+def test_close_sequence_park_before_eeprom_write():
+    m, _ = default_shelf(default_voltage_v=53.0, default_write_min_interval_s=0.0)
+    for s in (S1, S2):
+        bring_up(m, s)
+    run_shelf(m, 0.0, 2.0)                       # on-default written
+    m.apply_off_state(True, 43.5)
+    frames = [f for _, f in run_shelf(m, 2.0, 6.0)]
+    w = first_index(frames, is_default_write)
+    assert frames[w] == p.write_default_voltage(43.5)
+    assert last_first_park_index(frames, (1, 2)) < w
+
+
+def test_close_sequence_holds_across_truncated_ticks():
+    m, _ = default_shelf(default_voltage_v=53.0, default_write_min_interval_s=0.0,
+                         max_frames_per_tick=1)
+    for s in (S1, S2, S3):
+        bring_up(m, s)
+    run_shelf(m, 0.0, 8.0)
+    m.apply_off_state(True, 43.5)
+    frames = [f for _, f in run_shelf(m, 8.0, 14.0)]
+    assert all(len(m.tick(20.0 + k * 0.1)) <= 1 for k in range(3))
+    w = first_index(frames, lambda f: f == p.write_default_voltage(43.5))
+    assert last_first_park_index(frames, (1, 2, 3)) < w
+
+
+def test_open_sequence_eeprom_write_before_release():
+    m, _ = default_shelf(default_voltage_v=43.5, default_write_min_interval_s=0.0)
+    for s in (S1, S2):
+        bring_up(m, s)
+    m.apply_off_state(True, 43.5)
+    run_shelf(m, 0.0, 6.0)
+    m.apply_off_state(False, 53.0)
+    frames = [f for _, f in run_shelf(m, 6.0, 12.0)]
+    w = first_index(frames, lambda f: f == p.write_default_voltage(53.0))
+    first_rel = min(first_index(frames, lambda f, u=u: is_release(f, u)) for u in (1, 2))
+    assert w < first_rel
+    assert len([f for f in frames if is_release(f)]) == 6
+
+
+def test_open_sequence_holds_across_truncated_ticks():
+    m, _ = default_shelf(default_voltage_v=43.5, default_write_min_interval_s=0.0,
+                         max_frames_per_tick=1)
+    for s in (S1, S2, S3):
+        bring_up(m, s)
+    m.apply_off_state(True, 43.5)
+    run_shelf(m, 0.0, 10.0)
+    m.apply_off_state(False, 53.0)
+    frames = [f for _, f in run_shelf(m, 10.0, 22.0)]
+    w = first_index(frames, lambda f: f == p.write_default_voltage(53.0))
+    first_rel = min(first_index(frames, lambda f, u=u: is_release(f, u)) for u in (1, 2, 3))
+    assert w < first_rel
+
+
+def test_open_when_write_unchanged_releases_immediately():
+    m, _ = default_shelf(default_voltage_v=48.0)
+    bring_up(m, S1)
+    m.set_parked(True)
+    run_shelf(m, 0.0, 2.0)
+    m.set_parked(False)
+    out = run_shelf(m, 2.0, 3.0)
+    assert [1 for _, f in out if is_release(f)]
