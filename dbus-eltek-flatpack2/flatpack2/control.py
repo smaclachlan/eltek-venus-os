@@ -22,6 +22,7 @@ SOURCE_DVCC = "dvcc"
 SOURCE_STANDALONE = "standalone"
 SOURCE_FALLBACK = "fallback"
 SOURCE_OFF = "off"
+SOURCE_STARTUP = "startup"
 
 # /State values published for each source (Victron charger state numbering).
 STATE_OFF = 0
@@ -51,12 +52,16 @@ class Limits:
     standalone_voltage_v: float = 52.0
     standalone_current_a: float = 10.0
     link_timeout_s: float = 90.0
+    #: After start, wait this long for DVCC's first write before reporting the
+    #: link as lost. Fallback values are used meanwhile, without the fault.
+    startup_grace_s: float = 60.0
 
     def validate(self) -> None:
         """Raise ValueError if the limits are unsafe or inconsistent."""
         for name in ("max_voltage_v", "ovp_voltage_v", "max_current_a", "off_voltage_v",
                      "off_current_a", "fallback_voltage_v", "fallback_current_a",
-                     "standalone_voltage_v", "standalone_current_a", "link_timeout_s"):
+                     "standalone_voltage_v", "standalone_current_a", "link_timeout_s",
+                     "startup_grace_s"):
             if not _finite(getattr(self, name)):
                 raise ValueError(f"{name} must be a finite number")
         if self.max_voltage_v < MIN_VOLTAGE_V:
@@ -73,13 +78,15 @@ class Limits:
                 raise ValueError(f"{name} must be >= 0")
         if self.link_timeout_s <= 0:
             raise ValueError("link_timeout_s must be > 0")
+        if self.startup_grace_s < 0:
+            raise ValueError("startup_grace_s must be >= 0")
 
 
 @dataclass(frozen=True)
 class Decision:
     voltage_v: float
     current_a: float
-    source: str   # 'dvcc' | 'standalone' | 'fallback' | 'off'
+    source: str   # 'dvcc' | 'standalone' | 'startup' | 'fallback' | 'off'
     state: int
     error_code: int = ERROR_NONE
 
@@ -101,6 +108,7 @@ class ControlPolicy:
         self._link_voltage = None  # type: Optional[float]
         self._link_current = None  # type: Optional[float]
         self._link_seen_at = None  # type: Optional[float]
+        self._started_at = None  # type: Optional[float]
 
     def update_link(self, charge_voltage: Optional[float], charge_current: Optional[float],
                     now: float) -> None:
@@ -127,6 +135,8 @@ class ControlPolicy:
 
     def decide(self, now: float, mode_on: bool, user_current_limit: float) -> Decision:
         lim = self.limits
+        if self._started_at is None and _finite(now):
+            self._started_at = now
         if not mode_on:
             return Decision(self._volts(lim.off_voltage_v), self._amps(lim.off_current_a),
                             SOURCE_OFF, STATE_OFF)
@@ -148,6 +158,12 @@ class ControlPolicy:
             return Decision(self._volts(lim.standalone_voltage_v),
                             self._amps(min(lim.standalone_current_a, user)),
                             SOURCE_STANDALONE, STATE_BULK)
+        elif (self._started_at is not None and _finite(now)
+              and now - self._started_at <= lim.startup_grace_s):
+            # DVCC has not written yet since start: safe fallback values, no fault.
+            return Decision(self._volts(lim.fallback_voltage_v),
+                            self._amps(min(lim.fallback_current_a, user)),
+                            SOURCE_STARTUP, STATE_BULK)
 
         return Decision(self._volts(lim.fallback_voltage_v),
                         self._amps(min(lim.fallback_current_a, user)),

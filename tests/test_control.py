@@ -125,9 +125,35 @@ def test_rule3_not_after_dvcc_seen():
     assert pol.decide(500.0, True, 100.0).source == "fallback"
 
 
-def test_rule4_fallback_when_never_seen_and_standalone_disallowed():
-    d = policy().decide(0.0, True, 100.0)
+def test_startup_grace_uses_fallback_values_without_fault():
+    pol = policy(startup_grace_s=60.0)
+    d = pol.decide(0.0, True, 100.0)
+    assert d == Decision(52.0, 10.0, "startup", 3, c.ERROR_NONE)
+    assert pol.decide(60.0, True, 100.0).source == "startup"
+
+
+def test_rule4_fallback_when_never_seen_after_grace():
+    pol = policy(startup_grace_s=60.0)
+    pol.decide(0.0, True, 100.0)  # first decide marks start
+    d = pol.decide(60.1, True, 100.0)
     assert d == Decision(52.0, 10.0, "fallback", 2, c.ERROR_LINK_LOST)
+
+
+def test_startup_grace_ends_on_first_dvcc_write():
+    pol = policy(startup_grace_s=60.0)
+    pol.decide(0.0, True, 100.0)
+    pol.update_link(53.0, 30.0, 5.0)
+    assert pol.decide(6.0, True, 100.0).source == "dvcc"
+
+
+def test_startup_grace_respects_user_limit():
+    pol = policy()
+    assert pol.decide(0.0, True, 4.0).current_a == 4.0
+
+
+def test_negative_startup_grace_rejected():
+    with pytest.raises(ValueError):
+        Limits(startup_grace_s=-1.0).validate()
 
 
 def test_rule4_fallback_after_stale_link_with_error_code():
@@ -190,7 +216,7 @@ def test_invariants(limits, writes, now, mode_on, user):
     for v, i, t in writes:
         pol.update_link(v, i, t)
     d = pol.decide(now, mode_on, user)
-    assert d.source in ("dvcc", "standalone", "fallback", "off")
+    assert d.source in ("dvcc", "standalone", "startup", "fallback", "off")
     assert isinstance(d.voltage_v, float) and isinstance(d.current_a, float)
     assert not math.isnan(d.voltage_v) and not math.isnan(d.current_a)
     assert math.isfinite(d.voltage_v) and math.isfinite(d.current_a)
