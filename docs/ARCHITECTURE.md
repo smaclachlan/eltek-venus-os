@@ -110,7 +110,7 @@ class CanTransport(Protocol):           # abstract base
 
 Implementations:
 - `SocketCanTransport(ifname, bitrate=None, configure_link=False, restart_ms=100)`: raw `AF_CAN`/`CAN_RAW`, non-blocking. Kernel filter on class 0x05 (`can_id 0x05000000 / mask 0x1F000000 | CAN_EFF_FLAG`). Enable error frames and log bus-off. If `configure_link`, call `LinkConfigurator` before binding.
-- `LinkConfigurator.configure(ifname, bitrate, restart_ms)`: runs `ip link set <if> down`, then `ip link set <if> type can bitrate N restart-ms M`, then `ip link set <if> up`. **It is idempotent**: read `/sys/class/net/<if>/...` or `ip -details link show` first, and skip if the bitrate already matches and the link is up. Command runner is injectable for tests.
+- `LinkConfigurator(force_reconfigure=False).configure(ifname, bitrate, restart_ms)`: **refuses** (`LinkRefused`, a `TransportError`) if the interface is currently UP at a different known bitrate, unless `force_reconfigure` (`[can] force_reconfigure`). That is probably another bus, such as the BMS-Can port. It logs what it found and touches nothing; `ensure()` records the refusal (`is_refused()`) and `SocketCanSupervisor.recover()` then does not open the interface. A link that is down, or already at the bitrate, is not refused. Otherwise it runs `ip link set <if> down`, then `ip link set <if> type can bitrate N restart-ms M`, then `ip link set <if> up`. **It is idempotent**: read `/sys/class/net/<if>/...` or `ip -details link show` first, and skip if the bitrate already matches and the link is up. Command runner is injectable for tests.
 - `resolve_interface(spec: str) -> str`: `spec` is either a literal name (`can0`, `can1`, `vcan0`) or a selector `driver:gs_usb` / `driver:slcan` that matches `/sys/class/net/*/device/driver` (symlink basename). Must raise a clear error if zero or more than one match. The sysfs root is injectable for tests.
 - `LoopbackPair()`: in-memory pair of transports (driver end and simulator end) for tests. `fileno()` may be a `socket.socketpair` so GLib can watch it.
 
@@ -190,11 +190,12 @@ Mapping from ShelfSnapshot+Decision to the path dict must be a **pure function**
 - `GLib.timeout_add(100, tick)`: `shelf.tick(now)`, `policy.decide(now)`, `shelf.set_output(...)`, update D-Bus at 1 Hz.
 - Use `time.monotonic()`. Callbacks wrapped with velib `exit_on_error`: crash the process on unexpected exceptions and let daemontools restart it.
 - If no unit is seen for 60 s after start, keep running (`/Connected=0`); don't exit-loop.
+- `[can] interface` has **no default** (the wrong port on a Cerbo can be the BMS-Can port). An empty value raises `InterfaceNotSetError`; the entry script logs it and sleeps 60 s before exiting, so daemontools does not restart-loop. Other `ConfigError`s and an unresolvable interface do the same. `--interface` and `--simulate` do not need the config value.
 - CLI args: `--config`, `--interface` override, `--simulate N` (runs an in-process simulator on a LoopbackPair: dev mode without hardware), `--debug`.
 
 ### 3.7 Packaging
 
-- Installed to `/data/etc/dbus-eltek-flatpack2/`. `config.ini` is an overlay on `config.default.ini`; `install.sh` creates a commented stub (never a full copy, so updated defaults still apply). `install.sh` symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
+- Installed to `/data/etc/dbus-eltek-flatpack2/`. `config.ini` is an overlay on `config.default.ini`; `install.sh` creates a commented stub (never a full copy, so updated defaults still apply). `install.sh` creates `service/down` (daemontools: do not auto-start) when no `[can] interface` is set, and removes it when one is, so a fresh install never starts against an unchosen port; start with `svc -u`. It symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
 - `service/run`: `exec 2>&1; exec python3 /data/etc/dbus-eltek-flatpack2/dbus-eltek-flatpack2.py`.
 - `service/log/run`: `exec multilog t s25000 n4 /var/log/dbus-eltek-flatpack2`.
 - Layout must also work as a kwindrem SetupHelper package later (phase 2): keep install logic in `install.sh`.

@@ -103,14 +103,36 @@ python3 tools/flatpack2-cli.py --interface vcan0 scan   # terminal 2
 Confirm that discovery, logins and the setpoint behave, and that `ovp`/ceiling
 validation errors are reported for bad configs.
 
+## 4a. Dry run on the GX (service stopped)
+
+Run the driver in simulation mode on the GX itself, to check D-Bus, DVCC
+steering and the window logic before real rectifiers are involved. No CAN
+interface is needed (and none is touched).
+
+```sh
+svc -d /service/dbus-eltek-flatpack2
+cd /data/etc/dbus-eltek-flatpack2
+python3 dbus-eltek-flatpack2.py --simulate 3 --sim-schedule HH:MM+1   # window from HH:MM (GX local time) for 1 h
+```
+
+Pick `HH:MM` a few minutes ahead. Watch `/Control/WindowOpen`, `/Control/WindowReason`
+(`schedule_closed` then `schedule_open`) and `/State` (0 while parked).
+Stop it with Ctrl-C.
+
+**Caveat:** while it runs, the simulated alternator is visible to DVCC and
+systemcalc like a real one, and DVCC will count its simulated current. Keep the
+run brief, and do it while you are not relying on charging (no tariff window
+needed, no battery that must be charged). Then restart the service only after
+the interface is set: `svc -u /service/dbus-eltek-flatpack2`.
+
 ## 5. First scan (rectifiers on the bus, DC output still disconnected)
 
 Stop the service first: the tool refuses to run while it is up.
 
 ```sh
 svc -d /service/dbus-eltek-flatpack2
-/data/etc/dbus-eltek-flatpack2/tools/flatpack2-cli.py --interface can1 --configure-link scan
-/data/etc/dbus-eltek-flatpack2/tools/flatpack2-cli.py --interface can1 sniff --seconds 10
+/data/etc/dbus-eltek-flatpack2/tools/flatpack2-cli.py --interface <canX> --configure-link scan
+/data/etc/dbus-eltek-flatpack2/tools/flatpack2-cli.py --interface <canX> sniff --seconds 10
 ```
 
 - [ ] Every unit appears with its serial. Units already logged in by a previous
@@ -120,30 +142,36 @@ svc -d /service/dbus-eltek-flatpack2
   voltage, matching the front panel or PowerSuite.
 
 If nothing appears: check bitrate (125000), CAN-H/L, termination, the CAN
-ground, and `ip -details link show can1`.
+ground, and `ip -details link show <canX>`.
 
 ## 6. Set the EEPROM default voltage
 
+**Prefer letting the driver do it.** Set `[failsafe]` (section 3), start the
+service, and the driver writes the voltage once per unit (43.5 V for
+`mode = off`, `charge_voltage` for `mode = charge`). Check `/Control/EepromWrites`
+= 1 per unit and `/Control/FailsafeVoltage` matches. This keeps the driver's
+wear counters accurate.
+
+Use the CLI only if you need to write with the driver stopped. The value must
+agree with `[failsafe]`; for `mode = off` that is 43.5:
+
 ```sh
-tools/flatpack2-cli.py --interface can1 --configure-link \
-    set-default-voltage 51.0 --yes-i-understand
+tools/flatpack2-cli.py --interface <canX> --configure-link \
+    set-default-voltage 43.5 --yes-i-understand
 ```
 
 - Range 43.5 to 57.6 V; it refuses anything above `--max-voltage` (default
-  53.5 V) as well. Raise `--max-voltage` only to your battery's actual limit.
+  53.5 V) as well. Raise `--max-voltage` only to your battery's actual limit. For
+  `mode = charge` use your `charge_voltage` instead (for example 51.0).
 - It logs every unit in, then writes to **all logged-in rectifiers** at once. It
   takes effect at each unit's next logout (about 15 s after the last
   controller frame). The tool prints what it sent.
 - Flash has limited write cycles. Do not script this.
-- The driver writes the `[failsafe]` voltage itself (once, tracked in the units
-  file), so the two must agree; CLI writes count toward the lifetime cap. Prefer
-  letting the driver do the write: with `mode = off` or `charge` set, just start
-  the service and check `/Control/EepromWrites` = 1 per unit set.
 
 ## 7. First power-up with a low current limit
 
 1. Set a low current: in `config.ini` `max_current_a = 5` (one unit's worth or less) and
-   `fallback_current_a` low. Restart the service (`svc -u ...`).
+   `fallback_current_a` low. Restart the service (`svc -u /service/dbus-eltek-flatpack2`).
 2. Close the DC breaker with the battery connected, rectifiers powered.
 3. Watch `dbus-spy` and the logs. Check voltage on a meter at the battery
    terminals against `/Dc/0/Voltage`. It must never exceed the ceiling.
@@ -190,4 +218,10 @@ so the documentation can be corrected.
 | 3 | DVCC distributes CCL correctly with Quattro + MPPTs + alternator service together | `dbus-spy`: `/Link/ChargeCurrent` is written; total current respects the BMS | | |
 | 4 | `/Units/*` telemetry matches PowerSuite / front panel | compare V, I, temperatures, AC input | | |
 | 5 | Units settle at the fail-safe voltage within ~15 s of the driver stopping | stop service, measure | | |
-| 6 | EEPROM default written with the CLI persists across a power cycle | `set-default-voltage`, power cycle, measure | | |
+| 6 | EEPROM default written (by the driver, or the CLI) persists across a power cycle | check `/Control/EepromWrites`, power cycle, measure | | |
+| 7 | Parking: does the unit ack, are the LEDs dark, is the current 0 A | `/Units/<n>/Parked`, `/Units/<n>/ParkConfirmed`, front panel, meter | | |
+| 8 | Experimental default-voltage readback (`read-default-voltage`, `0x28 0x15`) returns what was written | CLI `read-default-voltage` after a write | | |
+| 9 | What charge current the Quattro is allowed while the Flatpack is parked (is it still given its full share, or does DVCC hold back current for the parked shelf?) | `dbus-spy` `/Link/ChargeCurrent` and the Quattro's charge current limit inside and outside the window | | |
+| 10 | Alarm bitfield byte order (which alarm each bit means) | provoke a known alarm (for example pull AC from one unit); compare `/Units/<n>` alarms with the front panel | | |
+| 11 | GUI plugin loads: via `vam` or via the `/data/apps/enabled` symlink | `install-gui.sh` output, pages in Settings -> Devices | | |
+| 12 | `--simulate` dry run on the GX does not disturb DVCC or the real system | run section 4a briefly and watch systemcalc | | |

@@ -17,6 +17,20 @@
 - **DVCC** switched on (*Settings -> DVCC*), ideally with a BMS on the system,
   so the charge voltage and current limits steer the shelf.
 
+## Before you start: the order
+
+The service installs **stopped** and stays down until you choose a CAN
+interface, so a mistake cannot reconfigure the wrong port (for example the
+BMS-Can port your Pylontech BMS uses). The order:
+
+1. Copy the files to the GX (below).
+2. Run `install.sh`. The service stays down (a `service/down` file is created).
+3. Choose the CAN interface and set it in `config.ini`.
+4. Set `[limits]` for your battery and `[failsafe]` for what the rectifiers do
+   if the driver stops.
+5. Do a dry run with the simulator (COMMISSIONING.md, section 4a).
+6. Start the service: `svc -u /service/dbus-eltek-flatpack2`.
+
 ## Copy the files to `/data/etc`
 
 `/data` survives reboots and firmware updates; the rest of the filesystem does
@@ -26,6 +40,12 @@ not. The package must live in `/data/etc/dbus-eltek-flatpack2`.
 # from your computer, in the repository root
 scp -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/
 ```
+
+Newer OpenSSH versions (9.0 and later) make `scp` use the SFTP protocol. Whether
+that works depends on the GX's SSH server: if the GX refuses it (for example
+with `subsystem request failed` or `sftp-server: not found`), use the legacy
+protocol with `scp -O -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/`. Or
+copy a tarball over `ssh`.
 
 or from a release tarball (when one is published):
 
@@ -44,26 +64,48 @@ ssh root@<gx-ip>
 `install.sh` is idempotent. It:
 
 1. sets the executable bits;
-2. creates `config.ini` from `config.default.ini` **only if it does not exist**
-   (it never overwrites your config);
+2. creates `config.ini` **only if it does not exist** (it never overwrites your
+   config). It is an *override stub*, not a copy of the defaults: it holds only
+   the keys you set, and everything else comes from `config.default.ini`
+   (which an update may replace);
 3. symlinks `service/` to `/service/dbus-eltek-flatpack2`, so daemontools
-   starts and supervises it;
-4. adds a marked block to `/data/rc.local` that re-creates the symlink after a
+   supervises it;
+4. creates `service/down` if no `[can] interface` is set in `config.ini` or
+   `config.default.ini` (the default is empty), so the service does **not**
+   start. If an interface is set, it removes `service/down`, and daemontools
+   starts the service within a few seconds;
+5. adds a marked block to `/data/rc.local` that re-creates the symlink after a
    firmware update (the new root filesystem has no symlink). An existing block
    is detected and not duplicated.
 
-`restart.sh` restarts the service (`svc -t`). `svc -d /service/dbus-eltek-flatpack2`
-stops it and `svc -u ...` starts it.
+After you set the interface (and the limits), re-run `install.sh` to remove
+`service/down`, then start the service with `svc -u /service/dbus-eltek-flatpack2`.
+`restart.sh` restarts it (`svc -t`); `svc -d /service/dbus-eltek-flatpack2`
+stops it.
 
-**Do not leave the service running into a connected battery yet.** If you
-want to install without it starting, run `svc -d /service/dbus-eltek-flatpack2`
-immediately, or follow COMMISSIONING.md before you power the rectifiers.
+If you start the service by some other means with `[can] interface` empty, it
+logs `[can] interface is not set ...` and waits 60 s before exiting, so
+daemontools does not restart it in a tight loop.
 
 ## Choosing the CAN interface
 
 Edit `/data/etc/dbus-eltek-flatpack2/config.ini`. Only keys you want to change
 are needed; unset keys fall back to `config.default.ini`. The restart is manual:
 `/data/etc/dbus-eltek-flatpack2/restart.sh`.
+
+**There is no default interface.** Find out which port is which first:
+
+```sh
+cat /etc/venus/canbus_ports
+ip -details link show type can
+```
+
+> **Never point the driver at the BMS-Can port** (the one your Pylontech or
+> other BMS uses). It would reconfigure that port to 125 kbit/s and break the
+> BMS link. As a second line of defence, with `configure_link = true` the driver
+> refuses to reconfigure an interface that is already UP at a different bitrate
+> and logs what it found, unless `[can] force_reconfigure = true`. A port that
+> is down, or already at 125000, is not refused.
 
 ### Option A: onboard VE.Can port (Cerbo GX)
 
@@ -82,7 +124,7 @@ are needed; unset keys fall back to `config.default.ini`. The restart is manual:
 
    ```ini
    [can]
-   interface = can1        ; the VE.Can port you are using
+   interface = can1        ; EXAMPLE ONLY: the spare VE.Can port, not the BMS port
    bitrate = 125000
    configure_link = true   ; the driver sets 125 kbit/s itself
    ```
@@ -131,11 +173,29 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
 
 - `/Connected` = 1 once at least one rectifier has logged in;
 - `/Units/Count` and `/Units/<n>/Serial`, `/Voltage`, `/Current`;
-- `/Control/Source` is `dvcc` while the BMS/DVCC is in charge, `fallback` if the
-  link is lost, `off` when the mode is Off;
+- `/Control/Source` says why the shelf is doing what it does. While charging:
+  `dvcc` (the BMS/DVCC is in charge), `standalone` (fixed values, only if
+  `standalone_allowed`), `startup` (waiting for DVCC's first write, up to
+  `startup_grace_s`), `fallback` (DVCC link lost). When off or parked:
+  `off`, `mode_off` (`/Mode` = Off), `override_off`, `schedule_closed`,
+  `soc_target` (ESS reports its SoC target reached), `no_schedule` (no ESS
+  slots and `no_schedule_policy = off`) or `clock_invalid` (the system clock is
+  implausible, so the window is treated as closed). `override_on` and
+  `schedule_open` mean the window is open (`/Control/WindowReason`);
 - `/Link/ChargeVoltage`, `/Link/ChargeCurrent`: DVCC must rewrite these
   periodically;
-- `/State` is 252 (*External control*) under DVCC, 2 (*Fault*) on fallback.
+- `/State` is 252 (*External control*) under DVCC, 3 (*Bulk*) for `startup` and
+  `standalone`, 2 (*Fault*) on `fallback`, and **0 (*Off*) when the rectifiers
+  are parked** (any closed-window reason);
+- `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix
+  time of the next open/close);
+- `/Control/Override` (0 auto, 1 force on, 2 force off), `/Control/OverrideTimeout`
+  and `/Control/OverrideExpires`;
+- `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage`: must
+  match your `[failsafe]`;
+- `/Control/EepromWrites` (writes so far; expect 1 per unit after commissioning)
+  and `/Control/EepromBudgetExceeded` (1 means a wear guard stopped a write);
+- `/Units/<n>/Parked` and `/Units/<n>/ParkConfirmed`.
 
 For one-off diagnostics without the service use
 `tools/flatpack2-cli.py scan` (see COMMISSIONING.md). It refuses to run
