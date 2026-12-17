@@ -29,7 +29,7 @@ COMPILER="${COMPILER:-$GUIV2_DIR/tools/gui-v2-plugin-compiler.py}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/gui-v2}"
 GXA_BUILDER="${GXA_BUILDER:-$(dirname "$COMPILER")/gui-v2-gxa-builder.py}"
 GXA_OUT="${GXA_OUT:-$SCRIPT_DIR/EltekVenus.gxa}"
-APP_VERSION=0.3.0
+APP_VERSION=0.4.0
 LICENSE_FILE="$SCRIPT_DIR/../LICENSE"
 
 if [ ! -f "$COMPILER" ]; then
