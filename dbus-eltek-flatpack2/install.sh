@@ -47,13 +47,31 @@ else
 # Copy the sections/keys you need from config.default.ini, for example:
 #
 # [can]
-# interface = can1
+# interface = <canX: NOT the BMS-Can port; see config.default.ini>
 #
 # [limits]
 # max_voltage_v = 53.5
 STUB
     echo "Created config.ini (override stub); see config.default.ini for all keys."
 fi
+
+# Effective [can] interface: the last 'interface =' in [can] of config.ini if it
+# has one, else config.default.ini's. Prints nothing if empty or unset.
+can_interface() {
+    for f in config.ini config.default.ini; do
+        [ -f "$f" ] || continue
+        v=$(awk '
+            /^[ \t]*\[/ { s = $0; gsub(/[ \t]/, "", s); insec = (s ~ /^\[can\]/); next }
+            insec && /^[ \t]*interface[ \t]*=/ {
+                v = $0; sub(/^[^=]*=/, "", v); sub(/[ \t]*#.*$/, "", v)
+                gsub(/^[ \t]+|[ \t\r]+$/, "", v); val = v; found = 1
+            }
+            END { if (found) print "found:" val }' "$f")
+        case "$v" in
+            found:*) echo "${v#found:}"; return 0 ;;
+        esac
+    done
+}
 
 # Service symlink.
 mkdir -p "$ROOT/service"
@@ -63,6 +81,18 @@ if [ -e "$SERVICE_LINK" ] && [ ! -L "$SERVICE_LINK" ]; then
 fi
 ln -sfn "$INSTALL_DIR/service" "$SERVICE_LINK"
 echo "Linked $SERVICE_LINK -> $INSTALL_DIR/service"
+
+# Safe by default: with no CAN interface chosen, keep the service down so it
+# never starts (and never touches a CAN port) until the owner sets one.
+# daemontools starts a service on its own unless service/down exists.
+IFACE=$(can_interface)
+if [ -z "$IFACE" ]; then
+    : > "$INSTALL_DIR/service/down"
+    HOLD=1
+else
+    rm -f "$INSTALL_DIR/service/down"
+    HOLD=0
+fi
 
 # rc.local block: re-create the symlink after a firmware update.
 mkdir -p "$ROOT/data"
@@ -85,14 +115,40 @@ else
     echo "Added rc.local block."
 fi
 
-cat <<MSG
+if [ "$HOLD" = 1 ]; then
+    cat <<MSG
 
-Installed. daemontools starts the service within a few seconds.
+Installed, but the service is NOT started: no [can] interface is set.
+(daemontools: $REAL_DIR/service/down exists.)
+
+Next steps:
+  1. Find the right CAN port. NEVER use the BMS-Can (Pylontech) port:
+       cat /etc/venus/canbus_ports
+       ip -details link show type can
+  2. Set it in $REAL_DIR/config.ini:
+       [can]
+       interface = canX
+     If you use the onboard VE.Can port, set its profile to "Disabled" in
+     Settings -> Services -> VE.Can port (the driver sets 125 kbit/s itself).
+  3. Set [limits] and [failsafe], then do a dry run (docs/COMMISSIONING.md).
+  4. Re-run $REAL_DIR/install.sh (it removes the down file), then start:
+       svc -u /service/$NAME
+Nothing here has been hardware-verified.
+
+Logs: tail -F /var/log/$NAME/current | tai64nlocal
+MSG
+else
+    cat <<MSG
+
+Installed. The service is enabled (interface: $IFACE) and daemontools starts
+it within a few seconds.
 
 Before you power the rectifiers from a battery bank:
+  * Make sure $IFACE is NOT the BMS-Can (Pylontech) port.
   * If you use the onboard VE.Can port, set its profile to "Disabled" in
     Settings -> Services -> VE.Can port (the driver sets 125 kbit/s itself).
   * Follow docs/COMMISSIONING.md. Nothing here has been hardware-verified.
 
 Logs: tail -F /var/log/$NAME/current | tai64nlocal
 MSG
+fi

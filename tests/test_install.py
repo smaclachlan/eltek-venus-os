@@ -23,7 +23,7 @@ def env(tmp_path):
     for name in ("run",):
         shutil.copy(os.path.join(SRC, "service", name), inst / "service" / name)
     shutil.copy(os.path.join(SRC, "service", "log", "run"), inst / "service" / "log" / "run")
-    (inst / "config.default.ini").write_text("[can]\ninterface = can1\n")
+    (inst / "config.default.ini").write_text("[can]\ninterface =\n")
     bindir = tmp_path / "bin"
     bindir.mkdir()
     calls = tmp_path / "calls.log"
@@ -39,6 +39,7 @@ def env(tmp_path):
     o.root, o.inst, o.env, o.calls = root, inst, e, calls
     o.link = root / "service" / "dbus-eltek-flatpack2"
     o.rc = root / "data" / "rc.local"
+    o.down = inst / "service" / "down"
 
     def run(script, *args):
         return subprocess.run(["sh", str(inst / script)] + list(args), env=e,
@@ -62,7 +63,53 @@ def test_install_creates_everything(env):
     assert os.access(env.rc, os.X_OK)
     assert rc.count(BEGIN) == 1
     assert "ln -sfn /data/etc/dbus-eltek-flatpack2/service /service/dbus-eltek-flatpack2" in rc
-    assert "Disabled" in res.stdout and "COMMISSIONING" in res.stdout
+    assert "NOT started" in res.stdout and "canbus_ports" in res.stdout
+
+
+def test_install_holds_service_down_without_interface(env):
+    assert env.run("install.sh").returncode == 0
+    assert env.down.exists()
+    assert "svc -u /service/dbus-eltek-flatpack2" in env.run("install.sh").stdout
+    assert env.down.exists()
+
+
+@pytest.mark.parametrize("ini", [
+    "[can]\ninterface =\n",
+    "[can]\ninterface =   # none yet\n",
+    "[shelf]\ninterface = can1\n[can]\nbitrate = 125000\n",
+    "[can]\n# interface = can1\n",
+])
+def test_install_holds_down_for_empty_interface_variants(env, ini):
+    (env.inst / "config.ini").write_text(ini)
+    env.run("install.sh")
+    assert env.down.exists()
+
+
+@pytest.mark.parametrize("ini", [
+    "[can]\ninterface = can2\n",
+    "[limits]\nmax_voltage_v = 53\n[can]\n  interface=driver:gs_usb  # usb\n",
+])
+def test_install_enables_service_with_interface(env, ini):
+    env.run("install.sh")
+    assert env.down.exists()
+    (env.inst / "config.ini").write_text(ini)
+    res = env.run("install.sh")
+    assert res.returncode == 0, res.stdout
+    assert not env.down.exists()
+    assert "enabled" in res.stdout and "Disabled" in res.stdout
+
+
+def test_install_uses_interface_from_default_ini(env):
+    (env.inst / "config.default.ini").write_text("[can]\ninterface = can5\n")
+    env.run("install.sh")
+    assert not env.down.exists()
+
+
+def test_config_ini_empty_overrides_default_interface(env):
+    (env.inst / "config.default.ini").write_text("[can]\ninterface = can5\n")
+    (env.inst / "config.ini").write_text("[can]\ninterface =\n")
+    env.run("install.sh")
+    assert env.down.exists()
 
 
 def test_install_is_idempotent_and_keeps_config(env):
