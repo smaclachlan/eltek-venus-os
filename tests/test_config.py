@@ -53,19 +53,6 @@ def test_force_reconfigure_option(tmp_path):
     assert cfg.can.force_reconfigure is True
 
 
-def test_window_defaults():
-    cfg = load_defaults()
-    w = cfg.window
-    assert w.no_schedule_policy == "off" and not hasattr(w, "respect_ess_soc_target")
-    assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_default_voltage_v")
-
-
-def test_respect_ess_soc_target_is_deprecated_and_ignored(tmp_path, caplog):
-    cfg = load_with(tmp_path, "[window]\nrespect_ess_soc_target = true\n")
-    assert not hasattr(cfg.window, "respect_ess_soc_target")
-    assert "respect_ess_soc_target is DEPRECATED" in caplog.text
-
-
 def test_override_merges(tmp_path):
     cfg = load_with(tmp_path, "[can]\ninterface = driver:gs_usb\n"
                               "[limits]\nmax_voltage_v = 54.0\novp_voltage_v = 56.0\n"
@@ -131,12 +118,10 @@ def test_legacy_empty_default_voltage_never_writes(tmp_path, caplog):
     ("[failsafe]\nbogus = 1\n", "unknown key"),
     ("[can]\nbitrate = fast\n", "bitrate"),
     ("[can]\nconfigure_link = maybe\n", "configure_link"),
-    ("[window]\nno_schedule_policy = maybe\n", "no_schedule_policy"),
-    ("[window]\neeprom_swap = true\n", "unknown key"),
+    ("[window]\nno_schedule_policy = off\n", "unknown section"),
     ("[timing]\nstale_s = 3\n", "unknown section"),
     ("[shelf]\npark_voltage_v = 46\n", "unknown key"),
     ("[shelf]\neeprom_lifetime_cap = 20\n", "unknown key"),
-    ("[window]\noff_default_voltage_v = 44\n", "unknown key"),
 ])
 def test_invalid_rejected(tmp_path, text, msg):
     with pytest.raises(config.ConfigError, match=msg):
@@ -217,9 +202,3 @@ def test_interface_names_rejected(tmp_path, name):
     if "\n" not in name and "\\" not in name:     # ini can carry it; a newline cannot
         with pytest.raises(config.ConfigError, match="invalid CAN interface"):
             load_with(tmp_path, f"[can]\ninterface = {name}\n")
-
-
-def test_default_ini_has_no_soc_target_and_names_install_doc():
-    text = open(os.path.join(BASE, "config.default.ini")).read()
-    assert "\nrespect_ess_soc_target" not in text
-    assert "docs/INSTALL.md" in text and "schedule_unavailable" in text

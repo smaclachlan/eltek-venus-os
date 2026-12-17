@@ -25,6 +25,8 @@ from flatpack2.dbusservice import (
 from flatpack2.shelf import ShelfSnapshot, UnitView
 from flatpack2.window import ScheduleSlot, WindowState
 
+W = WindowState(True, "schedule_open")
+
 BASE = os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2")
 CFG = config.replace_interface(config.load(base_dir=BASE, require_interface=False), "can1")
 
@@ -53,8 +55,14 @@ def snap(units, **kw):
 DVCC = Decision(53.0, 30.0, "dvcc", 252)
 
 
+def bp(snapshot, decision, cfg=CFG, window=W, dvcc=None):
+    if dvcc is None:
+        dvcc = decision.source == "dvcc"
+    return build_paths(snapshot, decision, cfg, 4, window, dvcc)
+
+
 def test_no_units():
-    p = build_paths(empty_snapshot(), Decision(52.0, 0.0, "startup", 3), CFG, 4)
+    p = bp(empty_snapshot(), Decision(52.0, 0.0, "startup", 3), CFG)
     assert p["/Connected"] == 0 and p["/State"] == 0
     assert p["/Dc/0/Voltage"] is None and p["/Dc/0/Current"] is None
     assert p["/Serial"] is None and p["/Units/Count"] == 0
@@ -67,7 +75,7 @@ def test_no_units():
 
 def test_three_units_under_dvcc():
     s = snap([uv(1), uv(2), uv(3)])
-    p = build_paths(s, DVCC, CFG, 4)
+    p = bp(s, DVCC, CFG)
     assert p["/Connected"] == 1 and p["/State"] == 252 and p["/ErrorCode"] == 0
     assert p["/Dc/0/Voltage"] == 52.12 and p["/Dc/0/Current"] == 30.1
     assert p["/Dc/0/Power"] == 1570.0 and p["/Dc/0/Temperature"] == 43
@@ -83,7 +91,7 @@ def test_three_units_under_dvcc():
 
 
 def test_fallback_state_and_error():
-    p = build_paths(snap([uv(1)]), Decision(52.0, 10.0, "fallback", 2, 67), CFG, 4)
+    p = bp(snap([uv(1)]), Decision(52.0, 10.0, "fallback", 2, 67))
     assert p["/State"] == 2 and p["/ErrorCode"] == 67
     assert p["/Link/NetworkStatus"] == NETWORK_STANDALONE and p["/Settings/BmsPresent"] == 0
     assert p["/Control/Source"] == "fallback"
@@ -93,23 +101,23 @@ def test_fallback_state_and_error():
                                        (12, "/Alarms/LowVoltage"), (0, "/Alarms/HighVoltage")])
 def test_alarm_mapping(bit, path):
     others = {"/Alarms/HighTemperature", "/Alarms/LowVoltage", "/Alarms/HighVoltage"} - {path}
-    p = build_paths(snap([uv(1, warning_bits=1 << bit)], warning_bits=1 << bit), DVCC, CFG, 4)
+    p = bp(snap([uv(1, warning_bits=1 << bit)], warning_bits=1 << bit), DVCC)
     assert p[path] == 1 and all(p[o] == 0 for o in others)
     s = snap([uv(1, alarm_bits=1 << bit)], alarm_bits=1 << bit, warning_bits=1 << bit)
-    p = build_paths(s, DVCC, CFG, 4)
+    p = bp(s, DVCC, CFG)
     assert p[path] == 2
 
 
 def test_mains_bits_do_not_raise_victron_alarms():
     mains = (1 << 3) | (1 << 4)
-    p = build_paths(snap([uv(1, alarm_bits=mains)], alarm_bits=mains), DVCC, CFG, 4)
+    p = bp(snap([uv(1, alarm_bits=mains)], alarm_bits=mains), DVCC)
     assert p["/Alarms/HighVoltage"] == p["/Alarms/LowVoltage"] == 0
     assert "Hi Mains" in p["/Units/0/AlarmText"] and "Lo Mains" in p["/Units/0/AlarmText"]
 
 
 def test_slot_overflow_ignored_but_counted():
     s = snap([uv(i) for i in range(1, 6)])
-    p = build_paths(s, DVCC, CFG, 3)
+    p = build_paths(s, DVCC, CFG, 3, W, True)
     assert p["/Units/Count"] == 5 and p["/Units/NotShown"] == 2
     assert "/Units/3/Serial" not in p and p["/Units/2/Id"] == 3
     assert p["/Connected"] == 1
@@ -117,7 +125,7 @@ def test_slot_overflow_ignored_but_counted():
 
 def test_offline_unit_still_listed():
     s = snap([uv(1), uv(2, online=False)])
-    p = build_paths(s, DVCC, CFG, 4)
+    p = bp(s, DVCC, CFG)
     assert p["/Units/1/Online"] == 0 and p["/Connected"] == 1
 
 
@@ -128,38 +136,38 @@ def test_window_paths_open_and_closed():
     t = datetime(2026, 12, 18, 1, 0)
     w = WindowState(True, "schedule_open", next_change=datetime(2026, 12, 18, 7, 0),
                     override_mode=1, override_expires=t)
-    p = build_paths(snap([uv(1)], lifetime_writes=5, write_blocked=True), DVCC, CFG, 4, w)
+    p = bp(snap([uv(1)], lifetime_writes=5, write_blocked=True), DVCC, window=w)
     assert p["/Control/WindowOpen"] == 1 and p["/Control/WindowReason"] == "schedule_open"
     assert p["/Control/NextChange"] == int(datetime(2026, 12, 18, 7, 0).timestamp())
     assert p["/Control/OverrideExpires"] == int(t.timestamp())
     assert p["/Control/EepromWrites"] == 5 and p["/Control/EepromBudgetExceeded"] == 1
     c = WindowState(False, "mode_off")
-    p = build_paths(snap([uv(1)]), CLOSED, CFG, 4, c)
+    p = bp(snap([uv(1)]), CLOSED, window=c)
     assert p["/Control/WindowOpen"] == 0 and p["/Control/WindowReason"] == "mode_off"
     assert p["/Control/NextChange"] is None and p["/Control/OverrideExpires"] is None
     assert p["/Control/EepromBudgetExceeded"] == 0
 
 
 def test_failsafe_paths_off_and_charge():
-    p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
+    p = bp(snap([uv(1)]), DVCC)
     assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.7
     charge = replace(CFG, failsafe=FailsafeConfig("charge", 52.0))
-    p = build_paths(snap([uv(1)]), DVCC, charge, 4)
+    p = bp(snap([uv(1)]), DVCC, charge)
     assert p["/Control/FailsafeMode"] == 1 and p["/Control/FailsafeVoltage"] == 52.0
     unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
-    p = build_paths(snap([uv(1)]), DVCC, unmanaged, 4)
+    p = bp(snap([uv(1)]), DVCC, unmanaged)
     assert p["/Control/FailsafeMode"] is None and p["/Control/FailsafeVoltage"] is None
 
 
 def test_product_id_is_the_generic_alternator_id():
     from flatpack2 import dbusservice
     assert dbusservice.PRODUCT_ID == 0xB091
-    assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/ProductId"] == 0xB091
+    assert bp(snap([uv(1)]), DVCC)["/ProductId"] == 0xB091
 
 
 def test_store_healthy_path():
-    assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/Control/StoreHealthy"] == 1
-    p = build_paths(snap([uv(1)], store_healthy=False), DVCC, CFG, 4)
+    assert bp(snap([uv(1)]), DVCC)["/Control/StoreHealthy"] == 1
+    p = bp(snap([uv(1)], store_healthy=False), DVCC)
     assert p["/Control/StoreHealthy"] == 0
 
 
@@ -168,49 +176,37 @@ def test_store_healthy_path():
                                     "clock_invalid"])
 def test_window_reason_values_pass_through(reason):
     w = WindowState(reason in ("override_on", "schedule_open"), reason)
-    assert build_paths(snap([uv(1)]), DVCC, CFG, 4, w)["/Control/WindowReason"] == reason
+    assert bp(snap([uv(1)]), DVCC, window=w)["/Control/WindowReason"] == reason
 
 
 def test_control_source_zero_current_and_no_voltage():
     z = Decision(43.7, 0.0, "zero_current", 0, park=True)
-    p = build_paths(snap([uv(1)]), z, CFG, 4, WindowState(True, "schedule_open"))
+    p = bp(snap([uv(1)]), z)
     assert p["/Control/Source"] == "zero_current" and p["/State"] == 0
-    nv = Decision(52.0, 30.0, "dvcc_no_voltage", 252)
-    p = build_paths(snap([uv(1)]), nv, CFG, 4)
-    assert p["/Control/Source"] == "dvcc_no_voltage" and p["/ErrorCode"] == 0
-    assert p["/Link/NetworkStatus"] == NETWORK_SLAVE        # link_active unknown: still DVCC
 
 
 def test_link_paths_follow_link_active_not_window():
     closed = WindowState(False, "schedule_closed")
-    p = build_paths(snap([uv(1, parked=True)]), CLOSED, CFG, 4, closed, True)
+    p = bp(snap([uv(1, parked=True)]), CLOSED, window=closed, dvcc=True)
     assert p["/Settings/BmsPresent"] == 1 and p["/Link/NetworkStatus"] == 1
-    p = build_paths(snap([uv(1)]), DVCC, CFG, 4, None, False)
+    p = bp(snap([uv(1)]), DVCC, dvcc=False)
     assert p["/Settings/BmsPresent"] == 0 and p["/Link/NetworkStatus"] == 4
-    p = build_paths(snap([uv(1)]), CLOSED, CFG, 4, closed)   # None: legacy fallback
-    assert p["/Settings/BmsPresent"] == 0
-
-
-def test_window_paths_without_window_are_invalid():
-    p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
-    assert p["/Control/WindowOpen"] is None and p["/Control/WindowReason"] is None
-    assert p["/Control/NextChange"] is None and p["/Control/EepromWrites"] == 0
 
 
 def test_parked_paths_and_state_zero():
     s = snap([uv(1, parked=True, current_a=0.0), uv(2, parked=True)])
-    p = build_paths(s, CLOSED, CFG, 4, WindowState(False, "schedule_closed"))
+    p = bp(s, CLOSED, CFG, WindowState(False, "schedule_closed"))
     assert p["/State"] == 0
     assert p["/Units/0/Parked"] == 1
     assert p["/Units/1/Parked"] == 1
     assert p["/Units/2/Parked"] is None
     # units still parked after the decision turned to dvcc (release in progress): still 0
-    p = build_paths(s, DVCC, CFG, 4, WindowState(True, "schedule_open"))
+    p = bp(s, DVCC, CFG, WindowState(True, "schedule_open"))
     assert p["/State"] == 0
     # one unit carrying: state follows the decision
-    p = build_paths(snap([uv(1, parked=True), uv(2)]), DVCC, CFG, 4)
+    p = bp(snap([uv(1, parked=True), uv(2)]), DVCC)
     assert p["/State"] == 252
-    p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
+    p = bp(snap([uv(1)]), DVCC)
     assert p["/Units/0/Parked"] == 0 and p["/State"] == 252
 
 
@@ -343,6 +339,7 @@ from flatpack2 import config
 from flatpack2.control import ControlPolicy, Decision
 from flatpack2.dbusservice import FlatpackDbusService, MemorySettings, empty_snapshot
 from flatpack2.window import WindowState
+W = WindowState(True, 'schedule_open')
 
 CLIENT = '''
 import json, dbus
@@ -408,7 +405,7 @@ assert svc._service["/Settings/ChargeCurrentLimit"] == cfg.limits.max_current_a
 drv = FakeDriver()
 svc.bind(drv)
 assert drv.calls == []                  # nothing is restored: an override never survives a restart
-svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0)
+svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0, W)
 assert svc._service["/Control/Override"] == 0
 assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
 assert svc._service["/ProductId"] == 0xB091
@@ -416,16 +413,16 @@ assert svc._service["/Control/StoreHealthy"] == 1
 assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.7
 # The lifetime EEPROM write count is mirrored to localsettings, and only ever grows
 from dataclasses import replace
-svc.publish(replace(empty_snapshot(), lifetime_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
+svc.publish(replace(empty_snapshot(), lifetime_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0, W)
 assert mem["EepromLifetimeWrites"] == 7 and svc._service["/Control/EepromWrites"] == 3
 svc.publish(replace(empty_snapshot(), lifetime_writes=9, store_healthy=False),
-            Decision(52.0, 0.0, "startup", 0), 2.5)
+            Decision(52.0, 0.0, "startup", 0), 2.5, W)
 assert mem["EepromLifetimeWrites"] == 9 and svc._service["/Control/StoreHealthy"] == 0
 # BmsPresent follows the policy's link state, not the (closed-window) decision
 real(52.0, 10.0, 2.0)
-svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 3.0)
+svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 3.0, W)
 assert svc._service["/Settings/BmsPresent"] == 1 and svc._service["/Link/NetworkStatus"] == 1
-svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 500.0)
+svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 500.0, W)
 assert svc._service["/Settings/BmsPresent"] == 0 and svc._service["/Link/NetworkStatus"] == 4
 loop = GLib.MainLoop()
 proc = subprocess.Popen([sys.executable, "-c", CLIENT], stdout=subprocess.PIPE, text=True)

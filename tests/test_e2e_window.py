@@ -14,7 +14,7 @@ from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
 from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
-from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
+from flatpack2.window import ScheduleSlot, WindowController
 
 START = datetime(2026, 12, 17, 20, 0)          # evening, window closed
 OPEN_H, CLOSE_H = 1, 7                         # 01:00 .. 07:00 daily
@@ -33,7 +33,7 @@ class DayRig:
         self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
-            window=WindowController(WindowConfig()), wall_clock=lambda: self.wall)
+            window=WindowController(), wall_clock=lambda: self.wall)
         self.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
         self.now = 0.0
         self.wall = start

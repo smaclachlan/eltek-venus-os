@@ -7,7 +7,7 @@ from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
 from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair, TransportError
-from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
+from flatpack2.window import ScheduleSlot, WindowController
 
 
 class FakeSupervisor(LinkSupervisor):
@@ -35,10 +35,12 @@ class Rig:
         self.published = []
         self.policy = ControlPolicy(Limits())
         self.reopened = 0
+        window = WindowController()
+        window.set_override(1)                   # always open: these tests are about the link
         self.driver = Driver(
             self.pair.driver, ShelfManager(ShelfConfig(failsafe_v=52.0),
                                            UnitStore()),
-            self.policy, lambda s, d, n, w: self.published.append((n, s, d)),
+            self.policy, lambda s, d, n, w: self.published.append((n, s, d)), window,
             supervisor=supervisor, on_reopen=self._reopened)
         self.now = 0.0
         self._next_tick = 0.0
@@ -135,7 +137,7 @@ def test_mode_off_providers_are_honoured():
     rig = Rig()
     rig.driver.mode_on = lambda: False
     rig.run(2.0)
-    assert rig.published[-1][2].source == "off"
+    assert rig.published[-1][2].source == "mode_off"
 
 
 # --- phase 2: charge window ---------------------------------------------------
@@ -147,7 +149,7 @@ FAILSAFE_V = 43.7
 
 
 class WindowRig:
-    def __init__(self, wall=NOON, window_cfg=None, n_units=1, schedule=(SLOT,),
+    def __init__(self, wall=NOON, n_units=1, schedule=(SLOT,),
                  failsafe_v=FAILSAFE_V):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
@@ -162,7 +164,7 @@ class WindowRig:
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),
-            mode_on=lambda: self.mode, window=WindowController(window_cfg or WindowConfig()),
+            mode_on=lambda: self.mode, window=WindowController(),
             wall_clock=lambda: self.wall)
         self.driver.set_schedule(list(schedule))
         self.now = 0.0
@@ -253,16 +255,6 @@ def test_clock_invalid_parks_and_override_applies_with_no_special_default_handli
     r.run(8.0)
     assert r.driver.decision.source == "clock_invalid" and r.units[0].parked
     assert r.snap.lifetime_writes == 1
-
-
-def test_clock_invalid_does_not_hide_mode_off_or_no_schedule():
-    r = WindowRig(wall=datetime(1970, 1, 1), schedule=(),
-                  window_cfg=WindowConfig(no_schedule_policy="on"))
-    r.run(2.0)
-    assert r.driver.window_state.reason == "no_schedule" and r.driver.window_state.open
-    r.mode = False
-    r.run(1.0)
-    assert r.driver.window_state.reason == "mode_off"
 
 
 def test_expired_override_reverts_to_auto():

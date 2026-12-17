@@ -21,23 +21,12 @@ from .control import ControlPolicy, Decision
 from .guard import RateLimitedLog
 from .shelf import ShelfManager, ShelfSnapshot
 from .transport import CanTransport, LinkConfigurator, SocketCanTransport, TransportError
-from .window import (
-    REASON_SCHEDULE_CLOSED,
-    REASON_SCHEDULE_OPEN,
-    ScheduleSlot,
-    WindowController,
-    WindowState,
-)
+from .window import ScheduleSlot, WindowController, WindowState
 
 log = logging.getLogger(__name__)
 
 PUBLISH_INTERVAL_S = 1.0
 RECOVER_INTERVAL_S = 5.0
-
-#: Wall clock (naive local time) below which the date is not trusted.
-MIN_VALID_YEAR = 2025
-REASON_CLOCK_INVALID = "clock_invalid"
-_CLOCK_DEPENDENT = frozenset([REASON_SCHEDULE_OPEN, REASON_SCHEDULE_CLOSED])
 
 #: executor(work, done): run ``work()`` off the mainloop and call ``done(result)``
 #: back on it (``False`` if ``work`` raised). ``run_inline`` does both at once.
@@ -54,9 +43,8 @@ def run_inline(work: Callable[[], Any], done: Callable[[Any], None]) -> None:
     done(result)
 
 
-#: publisher(snapshot, decision, now, window_state); window_state is None when
-#: the driver has no WindowController.
-Publisher = Callable[[ShelfSnapshot, Decision, float, Optional[WindowState]], None]
+#: publisher(snapshot, decision, now, window_state)
+Publisher = Callable[[ShelfSnapshot, Decision, float, WindowState], None]
 
 
 class LinkSupervisor:
@@ -112,11 +100,11 @@ class SocketCanSupervisor(LinkSupervisor):
 
 class Driver:
     def __init__(self, transport: CanTransport, shelf: ShelfManager, policy: ControlPolicy,
-                 publisher: Publisher, supervisor: Optional[LinkSupervisor] = None,
+                 publisher: Publisher, window: WindowController,
+                 supervisor: Optional[LinkSupervisor] = None,
                  mode_on: Callable[[], bool] = lambda: True,
                  user_limit: Callable[[], float] = lambda: 1e9,
                  on_reopen: Optional[Callable[[], None]] = None,
-                 window: Optional[WindowController] = None,
                  wall_clock: Callable[[], datetime] = datetime.now,
                  executor: Executor = run_inline,
                  on_link_down: Optional[Callable[[], None]] = None) -> None:
@@ -188,12 +176,10 @@ class Driver:
 
     def set_schedule(self, slots: Optional[List[ScheduleSlot]]) -> None:
         """``None`` = schedule unavailable (parks); a list is the schedule."""
-        if self.window is not None:
-            self.window.set_schedule(slots)
+        self.window.set_schedule(slots)
 
     def set_override(self, mode: int, expires_at: Optional[datetime] = None) -> None:
-        if self.window is not None:
-            self.window.set_override(mode, expires_at)
+        self.window.set_override(mode, expires_at)
 
     # -- periodic -----------------------------------------------------------
 
@@ -206,7 +192,8 @@ class Driver:
                 self._next_recover = now + RECOVER_INTERVAL_S
                 self._start_recovery(now)
 
-        state = self._window_state()
+        self.window.set_mode_on(self.mode_on())
+        state = self.window.evaluate(self.wall_clock())
         self.window_state = state
         self.decision = self.policy.decide(now, self.mode_on(), self.user_limit(),
                                            window=state)
@@ -245,18 +232,3 @@ class Driver:
                 self.on_reopen()
 
     # -- charge window -----------------------------------------------------------
-
-    def _window_state(self) -> Optional[WindowState]:
-        """Evaluate the window for this tick, or None without a controller."""
-        if self.window is None:
-            return None
-        self.window.set_mode_on(self.mode_on())
-        wall = self.wall_clock()
-        state = self.window.evaluate(wall)
-        if wall.year < MIN_VALID_YEAR and state.reason in _CLOCK_DEPENDENT:
-            # Clock sanity (ARCHITECTURE 7.4): the schedule needs real local
-            # time. Overrides and /Mode off are not clock-dependent and keep
-            # their own reasons; no_schedule needs no clock either.
-            state = WindowState(False, REASON_CLOCK_INVALID, None, state.override_mode,
-                                state.override_expires)
-        return state

@@ -33,6 +33,11 @@ REASON_SCHEDULE_OPEN = "schedule_open"
 REASON_SCHEDULE_CLOSED = "schedule_closed"
 REASON_NO_SCHEDULE = "no_schedule"
 REASON_SCHEDULE_UNAVAILABLE = "schedule_unavailable"
+REASON_CLOCK_INVALID = "clock_invalid"
+
+#: Wall clock (naive local time) below which the date is not trusted (no NTP
+#: yet after boot): the schedule is then treated as closed.
+MIN_VALID_YEAR = 2025
 
 _warned_days = set()  # type: set
 
@@ -42,17 +47,6 @@ class ScheduleSlot:
     day: int
     start_s: int      # seconds after local midnight
     duration_s: int
-
-
-@dataclass(frozen=True)
-class WindowConfig:
-    #: With no enabled slot: 'off' parks (default, reason ``no_schedule``),
-    #: 'on' charges. An unreadable schedule always parks (never uses this).
-    no_schedule_policy: str = "off"   # 'on' | 'off'
-
-    def __post_init__(self) -> None:
-        if self.no_schedule_policy not in ("on", "off"):
-            raise ValueError("no_schedule_policy must be 'on' or 'off'")
 
 
 @dataclass(frozen=True)
@@ -140,8 +134,7 @@ def next_change(slots: List[ScheduleSlot], now: datetime) -> Optional[datetime]:
 
 
 class WindowController:
-    def __init__(self, cfg: Optional[WindowConfig] = None) -> None:
-        self.cfg = cfg or WindowConfig()
+    def __init__(self) -> None:
         #: None = unknown/unreadable (parks); a list = the slots read (may be empty).
         self._slots = None  # type: Optional[List[ScheduleSlot]]
         self._override = OVERRIDE_AUTO
@@ -182,8 +175,10 @@ class WindowController:
             return state(False, REASON_SCHEDULE_UNAVAILABLE, None)
         live = [s for s in self._slots if slot_enabled(s)]
         if not live:
-            on = self.cfg.no_schedule_policy == "on"
-            return state(on, REASON_NO_SCHEDULE, None)
+            return state(False, REASON_NO_SCHEDULE, None)
+        if now.year < MIN_VALID_YEAR:
+            # Overrides and /Mode off do not need the clock; the schedule does.
+            return state(False, REASON_CLOCK_INVALID, None)
         nxt = next_change(live, now)
         if not _any_open(live, now):
             return state(False, REASON_SCHEDULE_CLOSED, nxt)

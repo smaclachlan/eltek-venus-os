@@ -37,6 +37,7 @@ from .window import (
     OVERRIDE_AUTO,
     OVERRIDE_OFF,
     OVERRIDE_ON,
+    REASON_SCHEDULE_UNAVAILABLE,
     ScheduleSlot,
     WindowState,
 )
@@ -128,17 +129,12 @@ def _unix(dt: Optional[datetime]) -> Optional[int]:
 
 
 def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
-                max_units: int, window: Optional[WindowState] = None,
-                link_active: Optional[bool] = None) -> Dict[str, Any]:
+                max_units: int, window: WindowState, dvcc: bool) -> Dict[str, Any]:
     """Every non-writable path -> value. ``None`` means invalid on D-Bus.
 
-    ``window`` is the phase 2 charge-window state (None: no window control).
-    ``link_active`` says whether DVCC wrote within link_timeout_s, independent
-    of the window (``ControlPolicy.link_active``); None falls back to
-    ``decision.source == "dvcc"``.
+    ``dvcc`` says whether DVCC wrote within link_timeout_s, independent of the
+    window (``ControlPolicy.link_active``).
     """
-    dvcc = (decision.source in ("dvcc", "dvcc_no_voltage") if link_active is None
-            else bool(link_active))
     units = list(snapshot.units)
     first = units[0] if units else None
     p = {}  # type: Dict[str, Any]
@@ -173,10 +169,10 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/Source"] = decision.source
     p["/Control/TargetVoltage"] = _r(decision.voltage_v, 2)
     p["/Control/TargetCurrent"] = _r(decision.current_a, 1)
-    p["/Control/WindowOpen"] = None if window is None else int(window.open)
-    p["/Control/WindowReason"] = None if window is None else window.reason
-    p["/Control/NextChange"] = None if window is None else _unix(window.next_change)
-    p["/Control/OverrideExpires"] = None if window is None else _unix(window.override_expires)
+    p["/Control/WindowOpen"] = int(window.open)
+    p["/Control/WindowReason"] = window.reason
+    p["/Control/NextChange"] = _unix(window.next_change)
+    p["/Control/OverrideExpires"] = _unix(window.override_expires)
     p["/Control/EepromWrites"] = snapshot.lifetime_writes
     p["/Control/EepromBudgetExceeded"] = int(snapshot.write_blocked)
     # Comms-failure fail-safe (EEPROM default), read-only, from config.
@@ -380,7 +376,8 @@ class FlatpackDbusService:
         svc.add_path("/DeviceInstance", instance)
 
         initial = build_paths(empty_snapshot(), Decision(
-            cfg.limits.fallback_voltage_v, 0.0, "startup", 0), cfg, self.max_units)
+            cfg.limits.fallback_voltage_v, 0.0, "startup", 0), cfg, self.max_units,
+            WindowState(False, REASON_SCHEDULE_UNAVAILABLE), False)
         for path, value in initial.items():
             svc.add_path(path, value, gettextcallback=self._text_for(path))
         svc.add_path("/History/EnergyOut", round(self._energy_kwh, 3),
@@ -546,16 +543,11 @@ class FlatpackDbusService:
         return n
 
     def publish(self, snapshot: ShelfSnapshot, decision: Decision, now: float,
-                window: Optional[WindowState] = None) -> None:
-        policy = getattr(self._driver, "policy", None)
-        link_active = policy.link_active(now) if policy is not None else None
+                window: WindowState) -> None:
         paths = build_paths(snapshot, decision, self.cfg, self.max_units, window,
-                            link_active)
-        if window is None:
-            paths.pop("/Control/OverrideExpires", None)
-        else:
-            # An override that lapsed in the window reads back as auto.
-            paths["/Control/Override"] = window.override_mode
+                            self.policy.link_active(now))
+        # An override that lapsed in the window reads back as auto.
+        paths["/Control/Override"] = window.override_mode
         if snapshot.lifetime_writes > self._persisted_writes:      # the count only grows
             self._persisted_writes = snapshot.lifetime_writes
             self.settings["EepromLifetimeWrites"] = self._persisted_writes

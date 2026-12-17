@@ -246,9 +246,10 @@ def main(argv=None, sleep=None):
         if driver.link_ok:
             watch.attach()
 
-    driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
+    driver = Driver(transport, shelf, policy, service.publish, WindowController(),
+                    supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
-                    on_reopen=reattach_watch, window=WindowController(cfg.window),
+                    on_reopen=reattach_watch,
                     executor=make_thread_executor(GLib.idle_add),
                     on_link_down=watch.detach)
     service.bind(driver)          # routes override writes to the driver

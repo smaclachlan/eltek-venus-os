@@ -16,7 +16,6 @@ from . import protocol
 from .control import Limits
 from .shelf import ShelfConfig
 from .store import DEFAULT_STORE_PATH
-from .window import WindowConfig
 
 log = logging.getLogger(__name__)
 
@@ -88,7 +87,6 @@ class Config:
     limits: Limits
     max_units: int
     units_file: Optional[str]
-    window: WindowConfig = WindowConfig()
     failsafe: FailsafeConfig = FailsafeConfig()
 
     @property
@@ -126,7 +124,6 @@ _SCHEMA = {
               "max_unit_current": _float},
     "failsafe": {"mode": _str, "charge_voltage": _float, "readback": _bool,
                  "verify_readback": _bool},
-    "window": {"respect_ess_soc_target": _bool, "no_schedule_policy": _str},
     "limits": {f.name: (_bool if f.type in (bool, "bool") else _float) for f in fields(Limits)},
 }  # type: Dict[str, Dict[str, Callable[[str], object]]]
 
@@ -208,7 +205,6 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     can_d = data.get("can", {})
     shelf_d = data.get("shelf", {})
     limits_d = data.get("limits", {})
-    window_d = data.get("window", {})
     failsafe_d = data.get("failsafe", {})
 
     can = CanConfig(**can_d)  # type: ignore[arg-type]
@@ -244,19 +240,8 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
                         failsafe_v=failsafe.voltage_v, readback=failsafe.readback,
                         max_unit_current_a=unit_a)
 
-    if "respect_ess_soc_target" in window_d:
-        # Removed feature (it read the wrong ESS flag). Not an error: old
-        # configs must still start.
-        window_d = {k: v for k, v in window_d.items() if k != "respect_ess_soc_target"}
-        log.warning("[window] respect_ess_soc_target is DEPRECATED and ignored: the "
-                    "SoC-target park was removed (DVCC and the BMS taper charging near "
-                    "full). Delete the line from config.ini")
-    try:
-        window = WindowConfig(**window_d)  # type: ignore[arg-type]
-    except (ValueError, TypeError) as exc:
-        raise ConfigError(f"[window] {exc}") from exc
     return Config(can=can, shelf=shelf, limits=limits, max_units=max_units,
-                  units_file=units_file, window=window, failsafe=failsafe)
+                  units_file=units_file, failsafe=failsafe)
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None,

@@ -8,7 +8,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2"))
 
 from flatpack2 import window as w
-from flatpack2.window import ScheduleSlot, WindowConfig, WindowController, next_change, slot_is_open
+from flatpack2.window import ScheduleSlot, WindowController, next_change, slot_is_open
 
 H = 3600
 # 2026-12-14 is a Monday.
@@ -170,8 +170,8 @@ def test_next_change_horizon():
 DEFAULT_SLOTS = (ScheduleSlot(7, 2 * H, 6 * H),)
 
 
-def ctl(slots=DEFAULT_SLOTS, **cfg):
-    c = WindowController(WindowConfig(**cfg))
+def ctl(slots=DEFAULT_SLOTS):
+    c = WindowController()
     c.set_schedule(None if slots is None else list(slots))
     return c
 
@@ -236,10 +236,10 @@ def test_set_override_auto_clears_expiry_and_validates():
 
 
 def test_schedule_unknown_parks_and_is_the_initial_state():
-    fresh = WindowController(WindowConfig(no_schedule_policy="on"))
+    fresh = WindowController()
     s = fresh.evaluate(OPEN_T)
     assert (s.open, s.reason, s.next_change) == (False, "schedule_unavailable", None)
-    c = ctl(None, no_schedule_policy="on")           # even with policy 'on'
+    c = ctl(None)
     assert c.evaluate(OPEN_T).reason == "schedule_unavailable"
     c.set_schedule([])                               # now known and empty
     assert c.evaluate(OPEN_T).reason == "no_schedule"
@@ -257,33 +257,22 @@ def test_override_and_mode_beat_unknown_schedule():
     assert c.evaluate(CLOSED_T).reason == "mode_off"
 
 
-def test_soc_target_feature_is_gone():
-    assert not hasattr(WindowController(), "set_scheduled_charge")
-    assert not hasattr(w, "REASON_SOC_TARGET")
-    with pytest.raises(TypeError):
-        WindowConfig(respect_ess_soc_target=True)
-
-
 @pytest.mark.parametrize("slots", [[], [ScheduleSlot(-1, 0, H)], [ScheduleSlot(7, 0, 0)],
                                    [ScheduleSlot(11, 0, H)]])
-def test_no_schedule_policy(slots):
-    on = ctl(slots, no_schedule_policy="on")
-    s = on.evaluate(CLOSED_T)
-    assert (s.open, s.reason, s.next_change) == (True, "no_schedule", None)
-    off = ctl(slots)                                  # default policy is 'off'
-    assert WindowConfig().no_schedule_policy == "off"
-    s = off.evaluate(CLOSED_T)
-    assert (s.open, s.reason) == (False, "no_schedule")
-    off.set_override(1, None)
-    assert off.evaluate(CLOSED_T).open
+def test_no_enabled_slot_parks_and_an_override_charges(slots):
+    c = ctl(slots)
+    s = c.evaluate(CLOSED_T)
+    assert (s.open, s.reason, s.next_change) == (False, "no_schedule", None)
+    c.set_override(1, None)
+    assert c.evaluate(CLOSED_T).open
 
 
-def test_invalid_policy_rejected():
-    with pytest.raises(ValueError):
-        WindowConfig(no_schedule_policy="maybe")
-
-
-def test_window_config_has_no_eeprom_keys():
-    with pytest.raises(TypeError):
-        WindowConfig(eeprom_swap=True)
-    assert not hasattr(w.WindowState(True, "schedule_open"), "swap_eeprom")
+def test_implausible_clock_closes_the_schedule_but_not_an_override():
+    c = ctl()
+    s = c.evaluate(datetime(1970, 1, 1, 3, 0))
+    assert (s.open, s.reason) == (False, "clock_invalid")
+    c.set_override(1, None)
+    assert c.evaluate(datetime(1970, 1, 1, 3, 0)).reason == "override_on"
+    c.set_override(0, None)
+    c.set_mode_on(False)
+    assert c.evaluate(datetime(1970, 1, 1, 3, 0)).reason == "mode_off"
