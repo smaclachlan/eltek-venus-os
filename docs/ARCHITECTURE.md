@@ -263,14 +263,16 @@ WindowState(open, reason, next_change, override_mode, override_expires, override
 Precedence, highest first:
 1. `/Mode` = 4 (Off): off, reason `mode_off`. This is the user's master switch, as in v1.
 2. External override (`/Control/Override`): 1 = force on, 2 = force off, 0 = auto. An optional TTL (`/Control/OverrideTimeout`, seconds, 0 = no expiry) reverts to auto when it lapses, so a dead automation can't hold a state forever. The override and its expiry (wall-clock) are persisted in localsettings across restarts.
-3. Auto: the ESS schedule. The **window is time-based**, evaluated by the driver from `/Settings/CGwacs/BatteryLife/Schedule/Charge/{0..4}/{Day,Start,Duration}` with Victron's day encoding (negative = disabled; 0-6 Sun..Sat; 7 every day; 8 weekdays; 9 weekend), local time, and windows that cross midnight (start + duration > 24 h). It does **not** depend on `/Control/ScheduledCharge` (which also drops when the SoC target is reached).
-   - Inside the window, if `respect_ess_soc_target` (default true) and `com.victronenergy.system /Control/ScheduledCharge` == 0 while the time window is open (ESS says the SoC target is reached), the units are parked (reason `soc_target`). If the path is unavailable, ignore it.
-   - No enabled slots and no override: behaviour is set by `no_schedule_policy` = `on` (default, v1 behaviour) | `off`.
+3. Auto: the ESS schedule. The **window is time-based**, evaluated by the driver from `/Settings/CGwacs/BatteryLife/Schedule/Charge/{0..4}/{Day,Start,Duration}` with Victron's day encoding (negative = disabled; 0-6 Sun..Sat; 7 every day; 8 weekdays; 9 weekend), local time, and windows that cross midnight (start + duration > 24 h). It does **not** use `/Control/ScheduledCharge` (that flag is 0 whenever ESS isn't in control, e.g. no ESS assistant, no SoC or Dynamic ESS, so it is not a reliable "target reached" signal). The SoC-target park was removed (review finding); DVCC and the BMS taper charging near full.
+   - **Schedule unavailable** (localsettings missing or restarting, any slot value unreadable): park immediately, reason `schedule_unavailable`. Never fall back to "no schedule".
+   - **No enabled slots**: `no_schedule_policy` = `off` (**default**: park, reason `no_schedule`) | `on`.
+   - Both are overridable: an external override (`/Control/Override`, also writable over MQTT via Venus's dbus-mqtt bridge as `W/<portal-id>/alternator/<instance>/Control/Override`) beats the schedule.
+   - Slot values follow Victron's `schedule.py`: `Start` is taken modulo 24 h; monthly days (10, 11) are unsupported and log a warning (treated as disabled).
 
 ### 7.3 Parking (`shelf.py`)
 
 - `ShelfManager.set_parked(all_units: bool)` parks or releases every unit. Per unit: `park(id, park_voltage_v=45.6)` every `park_keepalive_s=3.5`, release with `release(id)` (repeat 3x, 1 s apart; release is idempotent). A unit counts as parked if it acks (`ParkAck`) **or** reports ~0 A with state 0x10/0x04 alternating. Some units don't ack (PROTOCOL.md), so a missing ack is not a failure. While parked, no setpoint current is allocated to that unit (`_carrying_units()` excludes it). The setpoint broadcast continues (it keeps logins alive), at `off_voltage_v` (43.5 V) as belt and braces.
-- Mode Off, override-off, schedule-closed, `soc_target` and `clock_invalid` all just park. **No EEPROM write is ever tied to the window.** Parking and the fail-safe write are independent: no ordering between them.
+- Mode Off, override-off, schedule-closed, `schedule_unavailable`, `no_schedule` and `clock_invalid` all just park. **No EEPROM write is ever tied to the window.** Parking and the fail-safe write are independent: no ordering between them.
 - Parking is not latched: if the driver stops, a parked unit resumes ~5 s after the last keepalive, at its EEPROM default (the fail-safe below).
 
 ### 7.3a Comms-failure fail-safe (EEPROM default voltage)
@@ -292,11 +294,11 @@ charge_voltage = 52.0 ; used when mode = charge
 
 ### 7.4 Control and D-Bus changes
 
-- `ControlPolicy.decide(..., window: Optional[WindowState])`: closed gives a decision with source = the window reason (`mode_off`, `override_off`, `schedule_closed`, `soc_target`, `no_schedule`), state 0, current 0, voltage `off_voltage_v` and `park=True`. `Decision` gains `park`.
+- `ControlPolicy.decide(..., window: Optional[WindowState])`: closed gives a decision with source = the window reason (`mode_off`, `override_off`, `schedule_closed`, `schedule_unavailable`, `no_schedule`, `clock_invalid`), state 0, current 0, voltage `off_voltage_v` and `park=True`. `Decision` gains `park`.
 - **Clock sanity**: the schedule needs Venus local time. If the wall clock is implausible (year < 2025, e.g. after a boot without NTP or RTC), the driver treats the window as closed with reason `clock_invalid` (park); overrides and `/Mode` Off still apply, and `no_schedule` (which needs no clock) is not affected. The driver re-evaluates every tick, so override expiry and clock recovery take effect within 100 ms.
 - **EEPROM guard tripped**: the write is skipped and `/Control/EepromBudgetExceeded` = 1; nothing else changes (parking and control are independent of EEPROM writes).
 - New D-Bus paths: `/Control/Override` (w), `/Control/OverrideTimeout` (w), `/Control/OverrideExpires` (unix ts or null), `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix ts), `/Control/EepromWrites`, `/Control/EepromBudgetExceeded`, `/Control/FailsafeMode`, `/Control/FailsafeVoltage`, `/Units/<n>/Parked`, `/Units/<n>/ParkConfirmed`.
-- The driver reads the ESS schedule settings and `/Control/ScheduledCharge` via velib `DBusMonitor` (or `SettingsDevice` read-only). Wall clock comes from `datetime.now()` (Venus local time); everything else stays monotonic.
+- The driver reads the ESS schedule settings via velib `DBusMonitor` (or `SettingsDevice` read-only). Wall clock comes from `datetime.now()` (Venus local time); everything else stays monotonic.
 
 ### 7.5 Hardware verification additions
 
@@ -312,3 +314,42 @@ Efficiency manager (50/80% band, N+1, make-before-break rotation); SetupHelper /
 2. Does the GX's VE.Can transceiver tolerate the Flatpack's CAN reference (PSU negative = battery negative, shared with the GX)?
 3. Does DVCC's CCL distribution behave with the Quattro + MPPTs + alternator service together? Check with `dbus-spy` that `/Link/ChargeCurrent` is written.
 4. Confirm `/Units/*` telemetry against PowerSuite / the front panel.
+
+
+## 9. Review findings (December 2026): rules adopted
+
+Independent reviews of `main` found the issues below; these rules supersede anything above that conflicts.
+
+**Frames on the bus (match upstream ngustas/eltek-flatpack2-esphome, bench-verified there)**
+- Setpoint field 2 (measured voltage) carries the **target** voltage, as upstream does. Never the units' own output.
+- The encoded per-unit current is floored at **0.1 A** (upstream never sends 0 A or `FF FF`; behaviour at 0 is undocumented).
+- **Zero current means park**: a decision whose total current is <= `park_below_a` (0.5 A) for `park_hold_s` (10 s) parks the shelf (reason `zero_current`); it is released once the decision is >= `release_above_a` (1.0 A). Hysteresis prevents flapping. Startup grace and fallback default to **0 A** (so they park until DVCC provides a limit); configurable.
+- Lowest commanded/written voltage is **43.7 V** (upstream's `voltage_min`), not 43.5 V, until a bench test verifies 43.5 V. Applies to `off_voltage_v`, the `off` fail-safe and protocol range checks.
+- Enumeration at boot: wait 4 s, then 3 prompts 1.5 s apart, then every 30 s (upstream).
+- Unit IDs: assign from **our own persisted map**, then the first free ID; never trust the ID a unit reports. A departed unit's ID is not reused for 30 s (`address_reuse_s`).
+- Current divisor counts logged-in, unparked units (not just "online"), so a brief status gap cannot raise the per-unit share above the total.
+
+**Automatic fail-safe EEPROM write (owner decision: automatic, strict)**
+A write is sent only when **all** hold: every target unit is online, has sent a status frame *after* its most recent login, and has been refreshed at least 3 times (>= 10 s logged in); the unit store loaded cleanly and its last save succeeded; the wall clock is valid; the budget, lifetime cap and per-unit interval allow it. The write is **recorded only after `transport.send()` returns True**; a failed send is retried on a later tick (still budget-limited). The write stays marked `unverified` on D-Bus (`/Control/FailsafeVerified` = 0) until a read-back (experimental frame) confirms it; read-back is attempted only if `[failsafe] verify_readback = true` (default false until bench-verified).
+
+**Unit store and wear guards**
+- Default path `/data/conf/dbus-eltek-flatpack2/units.json` (outside the package directory), with `units.json.bak` written before each save.
+- If the store (and its backup) cannot be read, or a save fails: **block EEPROM writes**, set `/Control/EepromBudgetExceeded` = 1 and log an error until it is fixed. Never "start empty" and keep writing.
+- The lifetime write count is mirrored to localsettings (`/Settings/Devices/.../EepromLifetimeWrites`); the effective count is the max of both.
+- An ID collision moves the ID only; it never deletes another serial's `default_v` record. Writes stamped while the clock is invalid are counted in a separate, never-pruned counter.
+
+**Robustness**
+- `publish()` and D-Bus/ESS callbacks are isolated (try/except + rate-limited log); only control-core errors may end the process.
+- `ip` invocations never block the mainloop for more than 2 s each (short timeouts; link recovery runs in a worker thread and hands the result back via `GLib.idle_add`).
+- After any transport reopen the GLib IO watch is always removed and re-added.
+- SIGTERM/SIGINT: stop the mainloop, flush settings, exit cleanly.
+- DVCC supplying only `/Link/ChargeCurrent` (no voltage ever received): source `dvcc_no_voltage`, fallback voltage, warning logged, `/ErrorCode` stays 0 but `/Control/Source` makes it visible.
+- `/Settings/ChargeCurrentLimit` is re-clamped to `max_current_a` at start.
+- ProductId **0xB091** (Victron "generic alternator") so the stock gui-v2 alternator page shows Mode/State/Error; the plugin is keyed to it and its pages check `/Mgmt/ProcessName` before showing Flatpack-specific rows.
+
+**Packaging, CLI, docs**
+- The `rc.local` block is inserted before a trailing `exit` if one is present.
+- `install-gui.sh` fails loudly if `vam` is unavailable (the `/data/apps` symlink route is kept only behind `--legacy-apps-dir`).
+- The CLI fails closed if `svstat` is missing (unless `--force`), reads `max_voltage_v` from config, and applies the same strict preconditions before an EEPROM write.
+- Logs: `multilog t s250000 n10`.
+- Docs show MQTT override examples and that the CAN interface name is validated (`^[A-Za-z0-9_.:-]+$`, no leading `-`).
