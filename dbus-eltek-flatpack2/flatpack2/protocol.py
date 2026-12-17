@@ -155,8 +155,15 @@ class ParkAck:
     voltage_v: float
 
 
+@dataclass(frozen=True)
+class DefaultVoltage:
+    """EXPERIMENTAL, unverified on hardware: reply to read_default_voltage()."""
+    unit_id: int
+    voltage_v: float
+
+
 Message = Union[Hello, LoginRequest, Status, Capability, IdentityChunk,
-                AlarmBits, ParkAck]
+                AlarmBits, ParkAck, DefaultVoltage]
 
 
 # --------------------------------------------------------------------------
@@ -205,6 +212,11 @@ class CmdWriteDefaultVoltage:
 
 
 @dataclass(frozen=True)
+class CmdReadDefaultVoltage:
+    """EXPERIMENTAL, unverified on hardware."""
+
+
+@dataclass(frozen=True)
 class CmdPark:
     unit_id: int       # 0 = broadcast release
     voltage_v: float   # 0.0 = release
@@ -212,7 +224,7 @@ class CmdPark:
 
 Command = Union[CmdLogin, CmdSetpoint, CmdEnumerate, CmdReadCapability,
                 CmdReadIdentity, CmdReadAlarms, CmdWriteDefaultVoltage,
-                CmdPark]
+                CmdPark, CmdReadDefaultVoltage]
 
 
 # --------------------------------------------------------------------------
@@ -339,6 +351,16 @@ def write_default_voltage(voltage_v: float) -> Frame:
     return Frame(0x05009C00, bytes([0x29, 0x15, 0x00, cv & 0xFF, cv >> 8]))
 
 
+def read_default_voltage() -> Frame:
+    """EXPERIMENTAL, UNVERIFIED ON HARDWARE: read the EEPROM default voltage.
+
+    0x05009C00, 28 15 00. Inferred from the grammar (read op = write op 0x29
+    minus 1, as 0x20/0x23 vs capability). The driver must never send this in
+    normal operation; it exists for the CLI only.
+    """
+    return Frame(0x05009C00, b"\x28\x15\x00")
+
+
 def park(unit_id: int, voltage_v: float) -> Frame:
     """Park (standby) a unit: 0x05XXAC02, 7B 04 00 <V*10 BE> 01 01.
 
@@ -414,6 +436,11 @@ def _decode(frame: Frame) -> Optional[Message]:
     if not _valid_unit_field(uu):
         return None
 
+    # EXPERIMENTAL (unverified): default-voltage read reply 2B 15 00 <LE16 cV>.
+    if fn == FN_CAPABILITY and n >= 5 and data[0] == 0x2B and data[1] == 0x15 \
+            and data[2] == 0x00:
+        return DefaultVoltage(uu, _le16(data, 3) / 100.0)
+
     # Capability response 23 01 00 <LE16 deci-amps> on 9C00 or 9FFC.
     if fn in (FN_CAPABILITY, FN_CAPABILITY_ALT):
         if n >= 5 and data[0] == 0x23 and data[1] == 0x01:
@@ -477,6 +504,8 @@ def _decode_command(frame: Frame) -> Optional[Command]:
         return None
     if can_id == 0x0500BC02:
         return CmdEnumerate() if data == b"\x6D\x30\x00" else None
+    if can_id == 0x05009C00 and n >= 3 and data[:3] == b"\x28\x15\x00":
+        return CmdReadDefaultVoltage()   # EXPERIMENTAL, unverified
     if can_id == 0x05009C00 and n >= 5 and data[:3] == b"\x29\x15\x00":
         return CmdWriteDefaultVoltage(_le16(data, 3) / 100.0)
     if fn == FN_PARK and n >= 5 and data[:3] == b"\x7B\x04\x00" and uu <= UNIT_ID_MAX:
