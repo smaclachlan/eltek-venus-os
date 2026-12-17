@@ -1,0 +1,166 @@
+# Commissioning checklist
+
+Work through this in order, with a **DC isolator/breaker you can open** between
+the shelf and the battery, and the AC supply to the shelf switchable. Rectifiers
+can output full current at their EEPROM default voltage whenever no controller
+is talking to them, and they follow whatever voltage the controller sends. A
+wrong setting can overcharge a battery. Nothing here has been verified on
+hardware by the maintainers; treat every step as a test.
+
+## 1. Before connecting anything
+
+- [ ] Battery maximum charge voltage and charge current limit known (datasheet / BMS).
+- [ ] Rectifier model and count known. A Flatpack2 48/2000 HE gives about 41.7 A
+  (real-time, input-limited: about 25 A at 117 VAC).
+- [ ] A fuse or breaker between shelf and battery, rated for the cable and the shelf.
+- [ ] The VE.Can port profile is **Disabled** if you use the onboard port.
+
+## 2. Wiring
+
+- [ ] **CAN reference to DC negative.** The Flatpack2 CAN bus is referenced to the
+  rectifier's negative output rail. The GX's CAN ground must share that
+  reference (battery negative) or the transceiver is at risk. Connect the CAN
+  ground to DC negative and confirm no ground loop through other equipment.
+  (Hardware item 2 below: confirm the VE.Can transceiver tolerates this.)
+- [ ] CAN-H and CAN-L straight through (do not swap).
+- [ ] **Termination**: 120 ohm at each physical end of the bus and nowhere else
+  (about 60 ohm measured CAN-H to CAN-L with the power off). Check what the
+  shelf's CAN ports already terminate.
+- [ ] Shelf powered from AC only; DC output **disconnected** from the battery for
+  the first tests.
+
+## 3. Voltage settings for your battery
+
+Edit `config.ini`. Example for a Pylontech-style 15-cell LFP bank (nominal 48 V).
+The numbers are an example; use your battery's datasheet.
+
+```ini
+[limits]
+max_voltage_v = 53.2        ; hard ceiling from ANY source (battery max charge V)
+ovp_voltage_v = 54.2        ; rectifier OVP, must be >= max_voltage_v + 1.0
+
+[shelf]
+default_voltage = 51.0      ; EEPROM fallback, see below
+```
+
+- **Ceiling (`max_voltage_v`)**: the highest voltage the driver will ever
+  command, whatever DVCC asks. Set it to the battery's maximum charge voltage
+  (15 x 3.55 V = 53.25 V as an example), never to what the rectifier can do.
+- **OVP (`ovp_voltage_v`)**: the rectifier's own shutdown level. Keep it just
+  above the ceiling (the driver requires at least +1.0 V so regulation
+  overshoot and walk-in do not trip it) and below the voltage where cells would
+  be damaged (15 x 3.65 V = 54.75 V). A lower OVP means a smaller overshoot if
+  something goes wrong.
+- **Fallback voltage/current**: used if the DVCC link goes stale. Choose a
+  voltage at or below a normal float for your battery and a small current.
+- **EEPROM default (`default_voltage`)**: the voltage the rectifiers revert to,
+  at *full* current, about 15 s after the controller disappears. It is the
+  last line of defence if the driver or the GX dies. Choose a value your
+  battery can sit at indefinitely and that is below the ceiling (about
+  3.40 V per cell, 51 V for 15S LFP, as an example). The driver writes it
+  to the units, but the flash has limited write cycles: the driver writes once
+  per process start and when a new unit appears.
+
+## 4. Run the simulator first (no battery, no rectifiers)
+
+Run the stack against the simulator to check the install and your config before
+touching hardware. On a development machine:
+
+```sh
+cd dbus-eltek-flatpack2
+python3 dbus-eltek-flatpack2.py --simulate 3 --debug
+```
+
+On a Linux box with `vcan`:
+
+```sh
+sudo modprobe vcan && sudo ip link add vcan0 type vcan && sudo ip link set vcan0 up
+python3 -m flatpack2.simulator vcan0 --units 3           # terminal 1
+python3 tools/flatpack2-cli.py --interface vcan0 scan   # terminal 2
+```
+
+Confirm that discovery, logins and the setpoint behave, and that `ovp`/ceiling
+validation errors are reported for bad configs.
+
+## 5. First scan (rectifiers on the bus, DC output still disconnected)
+
+Stop the service first: the tool refuses to run while it is up.
+
+```sh
+svc -d /service/dbus-eltek-flatpack2
+/data/etc/dbus-eltek-flatpack2/tools/flatpack2-cli.py --interface can1 --configure-link scan
+/data/etc/dbus-eltek-flatpack2/tools/flatpack2-cli.py --interface can1 sniff --seconds 10
+```
+
+- [ ] Every unit appears with its serial. Units already logged in by a previous
+  controller answer the enumeration prompt too.
+- [ ] `info <serial>` shows model, part number, build date, capability and no unexpected alarms. Logged-out units need `--login`.
+- [ ] `sniff` shows plausible voltages, currents, temperatures and AC input
+  voltage, matching the front panel or PowerSuite.
+
+If nothing appears: check bitrate (125000), CAN-H/L, termination, the CAN
+ground, and `ip -details link show can1`.
+
+## 6. Set the EEPROM default voltage
+
+```sh
+tools/flatpack2-cli.py --interface can1 --configure-link \
+    set-default-voltage 51.0 --yes-i-understand
+```
+
+- Range 43.5 to 57.6 V; it refuses anything above `--max-voltage` (default
+  53.5 V) as well. Raise `--max-voltage` only to your battery's actual limit.
+- It logs every unit in, then writes to **all logged-in rectifiers** at once. It
+  takes effect at each unit's next logout (about 15 s after the last
+  controller frame). The tool prints what it sent.
+- Flash has limited write cycles. Do not script this.
+- The driver also writes `default_voltage` itself, so the two must agree.
+
+## 7. First power-up with a low current limit
+
+1. Set a low current: in `config.ini` `max_current_a = 5` (one unit's worth or less) and
+   `fallback_current_a` low. Restart the service (`svc -u ...`).
+2. Close the DC breaker with the battery connected, rectifiers powered.
+3. Watch `dbus-spy` and the logs. Check voltage on a meter at the battery
+   terminals against `/Dc/0/Voltage`. It must never exceed the ceiling.
+4. Increase the limit stepwise (one unit, then all). Check current sharing and
+   temperatures.
+
+## 8. Verify DVCC is steering
+
+- [ ] DVCC is on, and a BMS (or DVCC charge limits) is configured.
+- [ ] In `dbus-spy`, `com.victronenergy.alternator.eltek_<ifname>` shows
+  `/Link/ChargeVoltage` and `/Link/ChargeCurrent` being **written** (values change
+  with BMS limits; `/Control/Source` = `dvcc`, `/State` = 252).
+- [ ] Reduce the BMS or DVCC charge current limit and watch `/Control/TargetCurrent`
+  and the rectifier output follow.
+
+## 9. Failure tests (battery connected, low current)
+
+- [ ] **Stop the service**: `svc -d /service/dbus-eltek-flatpack2`. Within about 15 s
+  the units must fall back to the EEPROM default voltage. Measure it. Restart:
+  `svc -u /service/dbus-eltek-flatpack2`.
+- [ ] **Kill the process** (`kill -9`): the same fallback; daemontools restarts it.
+- [ ] **Unplug CAN**: units stop being logged in and fall back; the service reports
+  `/Connected` = 0 and recovers after reconnecting.
+- [ ] **Stale DVCC link**: stop `dbus-systemcalc-py` briefly or disable DVCC;
+  `/Control/Source` should become `fallback` with `/State` = 2 and a fault
+  code, after the link timeout.
+- [ ] **Reboot the GX**: the shelf drops to the EEPROM default, then returns to
+  control when the driver starts.
+- [ ] **Remove one rectifier**: the others carry on; `/Units/Count` drops.
+
+## Hardware verification items
+
+Fill this in during commissioning (ARCHITECTURE.md section 8). Send results back
+so the documentation can be corrected.
+
+| # | Item | How | Result | Date |
+|---|------|-----|--------|------|
+| 1a | `ip link set canX type can bitrate 125000` persists with profile *Disabled* (venus-platform does not reset it) | `ip -details link show canX` before/after a reboot and after 10 min | | |
+| 1b | Which `canX` is the VE.Can port used | `cat /etc/venus/canbus_ports` | | |
+| 2 | VE.Can transceiver tolerates the Flatpack CAN reference (PSU negative = battery negative, shared with the GX) | measure ground difference; run for hours | | |
+| 3 | DVCC distributes CCL correctly with Quattro + MPPTs + alternator service together | `dbus-spy`: `/Link/ChargeCurrent` is written; total current respects the BMS | | |
+| 4 | `/Units/*` telemetry matches PowerSuite / front panel | compare V, I, temperatures, AC input | | |
+| 5 | Units fall back to EEPROM default within ~15 s of the driver stopping | stop service, measure | | |
+| 6 | EEPROM default written with the CLI persists across a power cycle | `set-default-voltage`, power cycle, measure | | |
