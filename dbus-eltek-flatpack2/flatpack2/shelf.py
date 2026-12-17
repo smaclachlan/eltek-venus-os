@@ -50,6 +50,9 @@ LOGIN_REFRESH_S = 5.0
 #: Believe a unit is logged in for this long after our last login: below the
 #: shortest observed expiry, so a lapsed login is never trusted.
 LOGIN_VALID_S = 12.0
+#: A unit silent this long has left: it is dropped from the registry (and its
+#: D-Bus slot) and its id is free again once ADDRESS_REUSE_S has passed.
+UNIT_FORGET_S = 600.0
 #: Stop refreshing the login of a unit that has been silent this long.
 LOGIN_GIVE_UP_S = 60.0
 #: A unit with no status frame for this long is offline (status comes ~10 Hz).
@@ -334,6 +337,7 @@ class ShelfManager:
         later tick.
         """
         self._refresh_online(now)
+        self._forget_gone(now)
         if self._boot_t is None:
             self._boot_t = now
         # candidates: (frame, commit callback)
@@ -444,6 +448,16 @@ class ShelfManager:
         for u in self._units.values():
             u.online = (u.last_status_at is not None
                         and now - u.last_status_at <= STALE_S)
+
+    def _forget_gone(self, now: float) -> None:
+        for serial, u in list(self._units.items()):
+            if u.last_seen_at is not None and now - u.last_seen_at > UNIT_FORGET_S:
+                log.info("Rectifier %s (id %s) has been silent for %.0f s; forgetting it",
+                         serial.hex(), u.unit_id, UNIT_FORGET_S)
+                del self._units[serial]
+                if u.unit_id is not None and self._by_id.get(u.unit_id) == serial:
+                    del self._by_id[u.unit_id]
+                self.store.forget(serial)
 
     def _unit_by_id(self, unit_id: Optional[int]) -> Optional[Unit]:
         serial = self._by_id.get(unit_id) if unit_id is not None else None

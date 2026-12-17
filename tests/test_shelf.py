@@ -1000,3 +1000,26 @@ def test_no_failsafe_voltage_means_no_eeprom_traffic():
 def test_failsafe_voltage_out_of_range_is_refused():
     with pytest.raises(ValueError):
         ShelfManager(ShelfConfig(failsafe_v=40.0), UnitStore())
+
+
+# ---- ghosts
+
+def test_a_unit_silent_for_ten_minutes_is_forgotten_and_its_id_reused():
+    m, _ = make()
+    m.on_frame(hello(S1), 0.0)
+    m.on_frame(status(1), 100.0)
+    m.tick(700.0, lambda f: True)
+    assert S1 in m.units                           # 600 s exactly: not yet
+    m.tick(701.0, lambda f: True)
+    assert m.units == {} and m.snapshot(701.0).known_count == 0
+    assert m.store.get(S1) is None
+    assert m.on_frame(hello(S2), 701.0) == [p.login(1, S2)]    # id 1 was quiet for 30 s+
+    assert m.on_frame(status(1), 702.0) == [] and m.units[S2].last_status_at == 702.0
+
+
+def test_a_forgotten_unit_is_rediscovered_when_it_returns():
+    m, _ = make()
+    m.on_frame(hello(S1), 0.0)
+    m.tick(700.0, lambda f: True)
+    assert m.units == {}
+    assert m.on_frame(hello(S1), 800.0) == [p.login(1, S1)]
