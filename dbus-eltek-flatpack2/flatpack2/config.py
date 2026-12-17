@@ -1,0 +1,187 @@
+"""config.ini loading and validation.
+
+``config.default.ini`` is read first, then an optional ``config.ini`` next to
+it (or the file given with ``--config``) is merged over it. Produces typed
+objects; raises ``ConfigError`` with a clear message for anything wrong.
+Pure: no dbus, no velib.
+"""
+import configparser
+import os
+from dataclasses import dataclass, fields, replace
+from typing import Dict, List, Optional
+
+from .control import Limits
+from .shelf import ShelfConfig
+
+DEFAULT_FILE = "config.default.ini"
+USER_FILE = "config.ini"
+MAX_UNITS_LIMIT = 16
+
+
+class ConfigError(ValueError):
+    """Invalid or unsafe configuration."""
+
+
+@dataclass(frozen=True)
+class CanConfig:
+    interface: str = "can1"
+    bitrate: int = 125000
+    configure_link: bool = True
+    restart_ms: int = 100
+
+
+@dataclass(frozen=True)
+class Config:
+    can: CanConfig
+    shelf: ShelfConfig
+    limits: Limits
+    max_units: int
+    units_file: Optional[str]
+
+
+def _bool(s: str) -> bool:
+    v = s.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"not a boolean: {s!r}")
+
+
+def _int(s: str) -> int:
+    return int(s.strip())
+
+
+def _float(s: str) -> float:
+    return float(s.strip())
+
+
+def _str(s: str) -> str:
+    return s.strip()
+
+
+# section -> key -> converter
+_SCHEMA = {
+    "can": {"interface": _str, "bitrate": _int, "configure_link": _bool, "restart_ms": _int},
+    "shelf": {"max_units": _int, "units_file": _str, "default_voltage": _str,
+              "max_unit_current": _float},
+    "limits": {f.name: (_bool if f.type in (bool, "bool") else _float) for f in fields(Limits)},
+    "timing": {"login_refresh_s": _float, "enum_interval_s": _float,
+               "setpoint_interval_s": _float, "capability_interval_s": _float,
+               "alarm_poll_s": _float, "alarm_poll_active_s": _float, "stale_s": _float,
+               "max_frames_per_tick": _int},
+}  # type: Dict[str, Dict[str, Callable[[str], object]]]
+
+
+def _read(paths: List[str]) -> configparser.ConfigParser:
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#",))
+    parser.optionxform = str  # type: ignore[assignment]  # keys are case-sensitive
+    for path in paths:
+        try:
+            with open(path) as fh:
+                parser.read_file(fh)
+        except OSError as exc:
+            raise ConfigError(f"cannot read {path}: {exc}") from exc
+        except configparser.Error as exc:
+            raise ConfigError(f"{path}: {exc}") from exc
+    return parser
+
+
+def _typed(parser: configparser.ConfigParser) -> Dict[str, Dict[str, object]]:
+    out = {}  # type: Dict[str, Dict[str, object]]
+    for section in parser.sections():
+        if section not in _SCHEMA:
+            raise ConfigError(f"unknown section [{section}]")
+        out[section] = {}
+        for key, raw in parser.items(section):
+            conv = _SCHEMA[section].get(key)
+            if conv is None:
+                raise ConfigError(f"unknown key '{key}' in [{section}]")
+            try:
+                out[section][key] = conv(raw)
+            except ValueError as exc:
+                raise ConfigError(f"[{section}] {key} = {raw!r}: {exc}") from exc
+    return out
+
+
+def parse(parser: configparser.ConfigParser) -> Config:
+    """Turn a populated parser into a validated Config."""
+    data = _typed(parser)
+    can_d = data.get("can", {})
+    shelf_d = data.get("shelf", {})
+    limits_d = data.get("limits", {})
+    timing_d = data.get("timing", {})
+
+    can = CanConfig(**can_d)  # type: ignore[arg-type]
+    if not can.interface:
+        raise ConfigError("[can] interface must not be empty")
+    if can.bitrate <= 0 or can.restart_ms < 0:
+        raise ConfigError("[can] bitrate must be > 0 and restart_ms >= 0")
+
+    max_units = int(shelf_d.get("max_units", 4))  # type: ignore[call-overload]
+    if not 1 <= max_units <= MAX_UNITS_LIMIT:
+        raise ConfigError(f"[shelf] max_units must be 1..{MAX_UNITS_LIMIT}")
+    units_file = str(shelf_d.get("units_file", "")) or None
+
+    try:
+        limits = Limits(**limits_d)  # type: ignore[arg-type]
+        limits.validate()
+    except ValueError as exc:
+        raise ConfigError(f"[limits] {exc}") from exc
+
+    default_v = None  # type: Optional[float]
+    raw_default = str(shelf_d.get("default_voltage", "")).strip()
+    if raw_default:
+        try:
+            default_v = float(raw_default)
+        except ValueError:
+            raise ConfigError(f"[shelf] default_voltage = {raw_default!r}: not a number") from None
+        if not 43.5 <= default_v <= 57.6:
+            raise ConfigError("[shelf] default_voltage must be within 43.5..57.6 V")
+        if default_v > limits.max_voltage_v:
+            raise ConfigError("[shelf] default_voltage must be <= [limits] max_voltage_v")
+    unit_a = float(shelf_d.get("max_unit_current", 41.7))  # type: ignore[arg-type]
+    if not 0 < unit_a < 6553.4:
+        raise ConfigError("[shelf] max_unit_current must be > 0")
+
+    try:
+        shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v,
+                            ovp_voltage_v=limits.ovp_voltage_v,
+                            max_unit_current_a=unit_a, default_voltage_v=default_v,
+                            **timing_d)  # type: ignore[arg-type]
+    except TypeError as exc:  # pragma: no cover - schema guards this
+        raise ConfigError(str(exc)) from exc
+    for name in ("login_refresh_s", "enum_interval_s", "setpoint_interval_s",
+                 "capability_interval_s", "alarm_poll_s", "alarm_poll_active_s", "stale_s"):
+        if getattr(shelf, name) <= 0:
+            raise ConfigError(f"[timing] {name} must be > 0")
+    if shelf.max_frames_per_tick < 1:
+        raise ConfigError("[timing] max_frames_per_tick must be >= 1")
+    return Config(can=can, shelf=shelf, limits=limits, max_units=max_units,
+                  units_file=units_file)
+
+
+def load(path: Optional[str] = None, base_dir: Optional[str] = None) -> Config:
+    """Load defaults, then merge ``path`` (or ``config.ini`` in ``base_dir``) over them.
+
+    ``base_dir`` defaults to the directory above this package, where
+    ``config.default.ini`` is installed.
+    """
+    base = base_dir or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    files = [os.path.join(base, DEFAULT_FILE)]
+    if path:
+        if not os.path.isfile(path):
+            raise ConfigError(f"config file not found: {path}")
+        files.append(path)
+    else:
+        user = os.path.join(base, USER_FILE)
+        if os.path.isfile(user):
+            files.append(user)
+    return parse(_read(files))
+
+
+def replace_interface(cfg: Config, interface: str) -> Config:
+    """cfg with [can] interface overridden (the --interface option)."""
+    if not interface:
+        raise ConfigError("--interface must not be empty")
+    return replace(cfg, can=replace(cfg.can, interface=interface))
