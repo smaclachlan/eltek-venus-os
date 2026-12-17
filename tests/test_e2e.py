@@ -16,12 +16,12 @@ TICK = 0.1       # driver tick (matches the mainloop's 100 ms timer)
 
 
 class Rig:
-    def __init__(self, n_units=3, ocv=51.0, default_voltage_v=52.0, limits=None):
+    def __init__(self, n_units=3, ocv=51.0, failsafe_v=52.0, limits=None):
         self.driver_end, sim_end = LoopbackPair()
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
-        self.shelf = ShelfManager(ShelfConfig(default_voltage_v=default_voltage_v),
+        self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v),
                                   UnitStore())
         self.policy = ControlPolicy(limits or Limits())
         self.now = 0.0

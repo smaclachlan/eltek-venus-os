@@ -27,7 +27,6 @@ PluginDevicePage {
 	readonly property PluginDataItem failsafeMode: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeMode" }
 	readonly property PluginDataItem failsafeVoltage: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVoltage" }
 	readonly property PluginDataItem eepromExceeded: PluginDataItem { uid: root.serviceUid + "/Control/EepromBudgetExceeded" }
-	readonly property PluginDataItem failsafeVerified: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVerified" }
 
 	function reasonText(reason) {
 		switch (reason) {
@@ -63,11 +62,6 @@ PluginDevicePage {
 		}
 		const volts = parseFloat(Number(failsafeVoltage.value).toFixed(2)) + " V"
 		return failsafeMode.value === 1 ? "Charge at " + volts : "Off (" + volts + ")"
-	}
-
-	// None (no value) means the write has not been confirmed by a read-back.
-	function failsafeVerifiedText() {
-		return failsafeVerified.valid && failsafeVerified.value === 1 ? "Verified" : "unverified"
 	}
 
 	function timeText(unixSeconds) {
@@ -197,13 +191,6 @@ PluginDevicePage {
 			text: "Comms failure fail-safe"
 			caption: "Output of the rectifiers if the driver stops or CAN fails"
 			secondaryText: root.failsafeText()
-		}
-
-		PluginListText {
-			preferredVisible: root.ours
-			text: "Fail-safe verified"
-			caption: "Whether the written fail-safe voltage was read back from the units"
-			secondaryText: root.failsafeVerifiedText()
 		}
 
 		PluginListQuantity {

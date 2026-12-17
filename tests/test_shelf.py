@@ -409,7 +409,7 @@ def test_carrying_units_excludes_parked():
 # ---------------------------------------------------------------- default voltage
 
 def default_shelf(**kw):
-    kw.setdefault("default_voltage_v", 48.0)
+    kw.setdefault("failsafe_v", 48.0)
     kw.setdefault("enum_startup_count", 0)
     kw.setdefault("enum_interval_s", 1e9)
     return make(**kw)
@@ -418,91 +418,7 @@ def default_shelf(**kw):
 DEFAULT_FRAME = p.write_default_voltage(48.0)
 
 
-def test_default_voltage_written_once_after_login():
-    m, _ = default_shelf()
-    assert DEFAULT_FRAME not in m.tick(0.0)  # nobody discovered
-    m.on_frame(hello(S1), 1.0)
-    assert DEFAULT_FRAME not in m.tick(1.0)  # no status yet: not settled
-    m.on_frame(status(1), 1.0)
-    assert DEFAULT_FRAME in m.tick(1.0)
-    for t in range(2, 200):
-        assert DEFAULT_FRAME not in m.tick(float(t))
-        m.on_frame(status(1), float(t))
-
-
-def test_default_voltage_not_resent_on_rediscovery_same_serial():
-    m, _ = default_shelf()
-    m.on_frame(hello(S1), 1.0)
-    m.on_frame(status(1), 1.0)
-    assert DEFAULT_FRAME in m.tick(1.0)
-    m.on_frame(hello(S1), 40.0)
-    m.on_frame(status(1), 40.0)
-    assert DEFAULT_FRAME not in m.tick(40.0)
-
-
-def test_default_voltage_new_serial_triggers_again_rate_limited_burst():
-    m, _ = default_shelf()
-    m.on_frame(hello(S1), 1.0)
-    m.on_frame(status(1), 1.0)
-    assert DEFAULT_FRAME in m.tick(1.0)
-    m.on_frame(hello(S2), 20.0)
-    m.on_frame(hello(S3), 20.0)
-    for uid in (1, 2, 3):
-        m.on_frame(status(uid), 20.0)
-    assert m.tick(20.0).count(DEFAULT_FRAME) == 1  # burst -> one write
-    assert DEFAULT_FRAME not in m.tick(21.0)
-
-
-def test_default_voltage_new_unit_is_written_on_its_own_turn():
-    m, _ = default_shelf()
-    m.on_frame(hello(S1), 1.0)
-    m.on_frame(status(1), 1.0)
-    assert DEFAULT_FRAME in m.tick(1.0)
-    m.on_frame(hello(S2), 3.0)
-    m.on_frame(status(1), 3.0)
-    m.on_frame(status(2), 3.0)
-    assert DEFAULT_FRAME in m.tick(3.0)       # S2 has no record: written too
-    m.on_frame(status(2), 4.0)
-    assert DEFAULT_FRAME not in m.tick(4.0)   # and then nothing more
-
-
-def test_default_voltage_requires_logged_in_unit():
-    m, _ = default_shelf()
-    m.on_frame(hello(S1), 0.0)
-    # login lapsed (never refreshed because no tick ran): nothing written
-    assert DEFAULT_FRAME not in m.tick(100.0)
-
-
-def test_default_voltage_validation(caplog):
-    for bad in (43.0, 58.0, 54.0):  # below min, above 57.6, above max_voltage_v (53.5)
-        m, _ = default_shelf(default_voltage_v=bad)
-        m.on_frame(hello(S1), 0.0)
-        out = m.tick(0.0)
-        assert not any(f.can_id == 0x05009C00 and f.data[:3] == b"\x29\x15\x00" for f in out)
-    m, _ = make(enum_startup_count=0)  # unset
-    m.on_frame(hello(S1), 0.0)
-    assert not any(f.data[:3] == b"\x29\x15\x00" for f in m.tick(0.0))
-
-
 # ---------------------------------------------------------------- polling
-
-def test_frame_budget_per_tick():
-    m, _ = default_shelf()
-    for i in range(8):
-        bring_up(m, bytes([0, 0, 0, 0, 0, i]))
-    m.set_output(52.0, 40.0)
-    t = 0.0
-    seen = []
-    for _ in range(200):
-        out = m.tick(t)
-        assert len(out) <= 4
-        seen.extend(out)
-        for u in m.units.values():
-            m.on_frame(status(u.unit_id), t)
-        t += 0.1
-    # eventually every unit got a login refresh despite the budget
-    assert {f.can_id for f in seen if (f.can_id & 0xFFFFFF00) == 0x05004800}
-
 
 def test_poll_one_per_tick_and_capability_then_identity():
     m, _ = online_shelf(1)
@@ -777,61 +693,12 @@ def test_new_unit_while_parked_gets_parked():
 
 # ---------------------------------------------------------------- phase 2: EEPROM default
 
-def test_set_default_voltage_writes_on_change_only_and_none_never():
-    m, _ = default_shelf()
-    m.on_frame(hello(S1), 0.0)
-    out = run_shelf(m, 0.0, 3.0)
-    assert [f for _, f in out if is_default_write(f)] == [DEFAULT_FRAME]
-    m.set_default_voltage(48.0)    # same value: nothing
-    assert not [1 for _, f in run_shelf(m, 3.0, 20.0) if is_default_write(f)]
-    m.set_default_voltage(50.0)
-    out = run_shelf(m, 20.0, 25.0)
-    assert [f for _, f in out if is_default_write(f)] == [p.write_default_voltage(50.0)]
-    assert m.snapshot(25.0).eeprom_writes == 2
-    m.set_default_voltage(None)
-    assert not [1 for _, f in run_shelf(m, 25.0, 60.0) if is_default_write(f)]
-
-
-def test_off_default_43_7_allowed_and_invalid_refused():
-    m, _ = default_shelf(default_voltage_v=None)
-    m.on_frame(hello(S1), 0.0)
-    m.set_default_voltage(43.7)
-    assert [f for _, f in run_shelf(m, 0.0, 2.0) if is_default_write(f)] == [
-        p.write_default_voltage(43.7)]
-    m.set_default_voltage(43.5)      # below the 43.7 V floor: refused
-    m.set_default_voltage(54.0)
-    assert not [1 for _, f in run_shelf(m, 2.0, 40.0) if is_default_write(f)]
-
-
 def test_only_the_lifetime_cap_remains_as_a_wear_guard():
     assert ShelfConfig().eeprom_lifetime_cap == 100
     for gone in ("eeprom_write_budget_per_day", "default_write_min_interval_s",
                  "eeprom_budget_window_s", "verify_readback"):
         assert not hasattr(ShelfConfig(), gone)
     assert ShelfConfig().readback is False
-
-
-def test_lifetime_cap_survives_restart(tmp_path):
-    path = str(tmp_path / "units.json")
-    for i in range(3):
-        _, w = restart(path, desired=44.0 + i, eeprom_lifetime_cap=3)
-        assert len(w) == 1
-    assert UnitStore(path).lifetime_writes == 3
-    m, w = restart(path, desired=50.0, eeprom_lifetime_cap=3)
-    assert w == [] and m.snapshot(3.0).eeprom_budget_exceeded
-
-
-def test_parking_and_default_are_independent_when_cap_reached():
-    m, _ = default_shelf(eeprom_lifetime_cap=0)
-    m.on_frame(hello(S1), 0.0)
-    m.set_default_voltage(43.7)
-    m.set_parked(True)
-    out = run_shelf(m, 0.0, 5.0)
-    assert [1 for _, f in out if is_park(f)] and not [1 for _, f in out if is_default_write(f)]
-    assert m.snapshot(5.0).eeprom_budget_exceeded
-    m.set_parked(False)
-    out = run_shelf(m, 5.0, 10.0)
-    assert len([1 for _, f in out if is_release(f)]) == 3
 
 
 def test_apply_off_state_is_gone():
@@ -844,50 +711,16 @@ def first_index(frames, pred):
     return next(i for i, f in enumerate(frames) if pred(f))
 
 
-def test_park_and_release_do_not_wait_for_the_default_write():
-    m, _ = default_shelf(default_voltage_v=53.0)
-    for s in (S1, S2):
-        bring_up(m, s)
-    m.set_parked(True)
-    frames = [f for _, f in run_shelf(m, 0.0, 6.0)]
-    assert [f for f in frames if is_park(f, 1)] and [f for f in frames if is_park(f, 2)]
-    m.set_default_voltage(50.0)          # a pending write never delays the release
-    m.set_parked(False)
-    frames = [f for _, f in run_shelf(m, 6.0, 12.0)]
-    assert len([f for f in frames if is_release(f)]) == 6
-    assert p.write_default_voltage(50.0) in frames
-
-
-def test_open_when_write_unchanged_releases_immediately():
-    m, _ = default_shelf(default_voltage_v=48.0)
-    bring_up(m, S1)
-    m.set_parked(True)
-    run_shelf(m, 0.0, 2.0)
-    m.set_parked(False)
-    out = run_shelf(m, 2.0, 3.0)
-    assert [1 for _, f in out if is_release(f)]
-
-
 # ---------------------------------------------------------------- persisted EEPROM state
 
 def restart(path, desired=48.0, eeprom=None, **kw):
     """A fresh process: new store + manager on the same file; returns writes seen."""
     kw.setdefault("failsafe_min_refreshes", 0)
     kw.setdefault("failsafe_min_logged_in_s", 0.0)
-    m = strict(path, default_voltage_v=desired, **kw)
+    m = strict(path, failsafe_v=desired, **kw)
     m.on_frame(hello(S1), 0.0)
     writes = [f for f in drive(m, 0.0, 3.0, eeprom=eeprom) if is_default_write(f)]
     return m, writes
-
-
-def test_default_change_after_restart_writes_once(tmp_path):
-    path = str(tmp_path / "units.json")
-    restart(path)
-    _, w = restart(path, desired=50.0)
-    assert w == [p.write_default_voltage(50.0)]
-    _, w = restart(path, desired=50.002)        # within tolerance: same value
-    assert w == []
-    assert UnitStore(path).get_failsafe(S1) == 50.0
 
 
 def test_corrupt_store_is_empty_and_logged(tmp_path, caplog):
@@ -904,7 +737,7 @@ import stat  # noqa: E402
 
 def strict(path=None, **kw):
     """A plain ShelfManager with the strict (default) settle rules."""
-    kw.setdefault("default_voltage_v", 48.0)
+    kw.setdefault("failsafe_v", 48.0)
     kw.setdefault("enum_startup_count", 0)
     kw.setdefault("enum_interval_s", 1e9)
     store = UnitStore(path) if path else UnitStore()
@@ -954,41 +787,6 @@ def drive(m, t0, t1, send=None, step=0.1, status_from=0.0, eeprom=None):
 
 # ---- send contract
 
-def test_legacy_tick_never_produces_eeprom_writes():
-    m = strict()
-    m.on_frame(hello(S1), 0.0)
-    for k in range(400):
-        m.on_frame(status(1), k * 0.1)
-        assert not any(is_default_write(f) for f in m.tick(k * 0.1))
-
-
-def test_failed_send_is_not_recorded_and_retried_later(tmp_path):
-    path = str(tmp_path / "units.json")
-    m = strict(path, failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
-    m.on_frame(hello(S1), 0.0)
-    m.on_frame(status(1), 0.0)
-    attempts = []
-
-    def failing(f):
-        if is_default_write(f):
-            attempts.append(f)
-            return False
-        return True
-    for k in range(5):
-        m.tick(1.0 + k * 0.1, failing)
-    assert len(attempts) >= 2                       # retried every tick
-    assert m.snapshot(2.0).eeprom_writes == 0
-    store = UnitStore(path)
-    assert store.get_failsafe(S1) is None and store.lifetime_writes == 0
-    ok = []
-    m.on_frame(status(1), 3.0)
-    m.tick(3.0, lambda f: ok.append(f) or True)
-    assert [f for f in ok if is_default_write(f)] == [DEFAULT_FRAME]
-    store = UnitStore(path)
-    assert store.get_failsafe(S1) == 48.0 and store.lifetime_writes == 1
-    assert m.snapshot(3.0).eeprom_writes == 1
-
-
 def test_failed_send_of_other_frames_is_retried_and_stops_the_tick():
     m, _ = online_shelf(1)
     m.set_output(52.0, 10.0)
@@ -1010,64 +808,6 @@ def test_send_raising_counts_as_failure():
 
 
 # ---- strict preconditions
-
-def test_write_deferred_until_status_after_login_and_three_refreshes():
-    m = strict()
-    m.on_frame(hello(S1), 0.0)
-    writes = lambda a, b, **kw: [f for f in drive(m, a, b, **kw)  # noqa: E731
-                                 if is_default_write(f)]
-    # no status for 20 s -> never settled (and the unit is not online)
-    assert writes(0.0, 20.0, status_from=999.0) == []
-    m2 = strict()
-    m2.on_frame(hello(S1), 0.0)
-    sent = drive(m2, 0.0, 9.9)
-    assert not any(is_default_write(f) for f in sent)       # < 10 s logged in
-    # login refreshes happen at 5, 10, 15 s: 3 refreshes + >= 10 s -> ~15 s
-    first = None
-    t = 9.9
-    while t < 30 and first is None:
-        out = [f for f in drive(m2, t, t + 0.1) if is_default_write(f)]
-        first = t if out else None
-        t = round(t + 0.1, 6)
-    assert first is not None and 14.9 <= first <= 15.2
-
-
-def test_write_waits_for_every_target_unit():
-    m = strict()
-    m.on_frame(hello(S1), 0.0)
-    drive(m, 0.0, 14.0)                     # S1 settled
-    m.on_frame(hello(S2), 14.0)                      # S2 joins: a new session
-    sent = drive(m, 14.0, 20.0)
-    assert not any(is_default_write(f) for f in sent)    # S2 not settled
-    # and S1 was written? No: it was held back until now (S1 alone settled at 15 s)
-    # so the first write may have gone out at ~15 s, before S2: that one covers S1 only.
-
-
-def test_status_before_login_session_does_not_count():
-    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
-    m.on_frame(hello(S1), 0.0)
-    m.on_frame(status(1), 0.0)
-    drive(m, 0.0, 4.0, status_from=999.0)   # unit then goes quiet
-    # lapse + re-announce: a new session needs a new status
-    m.on_frame(hello(S1), 100.0)
-    out = m.tick(100.0, lambda f: True)
-    assert not any(is_default_write(f) for f in out)
-    assert m.units[S1].session_status_seen is False
-    m.on_frame(status(1), 100.0)
-    assert m.units[S1].session_status_seen is True
-
-
-def test_write_blocked_with_unhealthy_store(tmp_path):
-    # corrupt main and backup
-    path = tmp_path / "units.json"
-    path.write_text("{bad")
-    (tmp_path / "units.json.bak").write_text("{bad")
-    m = strict(str(path), failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
-    m.on_frame(hello(S1), 0.0)
-    assert not [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
-    snap = m.snapshot(3.0)
-    assert snap.store_healthy is False and snap.eeprom_budget_exceeded is True
-
 
 # ---- store health
 
@@ -1091,24 +831,10 @@ def test_restart_loop_with_unwritable_directory_writes_nothing(tmp_path):
             m.on_frame(hello(S1), 0.0)
             total += [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
             snap = m.snapshot(3.0)
-            assert not snap.store_healthy and snap.eeprom_budget_exceeded
+            assert not snap.store_healthy and snap.write_blocked
         assert total == []
     finally:
         d.chmod(stat.S_IRWXU)
-
-
-def test_restart_loop_with_unwritable_directory_no_chmod(tmp_path):
-    blocker = tmp_path / "file"
-    blocker.write_text("x")
-    path = str(blocker / "units.json")               # directory can never be created
-    total = []
-    for _ in range(10):
-        m = strict(path, failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
-        m.on_frame(hello(S1), 0.0)
-        total += [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
-        snap = m.snapshot(3.0)
-        assert not snap.store_healthy and snap.eeprom_budget_exceeded
-    assert total == []
 
 
 def test_id_collision_moves_id_only_and_keeps_default_v(tmp_path):
@@ -1197,102 +923,109 @@ def writes_of(sent):
     return [f for f in sent if is_default_write(f)]
 
 
-def test_readback_off_by_default_never_reads_and_verified_is_none():
-    assert ShelfConfig().readback is False
+
+def test_readback_match_means_no_write_and_is_recorded():
+    m = rb_shelf()
+    m.on_frame(hello(S1), 0.0)
+    sent = drive(m, 0.0, 6.0, eeprom=Eeprom({1: 48.03}))
+    assert not writes_of(sent) and p.read_default_voltage() in sent
+    assert m.store.get_failsafe(S1) == 48.0 and m.store.lifetime_writes == 0
+
+
+def test_readback_mismatch_writes_once_and_records():
+    m = rb_shelf()
+    m.on_frame(hello(S1), 0.0)
+    eeprom = Eeprom({1: 52.0})
+    sent = drive(m, 0.0, 10.0, eeprom=eeprom)
+    assert writes_of(sent) == [p.write_default_voltage(48.0)]
+    assert m.store.get_failsafe(S1) == 48.0 and m.store.lifetime_writes == 1
+    # no confirm read and no retry, whatever the unit holds afterwards
+    assert sent.count(p.read_default_voltage()) == 1
+
+
+def test_readback_mismatch_overrides_a_matching_store_record():
+    m = rb_shelf()
+    m.store.record_failsafe([S1], 48.0, wrote=False)
+    m.on_frame(hello(S1), 0.0)
+    assert len(writes_of(drive(m, 0.0, 10.0, eeprom=Eeprom({1: 52.0})))) == 1
+
+
+def test_no_readback_reply_falls_back_to_the_store():
+    m = rb_shelf()
+    m.on_frame(hello(S1), 0.0)
+    sent = drive(m, 0.0, 10.0, eeprom=Eeprom({1: 52.0}, mute=True))
+    assert len(writes_of(sent)) == 1                    # no record: write
+    m2 = rb_shelf()
+    m2.store.record_failsafe([S1], 48.0, wrote=False)
+    m2.on_frame(hello(S1), 0.0)
+    sent = drive(m2, 0.0, 10.0, eeprom=Eeprom({1: 52.0}, mute=True))
+    assert not writes_of(sent)                          # record matches: nothing to do
+
+
+def test_readback_off_never_reads_and_the_store_decides():
     m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
     m.on_frame(hello(S1), 0.0)
-    sent = drive(m, 0.0, 5.0)
-    assert writes_of(sent) == [DEFAULT_FRAME]
-    assert p.read_default_voltage() not in sent
-    assert m.snapshot(5.0).units[0].failsafe_verified is None
+    sent = drive(m, 0.0, 3.0)
+    assert p.read_default_voltage() not in sent and len(writes_of(sent)) == 1
 
 
-def test_readback_match_means_no_write_and_is_recorded(tmp_path):
-    path = str(tmp_path / "units.json")
-    m = rb_shelf(path)
-    m.on_frame(hello(S1), 0.0)
-    sent = drive(m, 0.0, 8.0, eeprom=Eeprom({1: 48.0}))
-    assert writes_of(sent) == [] and sent.count(p.read_default_voltage()) == 1
-    assert m.snapshot(8.0).units[0].failsafe_verified is True
-    assert m.snapshot(8.0).eeprom_writes == 0
-    store = UnitStore(path)
-    assert store.get_failsafe(S1) == 48.0 and store.lifetime_writes == 0
-
-
-def test_readback_mismatch_writes_then_confirms():
-    m = rb_shelf()
-    m.on_frame(hello(S1), 0.0)
-    sent = drive(m, 0.0, 10.0, eeprom=Eeprom({1: 53.5}))
-    assert writes_of(sent) == [DEFAULT_FRAME]
-    assert sent.count(p.read_default_voltage()) == 2          # before and after
-    assert m.snapshot(10.0).units[0].failsafe_verified is True
-    assert m.snapshot(10.0).eeprom_writes == 1
-
-
-def test_no_readback_reply_falls_back_to_the_store(tmp_path):
-    path = str(tmp_path / "units.json")
-    m = rb_shelf(path)
-    m.on_frame(hello(S1), 0.0)
-    sent = drive(m, 0.0, 10.0, eeprom=Eeprom({1: 48.0}, mute=True))
-    assert writes_of(sent) == [DEFAULT_FRAME]                 # no record: write
-    assert m.snapshot(10.0).units[0].failsafe_verified is None
-    assert sent.count(p.read_default_voltage()) == 1          # no confirm without a reply
-    m2 = rb_shelf(path)                                       # restart: the record matches
-    m2.on_frame(hello(S1), 0.0)
-    assert writes_of(drive(m2, 0.0, 10.0, eeprom=Eeprom({1: 48.0}, mute=True))) == []
-
-
-def test_restart_loop_readback_off_writes_once_total(tmp_path):
+def test_restart_loop_writes_once_in_total(tmp_path):
     path = str(tmp_path / "units.json")
     total = []
-    for _ in range(10):
-        total += restart(path)[1]
+    for _ in range(20):
+        _, w = restart(path)
+        total += w
     assert total == [DEFAULT_FRAME]
+    assert UnitStore(path).lifetime_writes == 1
 
 
-def test_restart_with_readback_and_matching_unit_writes_nothing_with_empty_store(tmp_path):
-    path = str(tmp_path / "units.json")
-    for _ in range(5):                       # store wiped each time
-        if os.path.exists(path):
-            os.remove(path)
-        m, w = restart(path, readback=True, eeprom=Eeprom({1: 48.0}))
-        assert w == []
-        assert m.snapshot(3.0).eeprom_writes == 0
+def test_a_failed_send_is_not_recorded_and_is_retried_until_it_goes_out():
+    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
+    m.on_frame(hello(S1), 0.0)
+    drive(m, 0.0, 3.0, send=lambda f: not is_default_write(f))
+    assert m.store.lifetime_writes == 0 and m.store.get_failsafe(S1) is None
+    assert len(writes_of(drive(m, 3.0, 6.0))) == 1
+    assert m.store.lifetime_writes == 1 and m.store.get_failsafe(S1) == 48.0
+    assert not writes_of(drive(m, 6.0, 12.0))           # once per process
 
 
-def test_readback_retries_are_capped_at_two(caplog):
-    m = rb_shelf()
+def test_write_waits_until_the_unit_is_settled():
+    m = strict()                                        # 10 s and 3 refreshes
+    m.on_frame(hello(S1), 0.0)
+    assert not writes_of(drive(m, 0.0, 9.0))
+    assert len(writes_of(drive(m, 9.0, 17.0))) == 1
+
+
+def test_lifetime_cap_blocks_writes_and_raises_the_flag(caplog):
+    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0,
+               eeprom_lifetime_cap=1)
+    m.store.record_failsafe([S2], 50.0)                 # one write already on record
     m.on_frame(hello(S1), 0.0)
     with caplog.at_level("ERROR"):
-        sent = drive(m, 0.0, 60.0, eeprom=Eeprom({1: 53.5}, stuck=True))
-    assert len(writes_of(sent)) == 3                         # 1 + 2 retries, then stop
-    assert m.snapshot(60.0).units[0].failsafe_verified is False
-    assert any("mismatch" in r.getMessage() for r in caplog.records)
-    drive(m, 60.0, 600.0, step=1.0, eeprom=Eeprom({1: 53.5}, stuck=True))
-    assert m.snapshot(600.0).eeprom_writes == 3
+        sent = drive(m, 0.0, 5.0)
+    assert not writes_of(sent)
+    snap = m.snapshot(5.0)
+    assert snap.write_blocked and snap.lifetime_writes == 1
+    assert any("lifetime cap" in r.getMessage() for r in caplog.records)
 
 
-def test_changed_default_reads_and_writes_again():
-    m = rb_shelf()
+def test_an_unhealthy_store_blocks_writes_and_is_flagged(tmp_path):
+    path = tmp_path / "units.json"
+    path.write_text("{broken")
+    m = strict(str(path), failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
     m.on_frame(hello(S1), 0.0)
-    eeprom = Eeprom({1: 48.0})
-    assert writes_of(drive(m, 0.0, 6.0, eeprom=eeprom)) == []
-    m.set_default_voltage(50.0)
-    assert m.snapshot(6.0).units[0].failsafe_verified is None
-    assert writes_of(drive(m, 6.0, 16.0, eeprom=eeprom)) == [p.write_default_voltage(50.0)]
-    assert m.snapshot(16.0).units[0].failsafe_verified is True
+    assert not writes_of(drive(m, 0.0, 5.0))
+    assert not m.snapshot(5.0).store_healthy
+    assert path.read_text() == "{broken"
 
 
-def test_readback_failed_send_retries():
-    m = rb_shelf()
+def test_no_failsafe_voltage_means_no_eeprom_traffic():
+    m = rb_shelf(failsafe_v=None)
     m.on_frame(hello(S1), 0.0)
-    rb = p.read_default_voltage()
-    tries = []
+    sent = drive(m, 0.0, 15.0, eeprom=Eeprom({1: 52.0}))
+    assert not writes_of(sent) and p.read_default_voltage() not in sent
 
-    def send(f):
-        if f == rb:
-            tries.append(f)
-            return len(tries) > 2
-        return True
-    drive(m, 0.0, 5.0, send=send)
-    assert len(tries) == 3
+
+def test_failsafe_voltage_out_of_range_is_refused():
+    with pytest.raises(ValueError):
+        ShelfManager(ShelfConfig(failsafe_v=40.0), UnitStore())

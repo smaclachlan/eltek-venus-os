@@ -128,18 +128,6 @@ def _unix(dt: Optional[datetime]) -> Optional[int]:
     return None if dt is None else int(dt.timestamp())
 
 
-def failsafe_verified(snapshot: ShelfSnapshot) -> Optional[int]:
-    """/Control/FailsafeVerified: 0 if any unit's read-back disagreed with the
-    written value, 1 if every known unit was verified, None (invalid: unverified)
-    otherwise, including before any write and when read-back is off."""
-    flags = [u.failsafe_verified for u in snapshot.units]
-    if any(f is False for f in flags):
-        return 0
-    if flags and all(f is True for f in flags):
-        return 1
-    return None
-
-
 def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
                 max_units: int, window: Optional[WindowState] = None,
                 link_active: Optional[bool] = None) -> Dict[str, Any]:
@@ -190,13 +178,12 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/WindowReason"] = None if window is None else window.reason
     p["/Control/NextChange"] = None if window is None else _unix(window.next_change)
     p["/Control/OverrideExpires"] = None if window is None else _unix(window.override_expires)
-    p["/Control/EepromWrites"] = snapshot.eeprom_writes
-    p["/Control/EepromBudgetExceeded"] = int(snapshot.eeprom_budget_exceeded)
+    p["/Control/EepromWrites"] = snapshot.lifetime_writes
+    p["/Control/EepromBudgetExceeded"] = int(snapshot.write_blocked)
     # Comms-failure fail-safe (EEPROM default), read-only, from config.
     fs = cfg.failsafe
     p["/Control/FailsafeMode"] = (1 if fs.mode == "charge" else 0) if fs.managed else None
     p["/Control/FailsafeVoltage"] = _r(fs.voltage_v, 2)
-    p["/Control/FailsafeVerified"] = failsafe_verified(snapshot) if fs.managed else None
     p["/Control/StoreHealthy"] = int(snapshot.store_healthy)
 
     p["/Units/Count"] = snapshot.known_count
@@ -598,8 +585,8 @@ class FlatpackDbusService:
         if window is None:
             # No window controller: the override paths are owned by the write callbacks.
             paths.pop("/Control/OverrideExpires", None)
-        if snapshot.eeprom_writes > self._persisted_writes:      # the count only grows
-            self._persisted_writes = snapshot.eeprom_writes
+        if snapshot.lifetime_writes > self._persisted_writes:      # the count only grows
+            self._persisted_writes = snapshot.lifetime_writes
             self.settings["EepromLifetimeWrites"] = self._persisted_writes
         self._integrate_energy(snapshot.total_power_w, now)
         paths["/History/EnergyOut"] = round(self._energy_kwh, 3)

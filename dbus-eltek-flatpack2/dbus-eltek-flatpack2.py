@@ -249,7 +249,6 @@ def main(argv=None, sleep=None):
     driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
                     on_reopen=reattach_watch, window=WindowController(cfg.window),
-                    failsafe_v=cfg.failsafe_voltage,
                     on_override_reverted=service.clear_override,
                     executor=make_thread_executor(GLib.idle_add),
                     on_link_down=watch.detach)

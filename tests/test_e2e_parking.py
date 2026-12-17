@@ -25,8 +25,7 @@ class Rig:
         self.units = make_units(n_units, ack_park=ack_park)
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
-        self.shelf = ShelfManager(ShelfConfig(), UnitStore())
-        self.shelf.set_default_voltage(failsafe_v)
+        self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.now = 0.0
         self.driver_running = True
         self.voltage = ON_V
@@ -70,7 +69,7 @@ def rig():
 
 def test_park_gives_zero_current_and_no_eeprom_write_for_parking(rig):
     assert rig.snap().total_current_a > 10.0
-    writes = rig.snap().eeprom_writes
+    writes = rig.snap().lifetime_writes
     assert writes == 1                 # the one fail-safe write at startup
     rig.close()
     rig.run(8.0)
@@ -79,7 +78,7 @@ def test_park_gives_zero_current_and_no_eeprom_write_for_parking(rig):
     assert snap.total_current_a == pytest.approx(0.0, abs=0.2)
     assert all(v.parked for v in snap.units)
     assert all(u.eeprom_default_v == pytest.approx(FAILSAFE_V) for u in rig.units)
-    assert snap.eeprom_writes == writes
+    assert snap.lifetime_writes == writes
 
 
 def test_open_releases_units_without_touching_the_default(rig):
@@ -92,7 +91,7 @@ def test_open_releases_units_without_touching_the_default(rig):
     assert all(u.target_v == pytest.approx(ON_V) for u in rig.units)
     assert rig.snap().total_current_a > 10.0
     assert not any(v.parked for v in rig.snap().units)
-    assert rig.snap().eeprom_writes == 1
+    assert rig.snap().lifetime_writes == 1
 
 
 def test_driver_death_while_parked_settles_at_failsafe(rig):

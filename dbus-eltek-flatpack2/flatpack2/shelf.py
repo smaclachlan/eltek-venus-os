@@ -84,7 +84,7 @@ class ShelfConfig:
     ovp_voltage_v: float = 55.5
     max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
     allow_unlimited_current: bool = False  # total None -> FF FF instead of the cap
-    default_voltage_v: Optional[float] = None
+    failsafe_v: Optional[float] = None   # EEPROM fail-safe voltage; None: never written
     # Fail-safe write preconditions (ARCHITECTURE 9): a unit must have been
     # logged in for this long and refreshed this often.
     failsafe_min_refreshes: int = 3
@@ -101,15 +101,10 @@ class ShelfConfig:
     eeprom_lifetime_cap: int = 100
 
 
-#: Tolerance when comparing an EEPROM default (stored or read back) with the
-#: desired one.
-DEFAULT_V_TOLERANCE = 0.05
-#: Seconds to wait for a read-back reply before treating it as unanswered.
+#: An EEPROM default read back within this of the wanted value counts as equal.
+FAILSAFE_TOLERANCE_V = 0.05
+#: How long to wait for a read-back answer before falling back to the store.
 READBACK_TIMEOUT_S = 2.0
-#: Same, after a write (the unit may be slow to answer).
-CONFIRM_TIMEOUT_S = 15.0
-#: Extra writes per unit per process when a read-back disagrees.
-WRITE_RETRIES = 2
 #: Minimum seconds between "write blocked" log lines.
 BLOCKED_LOG_S = 3600.0
 #: Minimum seconds between attempts to save a store that failed to save.
@@ -150,14 +145,10 @@ class Unit:
     session_start: Optional[float] = None
     session_refreshes: int = 0
     session_status_seen: bool = False   # a Status arrived during this session
-    # fail-safe write state machine (ARCHITECTURE 9): None (new) -> "read" ->
-    # "reading" -> "write" -> ("read" to confirm) -> "done"; per process.
+    # fail-safe write, once per process: None -> "read" -> "reading" -> "write"
+    # -> "done" (ARCHITECTURE 9)
     fs: Optional[str] = None
     fs_at: float = 0.0               # when the read in flight was sent
-    fs_confirm: bool = False         # the read in flight confirms a write
-    fs_can_read: bool = False        # this unit has answered a read-back
-    fs_writes: int = 0               # writes sent to this unit for the current value
-    failsafe_verified: Optional[bool] = None
     # scheduling bookkeeping
     polled: Dict[Tuple[str, int], float] = field(default_factory=dict)
     identity_attempts: Dict[int, int] = field(default_factory=dict)
@@ -188,8 +179,6 @@ class UnitView:
     warning_bits: int
     alarm_bits: int
     parked: bool
-    # None until a read-back answers; True when it matched what we wrote.
-    failsafe_verified: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -208,9 +197,8 @@ class ShelfSnapshot:
     warning_bits: int                   # OR over all known units
     alarm_bits: int
     total_capability_a: Optional[float]  # sum of known capabilities of online units
-    eeprom_writes: int = 0               # EEPROM default writes (lifetime + initial count)
-    eeprom_budget_exceeded: bool = False  # a wanted write is skipped (lifetime cap
-    #                                       reached or unhealthy store)
+    lifetime_writes: int = 0             # EEPROM default writes ever recorded
+    write_blocked: bool = False          # lifetime cap reached: no more writes
     store_healthy: bool = True           # unit store loaded cleanly and last save OK
 
 
@@ -240,10 +228,12 @@ class ShelfManager:
         # Last time anything was heard at a CAN address (any frame carrying a
         # unit field except login requests): gates ID reuse.
         self._id_heard = {}  # type: Dict[int, float]
-        self._default_invalid_warned = False
-        self._desired_default_v = cfg.default_voltage_v  # type: Optional[float]
         self._blocked_logged_at = None  # type: Optional[float]
         self._save_try_at = None  # type: Optional[float]
+        v = cfg.failsafe_v
+        if v is not None and not protocol.VOLTAGE_MIN_V <= v <= protocol.VOLTAGE_MAX_V:
+            raise ValueError(f"failsafe_v {v!r} outside {protocol.VOLTAGE_MIN_V}.."
+                             f"{protocol.VOLTAGE_MAX_V} V")
         self._parked_cmd = False
 
     # -- public API --------------------------------------------------------
@@ -297,15 +287,6 @@ class ShelfManager:
                 u.park_sent_at = None
                 u.release_left = max(1, self.cfg.release_repeats)
                 u.release_sent_at = None
-
-    def set_default_voltage(self, voltage_v: Optional[float]) -> None:
-        """Set the desired EEPROM default (None: never write). A change starts
-        the per-unit check again (read back / store record, then write)."""
-        if voltage_v != self._desired_default_v:
-            self._default_invalid_warned = False
-            for u in self._units.values():
-                u.fs, u.fs_writes, u.failsafe_verified = None, 0, None
-        self._desired_default_v = voltage_v
 
     def on_frame(self, frame: Frame, now: float) -> List[Frame]:
         if self._boot_t is None:
@@ -407,8 +388,7 @@ class ShelfManager:
             current_a=u.current_a, input_vac=u.input_vac, intake_c=u.intake_c,
             exhaust_c=u.exhaust_c, capability_a=u.capability_a, model=u.model,
             part_number=u.part_number, build_date=u.build_date,
-            warning_bits=u.warning_bits, alarm_bits=u.alarm_bits, parked=u.parked,
-            failsafe_verified=u.failsafe_verified)
+            warning_bits=u.warning_bits, alarm_bits=u.alarm_bits, parked=u.parked)
             for u in units)
         online = [u for u in units if u.online]
         volts = [u.voltage_v for u in online if u.voltage_v is not None]
@@ -440,8 +420,8 @@ class ShelfManager:
             max_exhaust_c=max(exhausts) if exhausts else None,
             worst_state=worst, warning_bits=wbits, alarm_bits=abits,
             total_capability_a=sum(caps) if caps else None,
-            eeprom_writes=self.store.lifetime_writes,
-            eeprom_budget_exceeded=(not self.store.healthy) or self._write_blocked(),
+            lifetime_writes=self.store.lifetime_writes,
+            write_blocked=self._write_blocked(),
             store_healthy=self.store.healthy)
 
     # -- phase 2 -------------------------------------------------------------
@@ -705,27 +685,13 @@ class ShelfManager:
             res.append((protocol.release(u.unit_id), commit))
         return res
 
-    def _default_voltage_ok(self) -> bool:
-        v = self._desired_default_v
-        ok = (_finite(v)
-              and protocol.VOLTAGE_MIN_V <= v <= protocol.VOLTAGE_MAX_V  # type: ignore[operator]
-              and v <= self.cfg.max_voltage_v)  # type: ignore[operator]
-        if not ok and v is not None and not self._default_invalid_warned:
-            log.warning("default voltage %r is out of range; EEPROM default not written", v)
-            self._default_invalid_warned = True
-        return ok
-
-    def _lifetime_capped(self) -> bool:
-        return self.store.lifetime_writes >= self.cfg.eeprom_lifetime_cap
-
     def _write_blocked(self) -> bool:
-        """A unit needs a write but the lifetime cap is reached."""
-        return self._lifetime_capped() and any(
-            u.fs == "write" for u in self._units.values())
+        """The lifetime cap is reached: the driver writes no more EEPROM."""
+        return self.store.lifetime_writes >= self.cfg.eeprom_lifetime_cap
 
     @staticmethod
     def _matches(a: Optional[float], b: Optional[float]) -> bool:
-        return a is not None and b is not None and abs(a - b) <= DEFAULT_V_TOLERANCE
+        return a is not None and b is not None and abs(a - b) <= FAILSAFE_TOLERANCE_V
 
     def _settled(self, u: Unit, now: float) -> bool:
         """Online, has sent a status frame since its latest login, and has been
@@ -737,36 +703,30 @@ class ShelfManager:
                     and u.session_refreshes >= cfg.failsafe_min_refreshes
                     and now - u.session_start >= cfg.failsafe_min_logged_in_s)
 
-    def _failsafe_next(self, u: Unit, v: float) -> None:
-        """No (usable) read-back answer: the store's per-serial record decides."""
-        if self._matches(self.store.get_failsafe(u.serial), v):
-            u.fs = "done"
-        else:
-            u.fs = "write"
+    def _failsafe_decide(self, u: Unit) -> None:
+        """No read-back answer: the store's record for this serial decides."""
+        v = self.cfg.failsafe_v
+        u.fs = "done" if self._matches(self.store.get_failsafe(u.serial), v) else "write"
 
     def _failsafe_candidate(self, now: float):
         """The next fail-safe EEPROM frame, if any (ARCHITECTURE 9).
 
-        Per unit: read back (if enabled) and skip the write when it already
-        holds the value; else the store record decides; write (one broadcast,
-        recorded only after the send succeeded); confirm by read-back, with at
-        most ``WRITE_RETRIES`` further writes per unit."""
-        v = self._desired_default_v
-        if v is None or not self._default_voltage_ok():
+        Per unit, once per process: with ``readback``, ask the unit and stop if
+        it already holds the value; otherwise (or without an answer) write when
+        the store's record differs or is missing. The write is one broadcast,
+        recorded only if the send succeeded. No confirm read: the next boot's
+        read-back verifies it."""
+        v = self.cfg.failsafe_v
+        if v is None:
             return None
-        cfg = self.cfg
         for u in self._units.values():
-            if u.fs == "reading" and now - u.fs_at >= (
-                    CONFIRM_TIMEOUT_S if u.fs_confirm else READBACK_TIMEOUT_S):
-                if u.fs_confirm:
-                    u.fs = "done"               # unconfirmed; failsafe_verified stays None
-                else:
-                    self._failsafe_next(u, v)
+            if u.fs == "reading" and now - u.fs_at >= READBACK_TIMEOUT_S:
+                self._failsafe_decide(u)
             elif u.fs is None and self._settled(u, now):
-                if cfg.readback:
-                    u.fs, u.fs_confirm = "read", False
+                if self.cfg.readback:
+                    u.fs = "read"
                 else:
-                    self._failsafe_next(u, v)
+                    self._failsafe_decide(u)
         asking = [u for u in self._units.values() if u.fs == "read"]
         if asking:
             def commit_read() -> None:
@@ -783,28 +743,22 @@ class ShelfManager:
             self._log_blocked(now, "the unit store is unhealthy (unreadable at start "
                                    "or not saving)")
             return None
-        if self._lifetime_capped():
-            self._log_blocked(now, f"EEPROM lifetime cap ({cfg.eeprom_lifetime_cap} writes) "
-                                   "reached; use the CLI to write deliberately")
+        if self._write_blocked():
+            self._log_blocked(now, f"EEPROM lifetime cap ({self.cfg.eeprom_lifetime_cap} "
+                                   "writes) reached; use the CLI to write deliberately")
             return None
 
         def commit_write() -> None:
             self.store.record_failsafe([u.serial for u in targets], v)
             for u in targets:
-                u.fs_writes += 1
-                u.failsafe_verified = None
-                if u.fs_can_read:                    # confirm by reading it back
-                    u.fs, u.fs_confirm = "read", True
-                else:
-                    u.fs = "done"
+                u.fs = "done"
         return protocol.write_default_voltage(v), commit_write
 
     def _store_ready(self, now: float) -> bool:
         """The store is healthy; if a save failed, retry it now and then."""
-        if (not self.store.healthy and self._save_try_at is not None
-                and now - self._save_try_at < SAVE_RETRY_S):
-            return False
         if not self.store.healthy:
+            if self._save_try_at is not None and now - self._save_try_at < SAVE_RETRY_S:
+                return False
             self._save_try_at = now
             self.store.save()
         return self.store.healthy
@@ -816,19 +770,12 @@ class ShelfManager:
             self._blocked_logged_at = now
 
     def _on_default_voltage(self, unit: Unit, msg: protocol.DefaultVoltage) -> None:
-        v = self._desired_default_v
+        v = self.cfg.failsafe_v
         if unit.fs != "reading" or v is None:
             return
-        unit.fs_can_read = True
         if self._matches(msg.voltage_v, v):
-            if not unit.fs_confirm:
-                self.store.record_failsafe([unit.serial], v, wrote=False)
-            unit.fs, unit.failsafe_verified = "done", True
-        elif unit.fs_confirm and unit.fs_writes > WRITE_RETRIES:
-            unit.fs, unit.failsafe_verified = "done", False
-            log.error("EEPROM default read-back mismatch on unit %s (id %s): read %.2f V, "
-                      "wanted %.2f V; giving up, the fail-safe is NOT as intended",
-                      unit.serial.hex(), unit.unit_id, msg.voltage_v, v)
+            self.store.record_failsafe([unit.serial], v, wrote=False)
+            unit.fs = "done"
         else:
             unit.fs = "write"
 

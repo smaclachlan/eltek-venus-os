@@ -36,7 +36,7 @@ class Rig:
         self.policy = ControlPolicy(Limits())
         self.reopened = 0
         self.driver = Driver(
-            self.pair.driver, ShelfManager(ShelfConfig(default_voltage_v=52.0),
+            self.pair.driver, ShelfManager(ShelfConfig(failsafe_v=52.0),
                                            UnitStore()),
             self.policy, lambda s, d, n, w: self.published.append((n, s, d)),
             supervisor=supervisor, on_reopen=self._reopened)
@@ -159,12 +159,12 @@ class WindowRig:
         self.mode = True
         self.policy = ControlPolicy(Limits())
         self.shelf = ShelfManager(
-            ShelfConfig(eeprom_lifetime_cap=budget), UnitStore())
+            ShelfConfig(eeprom_lifetime_cap=budget, failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),
             mode_on=lambda: self.mode, window=WindowController(window_cfg or WindowConfig()),
-            wall_clock=lambda: self.wall, failsafe_v=failsafe_v,
+            wall_clock=lambda: self.wall,
             on_override_reverted=self._reverted)
         self.driver.set_schedule(list(schedule))
         self.now = 0.0
@@ -196,7 +196,7 @@ def test_window_parks_and_releases_with_no_eeprom_writes_after_commissioning():
     assert all(u.parked for u in r.units)
     assert r.units[0].eeprom_default_v == pytest.approx(FAILSAFE_V)
     assert r.snap.total_current_a == pytest.approx(0.0, abs=0.2)
-    assert r.snap.eeprom_writes == 1              # the one fail-safe write
+    assert r.snap.lifetime_writes == 1              # the one fail-safe write
 
     r.wall = IN_WINDOW
     r.run(25.0)
@@ -209,7 +209,7 @@ def test_window_parks_and_releases_with_no_eeprom_writes_after_commissioning():
     assert r.driver.decision.park and r.shelf.units[r.units[0].serial].parked
     r.run(14.0)
     assert r.units[0].eeprom_default_v == pytest.approx(FAILSAFE_V)
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
     assert r.published[-1][3].reason == "schedule_closed"
 
 
@@ -217,32 +217,32 @@ def test_failsafe_voltage_is_passed_to_shelf_once():
     r = WindowRig(wall=NOON, failsafe_v=50.0)
     r.run(15.0)
     assert r.units[0].eeprom_default_v == pytest.approx(50.0)
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
 
 
 def test_no_failsafe_means_no_eeprom_write():
     r = WindowRig(wall=NOON, failsafe_v=None)
     r.run(15.0)
-    assert r.units[0].parked and r.snap.eeprom_writes == 0
+    assert r.units[0].parked and r.snap.lifetime_writes == 0
     assert r.units[0].eeprom_default_v == pytest.approx(53.5)    # simulator factory default
 
 
 def test_schedule_unavailable_parks_without_eeprom_write_and_override_beats_it():
     r = WindowRig(wall=IN_WINDOW)
     r.run(15.0)
-    writes = r.snap.eeprom_writes
+    writes = r.snap.lifetime_writes
     assert writes == 1 and not r.units[0].parked
     r.driver.set_schedule(None)                      # settings vanish / restart
     r.run(8.0)
     assert r.driver.decision.source == "schedule_unavailable" and r.units[0].parked
-    assert r.snap.eeprom_writes == writes
+    assert r.snap.lifetime_writes == writes
     r.driver.set_override(1)
     r.run(8.0)
     assert r.driver.decision.source == "dvcc" and not r.units[0].parked
     r.driver.set_override(0)
     r.driver.set_schedule([ScheduleSlot(7, 0, 86400)])
     r.run(8.0)
-    assert not r.units[0].parked and r.snap.eeprom_writes == writes
+    assert not r.units[0].parked and r.snap.lifetime_writes == writes
 
 
 def test_clock_invalid_parks_and_override_applies_with_no_special_default_handling():
@@ -257,7 +257,7 @@ def test_clock_invalid_parks_and_override_applies_with_no_special_default_handli
     r.driver.set_override(0)                                     # back to auto: parked again
     r.run(8.0)
     assert r.driver.decision.source == "clock_invalid" and r.units[0].parked
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
 
 
 def test_clock_invalid_does_not_hide_mode_off_or_no_schedule():
@@ -286,12 +286,11 @@ def test_override_reverted_notifies_once():
 def test_budget_exhausted_still_parks_and_surfaces_on_publisher():
     r = WindowRig(wall=NOON, budget=1)
     r.run(15.0)                                   # the one allowed write
-    assert r.snap.eeprom_writes == 1 and r.units[0].parked
-    r.shelf.set_default_voltage(50.0)             # e.g. a changed config: over budget
+    assert r.snap.lifetime_writes == 1 and r.units[0].parked
     r.run(12.0)
-    assert r.published[-1][1].eeprom_budget_exceeded
+    assert r.published[-1][1].write_blocked
     assert r.units[0].eeprom_default_v == pytest.approx(FAILSAFE_V)
-    assert r.snap.eeprom_writes == 1
+    assert r.snap.lifetime_writes == 1
     r.wall = IN_WINDOW
     r.run(25.0)
     assert not r.units[0].parked                  # open still releases

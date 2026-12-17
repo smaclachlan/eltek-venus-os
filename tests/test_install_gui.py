@@ -195,11 +195,11 @@ def test_shipped_gxa_and_json_target_generic_alternator():
         assert json.loads(z.read("gxapp.json"))["Version"] == "0.3.0"
 
 
-def test_qml_gates_on_process_name_and_has_verified_row():
+def test_qml_gates_on_process_name():
     over = open(os.path.join(SRC, "qml", "PageFlatpack2Overview.qml")).read()
     units = open(os.path.join(SRC, "qml", "PageFlatpack2Units.qml")).read()
     for text in (over, units):
         assert "/Mgmt/ProcessName" in text and '"dbus-eltek-flatpack2"' in text
-    assert "/Control/FailsafeVerified" in over and "unverified" in over
+    assert "/Control/EepromBudgetExceeded" in over
     assert "PluginAccessLevel.User" not in over and "PluginAccessLevel.Installer" in over
     assert "soc_target" not in over

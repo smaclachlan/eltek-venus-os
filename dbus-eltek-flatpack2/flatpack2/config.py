@@ -268,7 +268,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     try:
         shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v,
                             ovp_voltage_v=limits.ovp_voltage_v,
-                            max_unit_current_a=unit_a, default_voltage_v=failsafe.voltage_v,
+                            max_unit_current_a=unit_a, failsafe_v=failsafe.voltage_v,
                             readback=failsafe.readback,
                             **park_d, **timing_d)  # type: ignore[arg-type]
     except TypeError as exc:  # pragma: no cover - schema guards this

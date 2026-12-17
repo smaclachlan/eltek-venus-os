@@ -117,7 +117,6 @@ class Driver:
                  on_reopen: Optional[Callable[[], None]] = None,
                  window: Optional[WindowController] = None,
                  wall_clock: Callable[[], datetime] = datetime.now,
-                 failsafe_v: Optional[float] = None,
                  on_override_reverted: Optional[Callable[[], None]] = None,
                  executor: Executor = run_inline,
                  on_link_down: Optional[Callable[[], None]] = None) -> None:
@@ -131,11 +130,6 @@ class Driver:
         self.on_reopen = on_reopen
         self.window = window
         self.wall_clock = wall_clock
-        #: Comms-failure fail-safe (EEPROM default) voltage: a constant from
-        #: config, handed to the shelf once. None = the driver never writes it.
-        self.failsafe_v = failsafe_v
-        if failsafe_v is not None:
-            shelf.set_default_voltage(failsafe_v)
         self.on_override_reverted = on_override_reverted
         #: Called once when the link is lost, before any close/reopen: the entry
         #: script removes its I/O watch here.

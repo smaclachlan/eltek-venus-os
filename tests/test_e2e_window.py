@@ -30,11 +30,10 @@ class DayRig:
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
         self.policy = ControlPolicy(Limits())
-        self.shelf = ShelfManager(ShelfConfig(), UnitStore())
+        self.shelf = ShelfManager(ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
-            window=WindowController(WindowConfig()), wall_clock=lambda: self.wall,
-            failsafe_v=failsafe_v)
+            window=WindowController(WindowConfig()), wall_clock=lambda: self.wall)
         self.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
         self.now = 0.0
         self.wall = start
@@ -103,18 +102,18 @@ def test_daily_window_cycle_makes_no_eeprom_writes(rig):
     rig.run_until(START + timedelta(minutes=5))        # startup: closed, fail-safe written
     assert all(u.parked for u in rig.units)
     assert all(u.eeprom_default_v == pytest.approx(43.7) for u in rig.units)
-    base = rig.shelf.snapshot(rig.now).eeprom_writes
+    base = rig.shelf.snapshot(rig.now).lifetime_writes
     assert base == 1                                   # the commissioning write
 
     rig.run_until(datetime(2026, 12, 18, 3, 0))        # inside the window
     snap = rig.shelf.snapshot(rig.now)
     assert not any(u.parked for u in rig.units)
-    assert snap.total_current_a > 10.0 and snap.eeprom_writes == base
+    assert snap.total_current_a > 10.0 and snap.lifetime_writes == base
 
     rig.run_until(START + timedelta(days=3))           # three more full daily cycles
     snap = rig.shelf.snapshot(rig.now)
-    assert snap.eeprom_writes == base                  # ZERO writes across the window cycles
-    assert not snap.eeprom_budget_exceeded
+    assert snap.lifetime_writes == base                  # ZERO writes across the window cycles
+    assert not snap.write_blocked
     assert not rig.violations, rig.violations[:3]
     assert rig.charging_seen and max(rig.charging_seen) > 10.0
     assert all(u.parked for u in rig.units)
@@ -153,7 +152,7 @@ def test_schedule_unavailable_mid_window_parks_and_an_override_unparks_it():
     rig = DayRig(start=IN_WINDOW_START)
     rig.run_until(IN_WINDOW_START + timedelta(minutes=3))
     assert _charging(rig) and not any(u.parked for u in rig.units)
-    writes = rig.shelf.snapshot(rig.now).eeprom_writes
+    writes = rig.shelf.snapshot(rig.now).lifetime_writes
 
     rig.driver.set_schedule(None)                  # localsettings restarted / unreadable
     rig.run_until(rig.wall + timedelta(seconds=15))
@@ -172,7 +171,7 @@ def test_schedule_unavailable_mid_window_parks_and_an_override_unparks_it():
     rig.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
     rig.run_until(rig.wall + timedelta(seconds=20))     # schedule is back: open window
     assert _charging(rig) and rig.driver.decision.source == "dvcc"
-    assert rig.shelf.snapshot(rig.now).eeprom_writes == writes      # never an EEPROM write
+    assert rig.shelf.snapshot(rig.now).lifetime_writes == writes      # never an EEPROM write
     rig.pair.close()
 
 

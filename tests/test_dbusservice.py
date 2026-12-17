@@ -128,7 +128,7 @@ def test_window_paths_open_and_closed():
     t = datetime(2026, 12, 18, 1, 0)
     w = WindowState(True, "schedule_open", next_change=datetime(2026, 12, 18, 7, 0),
                     override_mode=1, override_expires=t)
-    p = build_paths(snap([uv(1)], eeprom_writes=5, eeprom_budget_exceeded=True), DVCC, CFG, 4, w)
+    p = build_paths(snap([uv(1)], lifetime_writes=5, write_blocked=True), DVCC, CFG, 4, w)
     assert p["/Control/WindowOpen"] == 1 and p["/Control/WindowReason"] == "schedule_open"
     assert p["/Control/NextChange"] == int(datetime(2026, 12, 18, 7, 0).timestamp())
     assert p["/Control/OverrideExpires"] == int(t.timestamp())
@@ -155,21 +155,6 @@ def test_product_id_is_the_generic_alternator_id():
     from flatpack2 import dbusservice
     assert dbusservice.PRODUCT_ID == 0xB091
     assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/ProductId"] == 0xB091
-
-
-def test_failsafe_verified_path_tristate():
-    def verified(*flags):
-        s = snap([uv(i + 1, failsafe_verified=f) for i, f in enumerate(flags)])
-        return build_paths(s, DVCC, CFG, 4)["/Control/FailsafeVerified"]
-    assert verified(True, True) == 1                    # all known units verified
-    assert verified(True, False) == 0                   # any mismatch
-    assert verified(False, None) == 0
-    assert verified(None, None) is None                 # unverified (no read-back yet)
-    assert verified(True, None) is None                 # partially verified is not verified
-    assert build_paths(empty_snapshot(), DVCC, CFG, 4)["/Control/FailsafeVerified"] is None
-    unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
-    s = snap([uv(1, failsafe_verified=True)])
-    assert build_paths(s, DVCC, unmanaged, 4)["/Control/FailsafeVerified"] is None
 
 
 def test_store_healthy_path():
@@ -431,13 +416,13 @@ assert svc._service["/Control/Override"] == 2
 assert svc._service["/Control/OverrideExpires"] == 5000
 assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
 assert svc._service["/ProductId"] == 0xB091
-assert svc._service["/Control/StoreHealthy"] == 1 and svc._service["/Control/FailsafeVerified"] is None
+assert svc._service["/Control/StoreHealthy"] == 1
 assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.7
 # The lifetime EEPROM write count is mirrored to localsettings, and only ever grows
 from dataclasses import replace
-svc.publish(replace(empty_snapshot(), eeprom_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
+svc.publish(replace(empty_snapshot(), lifetime_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
 assert mem["EepromLifetimeWrites"] == 7 and svc._service["/Control/EepromWrites"] == 3
-svc.publish(replace(empty_snapshot(), eeprom_writes=9, store_healthy=False),
+svc.publish(replace(empty_snapshot(), lifetime_writes=9, store_healthy=False),
             Decision(52.0, 0.0, "startup", 0), 2.5)
 assert mem["EepromLifetimeWrites"] == 9 and svc._service["/Control/StoreHealthy"] == 0
 # BmsPresent follows the policy's link state, not the (closed-window) decision

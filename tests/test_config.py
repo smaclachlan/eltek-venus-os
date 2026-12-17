@@ -22,7 +22,7 @@ def test_defaults_load_and_validate():
     assert cfg.can.interface == "" and cfg.can.bitrate == 125000
     assert cfg.can.configure_link is True and cfg.can.restart_ms == 100
     assert cfg.max_units == 4
-    assert cfg.shelf.default_voltage_v == 43.7     # fail-safe off
+    assert cfg.shelf.failsafe_v == 43.7     # fail-safe off
     assert cfg.limits == Limits()
     assert cfg.shelf.max_voltage_v == cfg.limits.max_voltage_v
     assert cfg.shelf.ovp_voltage_v == cfg.limits.ovp_voltage_v
@@ -57,7 +57,7 @@ def test_window_defaults():
     cfg = load_defaults()
     w = cfg.window
     assert w.no_schedule_policy == "off" and not hasattr(w, "respect_ess_soc_target")
-    assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_default_voltage_v")
+    assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_failsafe_v")
     assert cfg.shelf.park_voltage_v == 45.6
     assert cfg.shelf.eeprom_lifetime_cap == 100
     assert cfg.shelf.park_keepalive_s == 3.5 and cfg.shelf.release_repeats == 3
@@ -94,13 +94,13 @@ def test_override_merges(tmp_path):
 def test_failsafe_defaults():
     cfg = load_defaults()
     assert cfg.failsafe == config.FailsafeConfig("off", 52.0, False, True)
-    assert cfg.failsafe_voltage == 43.7 and cfg.shelf.default_voltage_v == 43.7
+    assert cfg.failsafe_voltage == 43.7 and cfg.shelf.failsafe_v == 43.7
 
 
 def test_failsafe_charge_mode(tmp_path):
     cfg = load_with(tmp_path, "[failsafe]\nmode = charge\ncharge_voltage = 52.5\n")
     assert cfg.failsafe.mode == "charge" and cfg.failsafe_voltage == 52.5
-    assert cfg.shelf.default_voltage_v == 52.5
+    assert cfg.shelf.failsafe_v == 52.5
 
 
 def test_failsafe_off_ignores_charge_voltage(tmp_path):
@@ -123,7 +123,7 @@ def test_failsafe_wins_over_legacy(tmp_path, caplog):
 
 def test_legacy_empty_default_voltage_never_writes(tmp_path, caplog):
     cfg = load_with(tmp_path, "[shelf]\ndefault_voltage =\n")
-    assert cfg.failsafe_voltage is None and cfg.shelf.default_voltage_v is None
+    assert cfg.failsafe_voltage is None and cfg.shelf.failsafe_v is None
     assert "deprecated" in caplog.text
 
 
@@ -148,7 +148,7 @@ def test_legacy_empty_default_voltage_never_writes(tmp_path, caplog):
     ("[timing]\nstale_s = 0\n", "stale_s"),
     ("[window]\nno_schedule_policy = maybe\n", "no_schedule_policy"),
     ("[window]\neeprom_swap = true\n", "unknown key"),
-    ("[window]\noff_default_voltage_v = 44\n", "unknown key"),
+    ("[window]\noff_failsafe_v = 44\n", "unknown key"),
     ("[shelf]\npark_voltage_v = 30\n", "park_voltage_v"),
     ("[shelf]\neeprom_lifetime_cap = 0\n", "eeprom_lifetime_cap"),
     ("[timing]\nrelease_repeats = 0\n", "release_repeats"),
