@@ -14,7 +14,8 @@ from typing import Dict, List, Optional
 
 from . import protocol
 from .control import Limits
-from .shelf import DEFAULT_STORE_PATH, LEGACY_STORE_PATH, ShelfConfig
+from .shelf import ShelfConfig
+from .store import DEFAULT_STORE_PATH
 from .window import WindowConfig
 
 log = logging.getLogger(__name__)
@@ -89,12 +90,6 @@ class Config:
     units_file: Optional[str]
     window: WindowConfig = WindowConfig()
     failsafe: FailsafeConfig = FailsafeConfig()
-
-    @property
-    def legacy_units_file(self) -> Optional[str]:
-        """Where earlier versions kept the store, to migrate from; only when
-        ``units_file`` is the (new) default location."""
-        return LEGACY_STORE_PATH if self.units_file == DEFAULT_STORE_PATH else None
 
     @property
     def failsafe_voltage(self) -> Optional[float]:

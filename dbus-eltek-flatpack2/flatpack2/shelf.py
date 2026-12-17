@@ -21,19 +21,15 @@ mode: frames are returned for the caller to send and committed optimistically,
 but EEPROM writes and read-backs are never produced, as nothing could confirm
 them. ``on_frame`` replies (logins) are still returned for the caller to send.
 """
-import errno
-import json
 import logging
 import math
-import os
-import shutil
 import statistics
-import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import protocol
 from .protocol import Frame
+from .store import UnitStore
 
 log = logging.getLogger(__name__)
 
@@ -107,10 +103,6 @@ class ShelfConfig:
     park_evidence_window_s: float = 1.0
 
 
-# --------------------------------------------------------------------------
-# ID store
-# --------------------------------------------------------------------------
-
 #: Tolerance when comparing an EEPROM default (stored or read back) with the
 #: desired one.
 DEFAULT_V_TOLERANCE = 0.05
@@ -122,319 +114,8 @@ CONFIRM_TIMEOUT_S = 15.0
 WRITE_RETRIES = 2
 #: Minimum seconds between "write blocked" log lines.
 BLOCKED_LOG_S = 3600.0
-#: Persisted file format version.
-STORE_VERSION = 5
-#: Default store path (outside the package directory, so a package update or
-#: reinstall never touches it). config.default.ini follows this constant.
-DEFAULT_STORE_PATH = "/data/conf/dbus-eltek-flatpack2/units.json"
-#: Where earlier versions kept the store (inside the package directory).
-#: Migrated automatically (see IdStore) and renamed ``units.json.migrated``.
-LEGACY_STORE_PATH = "/data/etc/dbus-eltek-flatpack2/units.json"
-MIGRATED_SUFFIX = ".migrated"
-BACKUP_SUFFIX = ".bak"
-_UNSET = object()
-#: Minimum spacing of write probes after a failed save.
+#: Minimum seconds between attempts to save a store that failed to save.
 SAVE_RETRY_S = 30.0
-
-
-def _valid_id(val: object) -> bool:
-    return (isinstance(val, int) and not isinstance(val, bool)
-            and protocol.UNIT_ID_MIN <= val <= protocol.UNIT_ID_MAX)
-
-
-def _valid_key(key: object) -> bool:
-    if not (isinstance(key, str) and len(key) == 12):
-        return False
-    try:
-        bytes.fromhex(key)
-    except ValueError:
-        return False
-    return True
-
-
-def _read_store_file(path: str) -> Tuple[str, Optional[dict]]:
-    """Read one store file. Returns ("ok", data), ("missing", None) or
-    ("corrupt", None) (unreadable, not JSON, or not a JSON object)."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except FileNotFoundError:
-        return "missing", None
-    except OSError as e:
-        if e.errno == errno.ENOTDIR:      # a parent is not a directory: nothing there
-            return "missing", None
-        log.error("IdStore: cannot read %s (%s)", path, e)
-        return "corrupt", None
-    except ValueError as e:
-        log.error("IdStore: cannot read %s (%s)", path, e)
-        return "corrupt", None
-    if not isinstance(raw, dict):
-        log.error("IdStore: %s is not a JSON object", path)
-        return "corrupt", None
-    return "ok", raw
-
-
-class IdStore:
-    """Per-serial persistent state, as JSON. ``path=None`` is in-memory.
-
-    File format (version 4)::
-
-        {"version": 4,
-         "units": {"<serial hex>": {"id": 3, "default_v": 52.0}},
-         "eeprom_lifetime_writes": 7}
-
-    ``id`` may be absent (null) on a record that lost its ID to another serial
-    but keeps its ``default_v`` (an ID collision moves the ID only).
-    ``default_v`` is the EEPROM default last sent to, or read back from, that
-    serial (EEPROM is non-volatile, so the unit still holds it);
-    ``eeprom_lifetime_writes`` counts every write ever recorded (the lifetime
-    cap). Older files load too: the timestamps of versions 2-4 are ignored
-    (their count still seeds the lifetime counter) and the old format
-    ``{serial_hex: id}`` is accepted. The file is only rewritten when
-    something changes.
-
-    Durability and health (ARCHITECTURE 9):
-
-    * Every save first copies the current *valid* main file to ``<path>.bak``
-      (a corrupt main file never overwrites a good backup), then replaces the
-      main file atomically.
-    * Load order: main file, else ``.bak``, else (neither file exists) a
-      genuinely fresh, healthy store. If a file exists but is unreadable or
-      corrupt (and no good one can be loaded), ``loaded_ok`` is False.
-    * ``last_save_ok`` is False after a failed save, True again after a
-      successful one. ``healthy`` = ``loaded_ok and last_save_ok``. The shelf
-      never writes EEPROM while the store is unhealthy.
-    """
-
-    def __init__(self, path: Optional[str] = None, legacy_path: Any = _UNSET) -> None:
-        self.path = path
-        if legacy_path is _UNSET:
-            legacy_path = LEGACY_STORE_PATH if path == DEFAULT_STORE_PATH else None
-        self.legacy_path = legacy_path  # type: Optional[str]
-        self.migrated = False
-        self._units = {}  # type: Dict[str, Dict[str, Any]]
-        self._lifetime = 0
-        self.loaded_ok = True
-        self.last_save_ok = True
-        self.loaded_from = None  # type: Optional[str]   # "main" | "backup" | None
-        self._saved_once = False
-        self._probe_at = None  # type: Optional[float]
-        if path:
-            self._load()
-
-    @classmethod
-    def in_memory(cls) -> "IdStore":
-        return cls(None)
-
-    @property
-    def healthy(self) -> bool:
-        return self.loaded_ok and self.last_save_ok
-
-    def _load(self) -> None:
-        path = self.path  # type: str  # type: ignore[assignment]
-        main_status, raw = _read_store_file(path)
-        if main_status == "ok":
-            self.loaded_from = "main"
-        else:
-            bak_status, raw = _read_store_file(path + BACKUP_SUFFIX)
-            if bak_status == "ok":
-                self.loaded_from = "backup"
-                log.warning("IdStore: %s was %s; loaded %s%s",
-                            path, main_status, path, BACKUP_SUFFIX)
-            else:
-                raw = None
-                if main_status == "missing" and bak_status == "missing":
-                    self._load_legacy()
-                    return          # fresh (or migrated) store
-                self.loaded_ok = False
-                log.error("IdStore: %s and its backup are unusable; "
-                          "EEPROM writes are blocked until the store can be saved again",
-                          path)
-                return
-        self._ingest(raw)  # type: ignore[arg-type]
-
-    def _load_legacy(self) -> None:
-        """Neither the new file nor its backup exists: take over the legacy
-        store (keeps the lifetime write count and per-unit ``default_v``
-        records), save it to the new path, then rename the legacy file to
-        ``.migrated`` (never deleted). A corrupt legacy file is unhealthy."""
-        legacy = self.legacy_path
-        if not legacy or legacy == self.path:
-            return
-        status, raw = _read_store_file(legacy)
-        if status == "missing":
-            return
-        if status != "ok":
-            self.loaded_ok = False
-            log.error("IdStore: legacy store %s is corrupt; EEPROM writes are blocked",
-                      legacy)
-            return
-        self._ingest(raw)  # type: ignore[arg-type]
-        self.loaded_from = "legacy"
-        self._save()
-        if self.last_save_ok:
-            try:
-                os.replace(legacy, legacy + MIGRATED_SUFFIX)
-                self.migrated = True
-                log.info("IdStore: migrated %s to %s", legacy, self.path)
-            except OSError as e:
-                log.warning("IdStore: migrated store but cannot rename %s: %s", legacy, e)
-
-    def _ingest(self, raw: dict) -> None:
-        if isinstance(raw.get("units"), dict):
-            units = raw["units"]
-            times = raw.get("eeprom_write_times")       # versions 2-4: count only
-            n = len(times) if isinstance(times, list) else 0
-            count = raw.get("eeprom_lifetime_writes")
-            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
-                n = max(n, count)
-            self._lifetime = n
-        else:
-            # Old format: {serial_hex: id}
-            units = {k: {"id": v} for k, v in raw.items()}
-        used = set()  # type: Set[int]
-        for key, ent in units.items():
-            if not (_valid_key(key) and isinstance(ent, dict)):
-                continue
-            rec = {}  # type: Dict[str, Any]
-            if _valid_id(ent.get("id")) and ent["id"] not in used:
-                rec["id"] = ent["id"]
-                used.add(ent["id"])
-            if _num(ent.get("default_v")):
-                rec["default_v"] = float(ent["default_v"])
-            if rec:
-                self._units[key.lower()] = rec
-
-    def get(self, serial: bytes) -> Optional[int]:
-        rec = self._units.get(serial.hex())
-        return rec.get("id") if rec else None
-
-    def items(self) -> Dict[str, int]:
-        return {k: r["id"] for k, r in self._units.items() if "id" in r}
-
-    def set(self, serial: bytes, unit_id: int) -> None:
-        """Assign ``unit_id`` to ``serial``. If another serial held that ID it
-        loses the ID only: its ``default_v`` record is kept."""
-        key = serial.hex()
-        changed = False
-        for other in [k for k, r in self._units.items()
-                      if r.get("id") == unit_id and k != key]:
-            rec = self._units[other]
-            del rec["id"]
-            if "default_v" not in rec:
-                del self._units[other]
-            changed = True
-        rec = self._units.get(key)
-        if rec is None:
-            self._units[key] = {"id": unit_id}
-            changed = True
-        elif rec.get("id") != unit_id:
-            rec["id"] = unit_id
-            changed = True
-        if changed:
-            self._save()
-
-    def get_default(self, serial: bytes) -> Optional[float]:
-        rec = self._units.get(serial.hex())
-        return rec.get("default_v") if rec else None
-
-    @property
-    def lifetime_writes(self) -> int:
-        """EEPROM writes ever recorded in this store (driver and CLI)."""
-        return self._lifetime
-
-    def record_default(self, serials: List[bytes], voltage_v: float,
-                       wrote: bool = True) -> None:
-        """Persist the EEPROM default now held by ``serials`` (one atomic save).
-        ``wrote`` counts it as one EEPROM write; False records a value that was
-        only read back."""
-        for serial in serials:
-            rec = self._units.get(serial.hex())
-            if rec is not None:
-                rec["default_v"] = float(voltage_v)
-        if wrote:
-            self._lifetime += 1
-        self._save()
-
-    def ensure_saved(self, now: Optional[float] = None) -> bool:
-        """Make sure a save has succeeded in this process (a write probe of
-        the directory) and return ``healthy``. Called before an EEPROM write
-        so an unwritable store can never lose the record of it. After a
-        failure the probe is retried at most every ``SAVE_RETRY_S`` (``now``
-        is any monotonic clock)."""
-        if self.path and (not self._saved_once or not self.last_save_ok):
-            if (now is None or self._probe_at is None
-                    or now - self._probe_at >= SAVE_RETRY_S):
-                self._probe_at = now
-                self._save()
-        return self.healthy
-
-    def _data(self) -> Dict[str, Any]:
-        return {"version": STORE_VERSION, "units": self._units,
-                "eeprom_lifetime_writes": self._lifetime}
-
-    def _save(self) -> None:
-        if not self.path:
-            return
-        self._saved_once = True
-        ok = self._write_backup()
-        ok = self._write_main() and ok
-        if ok != self.last_save_ok:
-            if ok:
-                log.info("IdStore: %s is writable again", self.path)
-        self.last_save_ok = ok
-
-    def _write_atomic(self, path: str, payload: str) -> bool:
-        tmp = None
-        try:
-            d = os.path.dirname(path) or "."
-            os.makedirs(d, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=d, prefix=".units-", suffix=".tmp")
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, path)
-            tmp = None
-            return True
-        except OSError as e:
-            log.error("IdStore: cannot write %s: %s", path, e)
-            return False
-        finally:
-            if tmp is not None:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-
-    def _write_backup(self) -> bool:
-        """Copy the current main file to ``.bak`` if (and only if) it is a
-        valid store. A missing main file is fine (first save); a corrupt one
-        keeps whatever backup exists."""
-        assert self.path
-        try:
-            with open(self.path, encoding="utf-8") as f:
-                text = f.read()
-            if not isinstance(json.loads(text), dict):
-                return True
-        except FileNotFoundError:
-            return True
-        except (OSError, ValueError):
-            # Corrupt/unreadable main: keep the old backup; keep the evidence.
-            try:
-                shutil.copyfile(self.path, self.path + ".corrupt")
-            except OSError:
-                pass
-            return True
-        return self._write_atomic(self.path + BACKUP_SUFFIX, text)
-
-    def _write_main(self) -> bool:
-        assert self.path
-        return self._write_atomic(self.path, json.dumps(self._data(), sort_keys=True))
-
-
-def _num(x: object) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
 
 
 # --------------------------------------------------------------------------
@@ -537,7 +218,6 @@ class ShelfSnapshot:
     eeprom_budget_exceeded: bool = False  # a wanted write is skipped (lifetime cap
     #                                       reached or unhealthy store)
     store_healthy: bool = True           # unit store loaded cleanly and last save OK
-    store_lifetime_writes: int = 0       # the store's own lifetime write count
 
 
 # --------------------------------------------------------------------------
@@ -549,10 +229,9 @@ def _finite(x: object) -> bool:
 
 
 class ShelfManager:
-    def __init__(self, cfg: ShelfConfig, id_store: IdStore,
-                 initial_eeprom_writes: int = 0) -> None:
+    def __init__(self, cfg: ShelfConfig, store: UnitStore) -> None:
         self.cfg = cfg
-        self.id_store = id_store
+        self.store = store
         self._units = {}  # type: Dict[bytes, Unit]
         self._by_id = {}  # type: Dict[int, bytes]
         self._assembler = protocol.IdentityAssembler()
@@ -569,10 +248,8 @@ class ShelfManager:
         self._id_heard = {}  # type: Dict[int, float]
         self._default_invalid_warned = False
         self._desired_default_v = cfg.default_voltage_v  # type: Optional[float]
-        # Externally supplied lifetime count (localsettings); the effective
-        # count is max(store, external). Each write bumps both.
-        self._external_lifetime = max(0, int(initial_eeprom_writes))
         self._blocked_logged_at = None  # type: Optional[float]
+        self._save_try_at = None  # type: Optional[float]
         self._parked_cmd = False
 
     # -- public API --------------------------------------------------------
@@ -627,20 +304,6 @@ class ShelfManager:
                 u.park_sent_at = None
                 u.release_left = max(1, self.cfg.release_repeats)
                 u.release_sent_at = None
-
-    def set_external_lifetime_writes(self, count: int) -> None:
-        """Supply the lifetime EEPROM write count kept outside the unit store
-        (the D-Bus layer mirrors it in localsettings). The effective count is
-        the max of this and the store's own, so deleting or corrupting either
-        copy never resets the wear history."""
-        try:
-            n = int(count)
-        except (TypeError, ValueError):
-            return
-        self._external_lifetime = max(self._external_lifetime, n, 0)
-
-    def _lifetime_count(self) -> int:
-        return max(self.id_store.lifetime_writes, self._external_lifetime)
 
     def set_default_voltage(self, voltage_v: Optional[float]) -> None:
         """Set the desired EEPROM default (None: never write). A change starts
@@ -788,10 +451,9 @@ class ShelfManager:
             max_exhaust_c=max(exhausts) if exhausts else None,
             worst_state=worst, warning_bits=wbits, alarm_bits=abits,
             total_capability_a=sum(caps) if caps else None,
-            eeprom_writes=self._lifetime_count(),
-            eeprom_budget_exceeded=(not self.id_store.healthy) or self._write_blocked(),
-            store_healthy=self.id_store.healthy,
-            store_lifetime_writes=self.id_store.lifetime_writes)
+            eeprom_writes=self.store.lifetime_writes,
+            eeprom_budget_exceeded=(not self.store.healthy) or self._write_blocked(),
+            store_healthy=self.store.healthy)
 
     # -- phase 2 -------------------------------------------------------------
 
@@ -859,10 +521,10 @@ class ShelfManager:
         unit = self._units.get(serial)
         if unit is not None and unit.unit_id is not None and unit.unit_id not in taken:
             return unit.unit_id
-        stored = self.id_store.get(serial)
+        stored = self.store.get(serial)
         if stored is not None and stored not in taken:
             return stored
-        others = {v for k, v in self.id_store.items().items() if k != serial.hex()}
+        others = {v for k, v in self.store.items().items() if k != serial.hex()}
         rng = range(protocol.UNIT_ID_MIN, protocol.UNIT_ID_MAX + 1)
         for i in rng:
             if i not in taken and i not in others and not self._addr_recent(i, now):
@@ -902,7 +564,7 @@ class ShelfManager:
             unit.unit_id = chosen
             self._by_id[chosen] = serial
         # Reusing an ID: the previous holder (persisted only) loses it.
-        self.id_store.set(serial, chosen)
+        self.store.set(serial, chosen)
         unit.last_seen_at = now
         # A hello means the unit is not logged in: a new session. A login
         # request (also the reply to an enumeration prompt) starts a new
@@ -1090,7 +752,7 @@ class ShelfManager:
         return ok
 
     def _lifetime_capped(self) -> bool:
-        return self._lifetime_count() >= self.cfg.eeprom_lifetime_cap
+        return self.store.lifetime_writes >= self.cfg.eeprom_lifetime_cap
 
     def _write_blocked(self) -> bool:
         """A unit needs a write but the lifetime cap is reached."""
@@ -1113,7 +775,7 @@ class ShelfManager:
 
     def _failsafe_next(self, u: Unit, v: float) -> None:
         """No (usable) read-back answer: the store's per-serial record decides."""
-        if self._matches(self.id_store.get_default(u.serial), v):
+        if self._matches(self.store.get_failsafe(u.serial), v):
             u.fs = "done"
         else:
             u.fs = "write"
@@ -1153,7 +815,7 @@ class ShelfManager:
         if (not targets or any(u.fs == "reading" for u in logged)
                 or not all(self._settled(u, now) for u in logged)):
             return None
-        if not self.id_store.ensure_saved(now):
+        if not self._store_ready(now):
             self._log_blocked(now, "the unit store is unhealthy (unreadable at start "
                                    "or not saving)")
             return None
@@ -1163,8 +825,7 @@ class ShelfManager:
             return None
 
         def commit_write() -> None:
-            self._external_lifetime += 1
-            self.id_store.record_default([u.serial for u in targets], v)
+            self.store.record_failsafe([u.serial for u in targets], v)
             for u in targets:
                 u.fs_writes += 1
                 u.failsafe_verified = None
@@ -1173,6 +834,16 @@ class ShelfManager:
                 else:
                     u.fs = "done"
         return protocol.write_default_voltage(v), commit_write
+
+    def _store_ready(self, now: float) -> bool:
+        """The store is healthy; if a save failed, retry it now and then."""
+        if (not self.store.healthy and self._save_try_at is not None
+                and now - self._save_try_at < SAVE_RETRY_S):
+            return False
+        if not self.store.healthy:
+            self._save_try_at = now
+            self.store.save()
+        return self.store.healthy
 
     def _log_blocked(self, now: float, msg: str) -> None:
         if (self._blocked_logged_at is None
@@ -1187,7 +858,7 @@ class ShelfManager:
         unit.fs_can_read = True
         if self._matches(msg.voltage_v, v):
             if not unit.fs_confirm:
-                self.id_store.record_default([unit.serial], v, wrote=False)
+                self.store.record_failsafe([unit.serial], v, wrote=False)
             unit.fs, unit.failsafe_verified = "done", True
         elif unit.fs_confirm and unit.fs_writes > WRITE_RETRIES:
             unit.fs, unit.failsafe_verified = "done", False

@@ -6,8 +6,9 @@ to shelf.set_output.
 """
 import pytest
 from flatpack2.control import ControlPolicy, Limits
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
 
 DT = 0.01        # simulation step
@@ -21,7 +22,7 @@ class Rig:
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
         self.shelf = ShelfManager(ShelfConfig(default_voltage_v=default_voltage_v),
-                                  IdStore.in_memory())
+                                  UnitStore())
         self.policy = ControlPolicy(limits or Limits())
         self.now = 0.0
         self.driver_running = True

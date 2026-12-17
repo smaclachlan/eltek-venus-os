@@ -214,15 +214,11 @@ def test_inline_semicolon_and_hash_comments_accepted(tmp_path):
 
 # ---------------------------------------------------------------- review findings (ARCHITECTURE 9)
 
-def test_units_file_defaults_to_the_shelf_store_path_and_migrates_legacy(tmp_path):
-    from flatpack2 import shelf
-    cfg = load_defaults()
-    assert cfg.units_file == shelf.DEFAULT_STORE_PATH
-    assert cfg.legacy_units_file == shelf.LEGACY_STORE_PATH
+def test_units_file_defaults_to_the_store_path(tmp_path):
+    from flatpack2 import store
+    assert load_defaults().units_file == store.DEFAULT_STORE_PATH
     custom = load_with(tmp_path, "[shelf]\nunits_file = /tmp/x/units.json\n")
-    assert custom.units_file == "/tmp/x/units.json" and custom.legacy_units_file is None
-    old = load_with(tmp_path, f"[shelf]\nunits_file = {shelf.LEGACY_STORE_PATH}\n")
-    assert old.legacy_units_file is None          # already the old place: nothing to migrate
+    assert custom.units_file == "/tmp/x/units.json"
 
 
 def test_readback_option_and_deprecated_alias(tmp_path, caplog):

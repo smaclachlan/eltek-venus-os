@@ -3,8 +3,9 @@ from datetime import datetime, timedelta
 import pytest
 from flatpack2.control import ControlPolicy, Limits
 from flatpack2.driver import Driver, LinkSupervisor
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair, TransportError
 from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
 
@@ -36,7 +37,7 @@ class Rig:
         self.reopened = 0
         self.driver = Driver(
             self.pair.driver, ShelfManager(ShelfConfig(default_voltage_v=52.0),
-                                           IdStore.in_memory()),
+                                           UnitStore()),
             self.policy, lambda s, d, n, w: self.published.append((n, s, d)),
             supervisor=supervisor, on_reopen=self._reopened)
         self.now = 0.0
@@ -158,7 +159,7 @@ class WindowRig:
         self.mode = True
         self.policy = ControlPolicy(Limits())
         self.shelf = ShelfManager(
-            ShelfConfig(eeprom_lifetime_cap=budget), IdStore.in_memory())
+            ShelfConfig(eeprom_lifetime_cap=budget), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),

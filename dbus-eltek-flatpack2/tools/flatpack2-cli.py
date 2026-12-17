@@ -459,11 +459,11 @@ def record_store_write(units_file: str, serials: List[bytes], volts: float,
 
     Without this the driver would keep believing the previous value and not
     correct a unit the CLI changed."""
-    from flatpack2.shelf import IdStore
+    from flatpack2.store import UnitStore
     try:
-        store = IdStore(units_file)
+        store = UnitStore(units_file)
         known = [s for s in serials if store.get(s) is not None]
-        store.record_default(known, volts, wrote)
+        store.record_failsafe(known, volts, wrote)
         print(f"Recorded in {units_file} for {len(known)} known unit(s).")
     except Exception as exc:  # noqa: BLE001 - never fail the write over bookkeeping
         print(f"warning: could not update {units_file}: {exc}", file=sys.stderr)

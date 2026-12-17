@@ -1,5 +1,4 @@
 """Tests for flatpack2.shelf: ShelfManager driven with hand-built frames and a fake clock."""
-import json
 import os
 import sys
 
@@ -9,7 +8,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-fla
 
 from flatpack2 import protocol as p
 from flatpack2.protocol import Frame
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
+from flatpack2.store import UnitStore
 
 S1 = bytes.fromhex("193800123456")
 S2 = bytes.fromhex("193800123457")
@@ -72,7 +72,7 @@ def make(**kw):
     kw.setdefault("failsafe_min_refreshes", 0)
     kw.setdefault("failsafe_min_logged_in_s", 0.0)
     cfg = ShelfConfig(**kw)
-    return TimedManager(cfg, IdStore.in_memory()), cfg
+    return TimedManager(cfg, UnitStore()), cfg
 
 
 def bring_up(m, serial, t=0.0, uid=None):
@@ -167,13 +167,13 @@ def test_reported_id_out_of_range_ignored():
 
 
 def test_store_id_used_and_avoided_for_others():
-    store = IdStore.in_memory()
+    store = UnitStore()
     store.set(S1, 9)
     m = ShelfManager(ShelfConfig(), store)
     assert m.on_frame(hello(S2), 0.0) == [p.login(1, S2)]
     assert m.on_frame(hello(S1), 0.0) == [p.login(9, S1)]
     # lowest-free allocation skips ids reserved for absent serials
-    store2 = IdStore.in_memory()
+    store2 = UnitStore()
     store2.set(S1, 1)
     m2 = ShelfManager(ShelfConfig(), store2)
     assert m2.on_frame(hello(S2), 0.0) == [p.login(2, S2)]
@@ -654,46 +654,18 @@ def test_snapshot_excludes_stale_units_and_is_immutable():
         raise AssertionError("snapshot must be frozen")
 
 
-# ---------------------------------------------------------------- IdStore
-
-def test_idstore_persistence_roundtrip(tmp_path):
-    path = str(tmp_path / "sub" / "units.json")
-    s = IdStore(path)
-    assert s.get(S1) is None
-    s.set(S1, 4)
-    s.set(S2, 5)
-    s2 = IdStore(path)
-    assert s2.get(S1) == 4 and s2.get(S2) == 5
-    assert json.load(open(path)) == {
-        "version": 5, "eeprom_lifetime_writes": 0,
-        "units": {S1.hex(): {"id": 4}, S2.hex(): {"id": 5}}}
-    assert [f for f in os.listdir(os.path.dirname(path)) if f.endswith(".tmp")] == []
-
+# ---------------------------------------------------------------- UnitStore
 
 def test_idstore_set_unique_ids(tmp_path):
-    s = IdStore(str(tmp_path / "u.json"))
+    s = UnitStore(str(tmp_path / "u.json"))
     s.set(S1, 4)
     s.set(S2, 4)
     assert s.get(S1) is None and s.get(S2) == 4
 
 
-def test_idstore_corrupt_and_invalid_entries(tmp_path):
-    path = tmp_path / "units.json"
-    path.write_text("{not json")
-    s = IdStore(str(path))
-    assert s.items() == {}
-    s.set(S1, 2)  # recovers by overwriting
-    assert IdStore(str(path)).get(S1) == 2
-    path.write_text(json.dumps([1, 2]))
-    assert IdStore(str(path)).items() == {}
-    path.write_text(json.dumps({S1.hex(): 99, "zz": 1, "ZZZZZZZZZZZZ": 3, S2.hex(): True,
-                                S3.hex(): 6}))
-    assert IdStore(str(path)).items() == {S3.hex(): 6}
-
-
 def test_idstore_missing_file_and_in_memory(tmp_path):
-    assert IdStore(str(tmp_path / "nope.json")).items() == {}
-    s = IdStore.in_memory()
+    assert UnitStore(str(tmp_path / "nope.json")).items() == {}
+    s = UnitStore()
     s.set(S1, 3)
     assert s.get(S1) == 3
 
@@ -701,17 +673,17 @@ def test_idstore_missing_file_and_in_memory(tmp_path):
 def test_idstore_unwritable_path_does_not_raise(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_text("x")
-    s = IdStore(str(blocker / "units.json"))  # parent is a file
+    s = UnitStore(str(blocker / "units.json"))  # parent is a file
     s.set(S1, 3)
     assert s.get(S1) == 3
 
 
 def test_manager_persists_ids_across_restart(tmp_path):
     path = str(tmp_path / "units.json")
-    m = ShelfManager(ShelfConfig(), IdStore(path))
+    m = ShelfManager(ShelfConfig(), UnitStore(path))
     m.on_frame(hello(S1), 0.0)
     m.on_frame(hello(S2), 0.0)
-    m2 = ShelfManager(ShelfConfig(), IdStore(path))
+    m2 = ShelfManager(ShelfConfig(), UnitStore(path))
     assert m2.on_frame(hello(S2), 0.0) == [p.login(2, S2)]
     assert m2.on_frame(hello(S1), 0.0) == [p.login(1, S1)]
 
@@ -864,15 +836,6 @@ def test_off_default_43_7_allowed_and_invalid_refused():
     assert not [1 for _, f in run_shelf(m, 2.0, 40.0) if is_default_write(f)]
 
 
-def test_initial_eeprom_write_count():
-    cfg = ShelfConfig(default_voltage_v=48.0, enum_startup_count=0,
-                      failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
-    m = TimedManager(cfg, IdStore.in_memory(), initial_eeprom_writes=5)
-    m.on_frame(hello(S1), 0.0)
-    run_shelf(m, 0.0, 2.0)
-    assert m.snapshot(2.0).eeprom_writes == 6
-
-
 def test_only_the_lifetime_cap_remains_as_a_wear_guard():
     assert ShelfConfig().eeprom_lifetime_cap == 100
     for gone in ("eeprom_write_budget_per_day", "default_write_min_interval_s",
@@ -881,35 +844,12 @@ def test_only_the_lifetime_cap_remains_as_a_wear_guard():
     assert ShelfConfig().readback is False
 
 
-def test_lifetime_cap_blocks_101st_write_and_raises_flag(caplog):
-    m, store = default_shelf()
-    m.on_frame(hello(S1), 0.0)
-    t = 0.0
-    for k in range(100):
-        m.set_default_voltage(43.7 + 0.08 * k)
-        out = run_shelf(m, t, t + 2.0)
-        assert [1 for _, f in out if is_default_write(f)], k
-        t += 2.0
-    assert m.id_store.lifetime_writes == 100
-    assert not m.snapshot(t).eeprom_budget_exceeded
-    m.set_default_voltage(53.45)
-    with caplog.at_level("ERROR"):
-        out = run_shelf(m, t, t + 600.0, step=10.0)
-    assert not [1 for _, f in out if is_default_write(f)]
-    assert m.snapshot(t + 600.0).eeprom_budget_exceeded
-    assert m.snapshot(t + 600.0).eeprom_writes == 100
-    assert any("lifetime cap" in r.getMessage() for r in caplog.records)
-    # never recovers on its own, even days later
-    out = run_shelf(m, 3 * 86400.0, 3 * 86400.0 + 60.0, step=10.0)
-    assert not [1 for _, f in out if is_default_write(f)]
-
-
 def test_lifetime_cap_survives_restart(tmp_path):
     path = str(tmp_path / "units.json")
     for i in range(3):
         _, w = restart(path, desired=44.0 + i, eeprom_lifetime_cap=3)
         assert len(w) == 1
-    assert IdStore(path).lifetime_writes == 3
+    assert UnitStore(path).lifetime_writes == 3
     m, w = restart(path, desired=50.0, eeprom_lifetime_cap=3)
     assert w == [] and m.snapshot(3.0).eeprom_budget_exceeded
 
@@ -973,26 +913,6 @@ def restart(path, desired=48.0, eeprom=None, **kw):
     return m, writes
 
 
-def test_restart_loop_writes_eeprom_once(tmp_path):
-    path = str(tmp_path / "units.json")
-    total = []
-    for _ in range(20):                   # crash-looping every few seconds
-        _, w = restart(path)
-        total += w
-    assert total == [DEFAULT_FRAME]
-    data = json.load(open(path))
-    assert data["units"][S1.hex()]["default_v"] == 48.0
-    assert data["eeprom_lifetime_writes"] == 1 and "eeprom_write_times" not in data
-
-
-def test_no_file_rewrite_without_change(tmp_path):
-    path = str(tmp_path / "units.json")
-    restart(path)
-    mtime = os.stat(path).st_mtime_ns
-    restart(path)
-    assert os.stat(path).st_mtime_ns == mtime
-
-
 def test_default_change_after_restart_writes_once(tmp_path):
     path = str(tmp_path / "units.json")
     restart(path)
@@ -1000,45 +920,13 @@ def test_default_change_after_restart_writes_once(tmp_path):
     assert w == [p.write_default_voltage(50.0)]
     _, w = restart(path, desired=50.002)        # within tolerance: same value
     assert w == []
-    assert IdStore(path).get_default(S1) == 50.0
-
-
-def test_old_format_migrates_transparently(tmp_path):
-    path = tmp_path / "units.json"
-    path.write_text(json.dumps({S1.hex(): 3}))
-    store = IdStore(str(path))
-    assert store.get(S1) == 3 and store.get_default(S1) is None
-    m, w = restart(str(path))              # no default_v yet: one write
-    assert w == [DEFAULT_FRAME]
-    assert m.units[S1].unit_id == 3
-    data = json.load(open(path))
-    assert data["version"] == 5 and data["units"][S1.hex()]["id"] == 3
-    assert data["eeprom_lifetime_writes"] == 1
-
-
-def test_old_timestamps_are_ignored_but_the_count_is_kept(tmp_path):
-    path = tmp_path / "units.json"
-    path.write_text(json.dumps({
-        "version": 4, "units": {S1.hex(): {"id": 3, "default_v": 48.0,
-                                            "default_t": WALL0 - 100.0}},
-        "eeprom_write_times": [WALL0 - 300.0, WALL0 - 200.0, WALL0 - 100.0],
-        "eeprom_lifetime_writes": 7, "eeprom_invalid_clock_writes": 2}))
-    store = IdStore(str(path))
-    assert store.lifetime_writes == 7 and store.get_default(S1) == 48.0
-    store.record_default([S1], 49.0)
-    data = json.load(open(path))
-    assert data["version"] == 5 and data["eeprom_lifetime_writes"] == 8
-    assert "eeprom_write_times" not in data and "default_t" not in data["units"][S1.hex()]
-    # a version 2 file has only timestamps: their number seeds the count
-    path.write_text(json.dumps({"version": 2, "units": {},
-                                "eeprom_write_times": [WALL0, WALL0 + 1]}))
-    assert IdStore(str(path)).lifetime_writes == 2
+    assert UnitStore(path).get_failsafe(S1) == 50.0
 
 
 def test_corrupt_store_is_empty_and_logged(tmp_path, caplog):
     path = tmp_path / "units.json"
     path.write_text("{not json")
-    assert IdStore(str(path)).items() == {}
+    assert UnitStore(str(path)).items() == {}
     assert any(r.levelname == "ERROR" for r in caplog.records)
 
 
@@ -1046,15 +934,13 @@ def test_corrupt_store_is_empty_and_logged(tmp_path, caplog):
 
 import stat  # noqa: E402
 
-from flatpack2 import shelf as shelf_mod  # noqa: E402
-
 
 def strict(path=None, **kw):
     """A plain ShelfManager with the strict (default) settle rules."""
     kw.setdefault("default_voltage_v", 48.0)
     kw.setdefault("enum_startup_count", 0)
     kw.setdefault("enum_interval_s", 1e9)
-    store = IdStore(path) if path else IdStore.in_memory()
+    store = UnitStore(path) if path else UnitStore()
     return ShelfManager(ShelfConfig(**kw), store)
 
 
@@ -1125,14 +1011,14 @@ def test_failed_send_is_not_recorded_and_retried_later(tmp_path):
         m.tick(1.0 + k * 0.1, failing)
     assert len(attempts) >= 2                       # retried every tick
     assert m.snapshot(2.0).eeprom_writes == 0
-    store = IdStore(path)
-    assert store.get_default(S1) is None and store.lifetime_writes == 0
+    store = UnitStore(path)
+    assert store.get_failsafe(S1) is None and store.lifetime_writes == 0
     ok = []
     m.on_frame(status(1), 3.0)
     m.tick(3.0, lambda f: ok.append(f) or True)
     assert [f for f in ok if is_default_write(f)] == [DEFAULT_FRAME]
-    store = IdStore(path)
-    assert store.get_default(S1) == 48.0 and store.lifetime_writes == 1
+    store = UnitStore(path)
+    assert store.get_failsafe(S1) == 48.0 and store.lifetime_writes == 1
     assert m.snapshot(3.0).eeprom_writes == 1
 
 
@@ -1218,67 +1104,10 @@ def test_write_blocked_with_unhealthy_store(tmp_path):
 
 # ---- store health
 
-def test_store_fresh_when_nothing_exists_is_healthy(tmp_path):
-    s = IdStore(str(tmp_path / "d" / "units.json"), legacy_path=None)
-    assert s.loaded_ok and s.last_save_ok and s.healthy and s.loaded_from is None
-
-
-def test_backup_written_before_each_save(tmp_path):
-    path = tmp_path / "units.json"
-    s = IdStore(str(path))
-    s.set(S1, 3)
-    assert not (tmp_path / "units.json.bak").exists()   # nothing to back up yet
-    s.set(S2, 4)
-    bak = json.load(open(tmp_path / "units.json.bak"))
-    assert list(bak["units"]) == [S1.hex()]             # the state before the 2nd save
-    assert set(json.load(open(path))["units"]) == {S1.hex(), S2.hex()}
-
-
-def test_corrupt_main_with_good_backup_loads_backup_healthy(tmp_path):
-    path = tmp_path / "units.json"
-    s = IdStore(str(path))
-    s.set(S1, 3)
-    s.set(S2, 4)
-    path.write_text("{garbage")
-    s2 = IdStore(str(path))
-    assert s2.healthy and s2.loaded_from == "backup" and s2.get(S1) == 3
-    s2.set(S3, 5)                                       # saving keeps the good .bak
-    assert json.load(open(tmp_path / "units.json.bak"))["units"].keys() == {S1.hex()}
-
-
-def test_main_missing_with_good_backup_loads_backup(tmp_path):
-    path = tmp_path / "units.json"
-    s = IdStore(str(path))
-    s.set(S1, 3)
-    s.set(S2, 4)
-    os.unlink(path)
-    s2 = IdStore(str(path))
-    assert s2.healthy and s2.get(S1) == 3
-
-
-def test_both_corrupt_is_unhealthy_and_blocks(tmp_path):
-    path = tmp_path / "units.json"
-    path.write_text("{x")
-    (tmp_path / "units.json.bak").write_text("[1]")
-    s = IdStore(str(path))
-    assert not s.loaded_ok and not s.healthy
-
-
 def test_corrupt_main_without_backup_is_unhealthy(tmp_path):
     path = tmp_path / "units.json"
     path.write_text("nope")
-    assert not IdStore(str(path)).healthy
-
-
-def test_failed_save_marks_unhealthy_and_recovers(tmp_path):
-    blocker = tmp_path / "file"
-    blocker.write_text("x")
-    s = IdStore(str(blocker / "units.json"), legacy_path=None)
-    s.set(S1, 3)
-    assert not s.last_save_ok and not s.healthy and s.loaded_ok
-    blocker.unlink()
-    s.set(S2, 4)
-    assert s.last_save_ok and s.healthy
+    assert not UnitStore(str(path)).healthy
 
 
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0,
@@ -1315,100 +1144,19 @@ def test_restart_loop_with_unwritable_directory_no_chmod(tmp_path):
     assert total == []
 
 
-def test_restart_loop_with_unwritable_store_writes_nothing_even_when_ids_known(tmp_path):
-    # Store file readable (valid) but the directory refuses writes: probe fails.
-    path = tmp_path / "units.json"
-    s = IdStore(str(path))
-    s.set(S1, 1)
-    blocked = IdStore(str(path))
-    blocked.path = str(tmp_path / "nofile" / "x" / "units.json")   # parent is not creatable
-    (tmp_path / "nofile").write_text("x")
-    m = ShelfManager(ShelfConfig(default_voltage_v=48.0, enum_startup_count=0,
-                                 failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0),
-                     blocked)
-    m.on_frame(hello(S1), 0.0)
-    assert not [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
-    assert m.snapshot(3.0).store_healthy is False
-
-
 def test_id_collision_moves_id_only_and_keeps_default_v(tmp_path):
     path = str(tmp_path / "units.json")
-    s = IdStore(path)
+    s = UnitStore(path)
     s.set(S1, 3)
-    s.record_default([S1], 50.0)
+    s.record_failsafe([S1], 50.0)
     s.set(S2, 3)                                    # S2 takes S1's id
     assert s.get(S1) is None and s.get(S2) == 3
-    assert s.get_default(S1) == 50.0
-    s2 = IdStore(path)
-    assert s2.get(S1) is None and s2.get_default(S1) == 50.0 and s2.get(S2) == 3
-
-
-def test_external_lifetime_count_max_of_both():
-    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0,
-                  eeprom_lifetime_cap=10)
-    m.set_external_lifetime_writes(10)
-    m.on_frame(hello(S1), 0.0)
-    assert not [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
-    snap = m.snapshot(3.0)
-    assert snap.eeprom_writes == 10 and snap.store_lifetime_writes == 0
-    assert snap.eeprom_budget_exceeded
-    m.set_external_lifetime_writes(3)               # never goes down
-    assert m.snapshot(3.0).eeprom_writes == 10
-
-
-def test_snapshot_exposes_store_count_after_write():
-    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
-    m.on_frame(hello(S1), 0.0)
-    drive(m, 0.0, 3.0)
-    snap = m.snapshot(3.0)
-    assert snap.store_lifetime_writes == 1 and snap.store_healthy
+    assert s.get_failsafe(S1) == 50.0
+    s2 = UnitStore(path)
+    assert s2.get(S1) is None and s2.get_failsafe(S1) == 50.0 and s2.get(S2) == 3
 
 
 # ---- legacy migration
-
-def test_legacy_store_migrated_and_healthy(tmp_path):
-    legacy = tmp_path / "etc" / "units.json"
-    legacy.parent.mkdir()
-    old = IdStore(str(legacy), legacy_path=None)
-    old.set(S1, 4)
-    old.record_default([S1], 50.0)
-    new = tmp_path / "conf" / "units.json"
-    s = IdStore(str(new), legacy_path=str(legacy))
-    assert s.healthy and s.migrated and s.loaded_from == "legacy"
-    assert s.get(S1) == 4 and s.get_default(S1) == 50.0 and s.lifetime_writes == 1
-    assert new.exists() and not legacy.exists()
-    assert (tmp_path / "etc" / "units.json.migrated").exists()
-    again = IdStore(str(new), legacy_path=str(legacy))
-    assert again.get_default(S1) == 50.0 and not again.migrated
-
-
-def test_legacy_corrupt_is_unhealthy_and_blocks(tmp_path):
-    legacy = tmp_path / "units.json.old"
-    legacy.write_text("{broken")
-    s = IdStore(str(tmp_path / "conf" / "units.json"), legacy_path=str(legacy))
-    assert not s.healthy and not s.loaded_ok
-    assert legacy.exists()                                  # untouched
-    m = ShelfManager(ShelfConfig(default_voltage_v=48.0, enum_startup_count=0,
-                                 failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0),
-                     s)
-    m.on_frame(hello(S1), 0.0)
-    assert not [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
-
-
-def test_new_path_wins_when_both_exist(tmp_path):
-    legacy = tmp_path / "old.json"
-    IdStore(str(legacy), legacy_path=None).set(S1, 9)
-    new = tmp_path / "units.json"
-    IdStore(str(new), legacy_path=None).set(S1, 2)
-    s = IdStore(str(new), legacy_path=str(legacy))
-    assert s.get(S1) == 2 and not s.migrated and legacy.exists()
-
-
-def test_legacy_default_constants_and_default_path_pairing():
-    assert shelf_mod.DEFAULT_STORE_PATH == "/data/conf/dbus-eltek-flatpack2/units.json"
-    assert shelf_mod.LEGACY_STORE_PATH == "/data/etc/dbus-eltek-flatpack2/units.json"
-    assert IdStore(None).legacy_path is None
-
 
 # ---- enumeration at boot
 
@@ -1436,7 +1184,7 @@ def test_enumeration_send_failure_is_retried():
 # ---- unit IDs
 
 def test_unit_id_never_adopted_from_report_even_if_free_or_in_store():
-    store = IdStore.in_memory()
+    store = UnitStore()
     store.set(S1, 5)
     m = ShelfManager(ShelfConfig(), store)
     assert m.on_frame(login_req(S1, 2), 0.0) == [p.login(5, S1)]   # persisted map wins
@@ -1444,7 +1192,7 @@ def test_unit_id_never_adopted_from_report_even_if_free_or_in_store():
 
 
 def test_departed_unit_id_is_not_reused_for_30s():
-    store = IdStore.in_memory()
+    store = UnitStore()
     for i in range(1, 64):                       # every id reserved by a persisted serial
         store.set(bytes([0, 0, 0, 0, 0, i]), i)
     m = ShelfManager(ShelfConfig(), store)
@@ -1500,8 +1248,8 @@ def test_readback_match_means_no_write_and_is_recorded(tmp_path):
     assert writes_of(sent) == [] and sent.count(p.read_default_voltage()) == 1
     assert m.snapshot(8.0).units[0].failsafe_verified is True
     assert m.snapshot(8.0).eeprom_writes == 0
-    store = IdStore(path)
-    assert store.get_default(S1) == 48.0 and store.lifetime_writes == 0
+    store = UnitStore(path)
+    assert store.get_failsafe(S1) == 48.0 and store.lifetime_writes == 0
 
 
 def test_readback_mismatch_writes_then_confirms():

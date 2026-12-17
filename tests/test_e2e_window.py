@@ -10,8 +10,9 @@ from datetime import datetime, timedelta
 import pytest
 from flatpack2.control import ControlPolicy, Limits
 from flatpack2.driver import Driver
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
 from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
 
@@ -29,7 +30,7 @@ class DayRig:
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
         self.policy = ControlPolicy(Limits())
-        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory())
+        self.shelf = ShelfManager(ShelfConfig(), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
             window=WindowController(WindowConfig()), wall_clock=lambda: self.wall,

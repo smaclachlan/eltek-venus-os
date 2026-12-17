@@ -30,8 +30,9 @@ from flatpack2.dbusservice import (  # noqa: E402
     with_resolved_interface,
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
-from flatpack2.shelf import IdStore, ShelfManager  # noqa: E402
+from flatpack2.shelf import ShelfManager  # noqa: E402
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units  # noqa: E402
+from flatpack2.store import UnitStore  # noqa: E402
 from flatpack2.transport import (  # noqa: E402
     LinkConfigurator,
     LoopbackPair,
@@ -232,12 +233,7 @@ def main(argv=None, sleep=None):
             log.warning("no localsettings service: using in-memory settings (simulate)")
             settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
-    # EEPROM write count survives restarts (wear visibility).
-    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file, legacy_path=cfg.legacy_units_file))
-    # The EEPROM wear history also lives in localsettings: the effective lifetime
-    # count is the max of the unit store's and this one, so losing either file
-    # never resets it.
-    shelf.set_external_lifetime_writes(service.initial_eeprom_writes)
+    shelf = ShelfManager(cfg.shelf, UnitStore(cfg.units_file))
 
     def on_readable():
         return exit_on_error(driver.on_readable, clock())

@@ -6,8 +6,9 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2"))
 
-from flatpack2.shelf import IdStore, ShelfConfig, ShelfManager
+from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
 
 DT = 0.01
@@ -24,7 +25,7 @@ class Rig:
         self.units = make_units(n_units, ack_park=ack_park)
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
-        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory())
+        self.shelf = ShelfManager(ShelfConfig(), UnitStore())
         self.shelf.set_default_voltage(failsafe_v)
         self.now = 0.0
         self.driver_running = True
