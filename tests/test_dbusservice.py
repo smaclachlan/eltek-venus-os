@@ -2,10 +2,12 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime
 
 import pytest
 from flatpack2 import config
+from flatpack2.config import FailsafeConfig
 from flatpack2.control import Decision
 from flatpack2.dbusservice import (
     NETWORK_SLAVE,
@@ -119,13 +121,13 @@ def test_offline_unit_still_listed():
     assert p["/Units/1/Online"] == 0 and p["/Connected"] == 1
 
 
-CLOSED = Decision(43.5, 0.0, "schedule_closed", 0, park=True, swap_eeprom=True)
+CLOSED = Decision(43.5, 0.0, "schedule_closed", 0, park=True)
 
 
 def test_window_paths_open_and_closed():
     t = datetime(2026, 12, 18, 1, 0)
     w = WindowState(True, "schedule_open", next_change=datetime(2026, 12, 18, 7, 0),
-                    override_mode=1, override_expires=t, swap_eeprom=False)
+                    override_mode=1, override_expires=t)
     p = build_paths(snap([uv(1)], eeprom_writes=5, eeprom_budget_exceeded=True), DVCC, CFG, 4, w)
     assert p["/Control/WindowOpen"] == 1 and p["/Control/WindowReason"] == "schedule_open"
     assert p["/Control/NextChange"] == int(datetime(2026, 12, 18, 7, 0).timestamp())
@@ -136,6 +138,17 @@ def test_window_paths_open_and_closed():
     assert p["/Control/WindowOpen"] == 0 and p["/Control/WindowReason"] == "mode_off"
     assert p["/Control/NextChange"] is None and p["/Control/OverrideExpires"] is None
     assert p["/Control/EepromBudgetExceeded"] == 0
+
+
+def test_failsafe_paths_off_and_charge():
+    p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
+    assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.5
+    charge = replace(CFG, failsafe=FailsafeConfig("charge", 52.0))
+    p = build_paths(snap([uv(1)]), DVCC, charge, 4)
+    assert p["/Control/FailsafeMode"] == 1 and p["/Control/FailsafeVoltage"] == 52.0
+    unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
+    p = build_paths(snap([uv(1)]), DVCC, unmanaged, 4)
+    assert p["/Control/FailsafeMode"] is None and p["/Control/FailsafeVoltage"] is None
 
 
 def test_link_paths_follow_link_active_not_window():
@@ -257,6 +270,7 @@ def _have_dbus():
 
 SMOKE = r"""
 import json, subprocess, sys
+from dataclasses import replace
 from datetime import datetime
 import dbus, dbus.mainloop.glib
 from gi.repository import GLib
@@ -278,6 +292,8 @@ def get(path):
 res = {}
 res["mode_bad"] = call("/Mode", 3)
 res["mode_ok"] = call("/Mode", 4)
+res["fs_ro"] = call("/Control/FailsafeMode", 1)
+res["fsv_ro"] = call("/Control/FailsafeVoltage", 50.0)
 res["v"] = call("/Link/ChargeVoltage", 53.0)
 res["i"] = call("/Link/ChargeCurrent", 30.0)
 res["i_again"] = call("/Link/ChargeCurrent", 30.0)
@@ -321,6 +337,7 @@ svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0)
 assert svc._service["/Control/Override"] == 2
 assert svc._service["/Control/OverrideExpires"] == 5000
 assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 0
+assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.5
 # EEPROM write count is persisted when the snapshot's count changes
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), eeprom_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
@@ -343,6 +360,7 @@ GLib.timeout_add(20000, loop.quit)
 loop.run()
 res = json.loads(proc.stdout.read())
 assert res["mode_bad"] != 0 and res["mode_ok"] == 0, res
+assert res["fs_ro"] != 0 and res["fsv_ro"] != 0, res      # fail-safe paths are read-only
 assert res["v"] == 0 and res["i"] == 0 and res["i_again"] == 0, res
 assert res["lim_bad"] != 0, res
 assert res["inst"] == 40, res

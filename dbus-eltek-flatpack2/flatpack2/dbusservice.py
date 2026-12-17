@@ -174,6 +174,10 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/OverrideExpires"] = None if window is None else _unix(window.override_expires)
     p["/Control/EepromWrites"] = snapshot.eeprom_writes
     p["/Control/EepromBudgetExceeded"] = int(snapshot.eeprom_budget_exceeded)
+    # Comms-failure fail-safe (EEPROM default), read-only, from config.
+    fs = cfg.failsafe
+    p["/Control/FailsafeMode"] = (1 if fs.mode == "charge" else 0) if fs.managed else None
+    p["/Control/FailsafeVoltage"] = _r(fs.voltage_v, 2)
 
     p["/Units/Count"] = snapshot.known_count
     p["/Units/Ignored"] = max(0, snapshot.known_count - max_units)

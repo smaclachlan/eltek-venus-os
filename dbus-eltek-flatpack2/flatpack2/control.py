@@ -96,8 +96,6 @@ class Decision:
     error_code: int = ERROR_NONE
     #: Window closed: units must be parked (no current allocated).
     park: bool = False
-    #: Also swap the EEPROM default voltage to the off value (7.3).
-    swap_eeprom: bool = False
 
 
 def _finite(value: object) -> bool:
@@ -158,7 +156,7 @@ class ControlPolicy:
             # Closed window (includes mode_off / override_off / soc_target).
             return Decision(self._volts(lim.off_voltage_v), self._amps(lim.off_current_a),
                             window.reason, STATE_OFF, ERROR_NONE,
-                            park=True, swap_eeprom=bool(window.swap_eeprom))
+                            park=True)
         if not mode_on:
             # /Mode off always wins, even over an open window.
             return Decision(self._volts(lim.off_voltage_v), self._amps(lim.off_current_a),

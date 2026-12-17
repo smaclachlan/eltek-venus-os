@@ -8,7 +8,6 @@ transitions are deliberately not handled: a window may be an hour early or
 late on the two changeover days a year.
 """
 import logging
-import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import List, Optional
@@ -35,8 +34,6 @@ REASON_SCHEDULE_CLOSED = "schedule_closed"
 REASON_SOC_TARGET = "soc_target"
 REASON_NO_SCHEDULE = "no_schedule"
 
-_SWAP_REASONS = frozenset([REASON_MODE_OFF, REASON_OVERRIDE_OFF, REASON_SCHEDULE_CLOSED,
-                           REASON_NO_SCHEDULE])
 _warned_days = set()  # type: set
 
 
@@ -51,15 +48,10 @@ class ScheduleSlot:
 class WindowConfig:
     respect_ess_soc_target: bool = True
     no_schedule_policy: str = "on"   # 'on' | 'off'
-    eeprom_swap: bool = True
-    off_default_voltage_v: float = 43.5
 
     def __post_init__(self) -> None:
         if self.no_schedule_policy not in ("on", "off"):
             raise ValueError("no_schedule_policy must be 'on' or 'off'")
-        v = self.off_default_voltage_v
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
-            raise ValueError("off_default_voltage_v must be a finite number")
 
 
 @dataclass(frozen=True)
@@ -69,7 +61,6 @@ class WindowState:
     next_change: Optional[datetime] = None
     override_mode: int = OVERRIDE_AUTO
     override_expires: Optional[datetime] = None
-    swap_eeprom: bool = False
     #: True on the one evaluation where an expired override reverted to auto,
     #: so the caller can clear the persisted setting.
     override_reverted: bool = False
@@ -178,8 +169,7 @@ class WindowController:
         ov, exp = self._override, self._expires
 
         def state(open_: bool, reason: str, nxt: Optional[datetime]) -> WindowState:
-            swap = (not open_) and self.cfg.eeprom_swap and reason in _SWAP_REASONS
-            return WindowState(open_, reason, nxt, ov, exp, swap, reverted)
+            return WindowState(open_, reason, nxt, ov, exp, reverted)
 
         if not self._mode_on:
             return state(False, REASON_MODE_OFF, None)

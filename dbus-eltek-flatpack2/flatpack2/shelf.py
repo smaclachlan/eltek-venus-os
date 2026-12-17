@@ -59,7 +59,8 @@ class ShelfConfig:
     park_keepalive_s: float = 3.5
     release_repeats: int = 3
     release_spacing_s: float = 1.0
-    eeprom_write_budget_per_day: int = 8
+    eeprom_write_budget_per_day: int = 4
+    eeprom_lifetime_cap: int = 100
     eeprom_budget_window_s: float = 86400.0
     eeprom_budget_log_interval_s: float = 3600.0
     park_evidence_current_a: float = 0.3   # "~0 A" for ack-less park detection
@@ -75,7 +76,7 @@ MIN_VALID_WALL_S = 1735689600.0
 #: Tolerance when comparing a stored EEPROM default with the desired one.
 DEFAULT_V_TOLERANCE = 0.005
 #: Persisted file format version.
-STORE_VERSION = 2
+STORE_VERSION = 3
 
 
 def _valid_id(val: object) -> bool:
@@ -96,16 +97,20 @@ def _valid_key(key: object) -> bool:
 class IdStore:
     """Per-serial persistent state, as JSON. ``path=None`` is in-memory.
 
-    File format (version 2)::
+    File format (version 3)::
 
-        {"version": 2,
+        {"version": 3,
          "units": {"<serial hex>": {"id": 3, "default_v": 52.0, "default_t": 1.7e9}},
-         "eeprom_write_times": [1.7e9, ...]}
+         "eeprom_write_times": [1.7e9, ...],
+         "eeprom_lifetime_writes": 7}
 
     ``default_v`` is the last EEPROM default sent to that serial while it was
     logged in (EEPROM is non-volatile, so the unit still holds it);
     ``default_t`` is the wall-clock time of that write. ``eeprom_write_times``
-    are the wall-clock times of recent EEPROM writes (the rolling budget).
+    are the wall-clock times of recent EEPROM writes (the rolling budget);
+    ``eeprom_lifetime_writes`` counts every write ever recorded (never pruned;
+    the lifetime cap). Older files are migrated on load: version 1 has no
+    counter and version 2 starts it at the number of known timestamps.
     The old format ``{serial_hex: id}`` is migrated on load. The file is only
     rewritten when something changes.
     """
@@ -114,6 +119,7 @@ class IdStore:
         self.path = path
         self._units = {}  # type: Dict[str, Dict[str, Any]]
         self._times = []  # type: List[float]
+        self._lifetime = 0
         if path:
             self._load()
 
@@ -138,6 +144,11 @@ class IdStore:
             times = raw.get("eeprom_write_times")
             if isinstance(times, list):
                 self._times = sorted(float(t) for t in times if _num(t))
+            count = raw.get("eeprom_lifetime_writes")
+            if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+                self._lifetime = max(count, len(self._times))
+            else:
+                self._lifetime = len(self._times)   # migrate from version 2
         else:
             # Old format: {serial_hex: id}
             units = {k: {"id": v} for k, v in raw.items()}
@@ -187,6 +198,11 @@ class IdStore:
     def write_times(self) -> List[float]:
         return list(self._times)
 
+    @property
+    def lifetime_writes(self) -> int:
+        """EEPROM writes ever recorded in this store (driver and CLI)."""
+        return self._lifetime
+
     def record_write(self, serials: List[bytes], voltage_v: float, wall_ts: float,
                      times: List[float]) -> None:
         """Persist one EEPROM default write: per-serial value/time and the
@@ -197,13 +213,15 @@ class IdStore:
                 rec["default_v"] = float(voltage_v)
                 rec["default_t"] = float(wall_ts)
         self._times = sorted(times)
+        self._lifetime += 1
         self._save()
 
     def _save(self) -> None:
         if not self.path:
             return
         data = {"version": STORE_VERSION, "units": self._units,
-                "eeprom_write_times": self._times}
+                "eeprom_write_times": self._times,
+                "eeprom_lifetime_writes": self._lifetime}
         tmp = None
         try:
             d = os.path.dirname(self.path) or "."
@@ -407,13 +425,6 @@ class ShelfManager:
         if voltage_v != self._desired_default_v:
             self._default_invalid_warned = False
         self._desired_default_v = voltage_v
-
-    def apply_off_state(self, parked: bool, default_v: float) -> None:
-        """Set park state and EEPROM default together. Frame order is enforced
-        in ``tick``: park frames before the write when closing, the write
-        before the release when opening (even if ticks truncate frames)."""
-        self.set_default_voltage(default_v)
-        self.set_parked(parked)
 
     def on_frame(self, frame: Frame, now: float) -> List[Frame]:
         msg = protocol.decode(frame)
@@ -737,8 +748,6 @@ class ShelfManager:
 
     def _release_candidates(self, now: float):
         cfg = self.cfg
-        if self._default_write_wanted(now):
-            return []   # open sequence: the EEPROM write goes out first
         res = []
         for u in sorted(self._units.values(), key=lambda x: x.unit_id or 0):
             if (u.parked or u.release_left <= 0 or u.unit_id is None
@@ -802,7 +811,11 @@ class ShelfManager:
 
     def _budget_room(self, now: float) -> bool:
         self._prune_times()
-        return len(self._write_times) < self.cfg.eeprom_write_budget_per_day
+        return (len(self._write_times) < self.cfg.eeprom_write_budget_per_day
+                and not self._lifetime_capped())
+
+    def _lifetime_capped(self) -> bool:
+        return self.id_store.lifetime_writes >= self.cfg.eeprom_lifetime_cap
 
     def _persisted_interval_ok(self, serials: List[bytes]) -> bool:
         """Hard guard across restarts: at most one write per serial per
@@ -820,9 +833,6 @@ class ShelfManager:
     def _budget_blocked(self, now: float) -> bool:
         return bool(self._default_want(now)) and not self._budget_room(now)
 
-    def _default_write_wanted(self, now: float) -> bool:
-        return bool(self._default_want(now)) and self._budget_room(now)
-
     def _default_candidate(self, now: float):
         # EEPROM wear: written only when the desired value changed or a new
         # serial appeared; a burst is coalesced into one broadcast write (unit
@@ -834,20 +844,20 @@ class ShelfManager:
             cfg = self.cfg
             if (self._budget_logged_at is None
                     or now - self._budget_logged_at >= cfg.eeprom_budget_log_interval_s):
-                log.error("EEPROM write budget (%d per %.0f s) exhausted; "
-                          "default voltage write skipped",
-                          cfg.eeprom_write_budget_per_day, cfg.eeprom_budget_window_s)
+                if self._lifetime_capped():
+                    log.error("EEPROM lifetime cap (%d writes) reached; default voltage "
+                              "write refused (use the CLI to write deliberately)",
+                              cfg.eeprom_lifetime_cap)
+                else:
+                    log.error("EEPROM write budget (%d per %.0f s) exhausted; "
+                              "default voltage write skipped",
+                              cfg.eeprom_write_budget_per_day, cfg.eeprom_budget_window_s)
                 self._budget_logged_at = now
             return None
         if (self._default_last_write is not None
                 and now - self._default_last_write < self.cfg.default_write_min_interval_s):
             return None
         if not self._persisted_interval_ok(ready):
-            return None
-        # Close sequence: every logged-in parked unit must have had a park frame
-        # (committed on an earlier tick) before the default is rewritten.
-        if any(self._units[s].parked and self._units[s].park_sent_at is None
-               for s in ready):
             return None
         v = self._desired_default_v
         frame = protocol.write_default_voltage(v)  # type: ignore[arg-type]

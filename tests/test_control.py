@@ -172,22 +172,21 @@ def test_off_beats_everything():
 
 # ---------------------------------------------------------------- window integration
 
-def _closed(reason="schedule_closed", swap=True):
-    return WindowState(False, reason, None, 0, None, swap)
+def _closed(reason="schedule_closed"):
+    return WindowState(False, reason, None, 0, None)
 
 
 def _open():
     return WindowState(True, "schedule_open")
 
 
-@pytest.mark.parametrize("reason,swap", [("schedule_closed", True), ("soc_target", False),
-                                         ("override_off", True), ("mode_off", True),
-                                         ("no_schedule", True)])
-def test_window_closed_parks(reason, swap):
+@pytest.mark.parametrize("reason", ["schedule_closed", "soc_target", "override_off",
+                                    "mode_off", "no_schedule"])
+def test_window_closed_parks(reason):
     pol = policy()
     pol.update_link(52.0, 50.0, 0.0)
-    d = pol.decide(1.0, True, 100.0, _closed(reason, swap))
-    assert d == Decision(43.5, 0.0, reason, 0, 0, park=True, swap_eeprom=swap)
+    d = pol.decide(1.0, True, 100.0, _closed(reason))
+    assert d == Decision(43.5, 0.0, reason, 0, 0, park=True)
 
 
 def test_window_open_is_normal_and_not_parked():
@@ -195,12 +194,12 @@ def test_window_open_is_normal_and_not_parked():
     pol.update_link(52.0, 50.0, 0.0)
     d = pol.decide(1.0, True, 100.0, _open())
     assert d == Decision(52.0, 50.0, "dvcc", 252, 0)
-    assert not d.park and not d.swap_eeprom
+    assert not d.park
 
 
 def test_mode_off_wins_over_open_window():
     d = policy().decide(0.0, False, 100.0, _open())
-    assert d.source == "off" and d.park and d.current_a == 0.0 and not d.swap_eeprom
+    assert d.source == "off" and d.park and d.current_a == 0.0
 
 
 def test_window_none_is_v1():
@@ -257,8 +256,7 @@ window_st = st.one_of(
               reason=st.sampled_from(["override_on", "schedule_open", "no_schedule"])),
     st.builds(WindowState, open=st.just(False),
               reason=st.sampled_from(["mode_off", "override_off", "schedule_closed",
-                                      "soc_target", "no_schedule"]),
-              swap_eeprom=st.booleans()))
+                                      "soc_target", "no_schedule"])))
 
 
 @settings(max_examples=300, deadline=None)
@@ -274,15 +272,12 @@ def test_invariants(limits, writes, now, mode_on, user, window):
                         "override_off", "schedule_closed", "soc_target", "no_schedule")
     if window is not None and not window.open:
         assert d.park and d.state == 0 and d.source == window.reason
-        assert d.swap_eeprom == window.swap_eeprom
         assert d.current_a == min(limits.off_current_a, limits.max_current_a)
     elif not mode_on:
         assert d.source == "off" and d.state == 0 and d.current_a == min(
             limits.off_current_a, limits.max_current_a)
     if window is None:
-        assert not d.park and not d.swap_eeprom
-    if not d.park:
-        assert not d.swap_eeprom
+        assert not d.park
     assert isinstance(d.voltage_v, float) and isinstance(d.current_a, float)
     assert not math.isnan(d.voltage_v) and not math.isnan(d.current_a)
     assert math.isfinite(d.voltage_v) and math.isfinite(d.current_a)

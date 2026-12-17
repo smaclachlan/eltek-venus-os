@@ -17,25 +17,24 @@ from flatpack2.window import ScheduleSlot, WindowConfig, WindowController
 
 START = datetime(2026, 12, 17, 20, 0)          # evening, window closed
 OPEN_H, CLOSE_H = 1, 7                         # 01:00 .. 07:00 daily
-ON_V, OFF_V = 52.0, 43.5
 FINE_S, COARSE_S = 0.1, 2.0
 FINE_AROUND_S = 90.0
 STARTUP_GRACE_S = 60.0
 
 
 class DayRig:
-    def __init__(self, n_units=2):
+    def __init__(self, n_units=2, failsafe_v=43.5):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
         self.policy = ControlPolicy(Limits())
-        self.shelf = ShelfManager(ShelfConfig(default_voltage_v=ON_V), IdStore.in_memory(),
+        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory(),
                                   wall_clock=lambda: self.wall.timestamp())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
             window=WindowController(WindowConfig()), wall_clock=lambda: self.wall,
-            off_default_v=OFF_V, on_default_v=ON_V)
+            failsafe_v=failsafe_v)
         self.driver.set_schedule([ScheduleSlot(7, OPEN_H * 3600, (CLOSE_H - OPEN_H) * 3600)])
         self.now = 0.0
         self.wall = START
@@ -89,33 +88,51 @@ def rig():
     r.pair.close()
 
 
-def test_daily_window_cycle(rig):
-    rig.run_until(START + timedelta(minutes=5))        # startup: closed, off default written
+@pytest.fixture
+def charge_rig():
+    r = DayRig(failsafe_v=52.0)
+    yield r
+    r.pair.close()
+
+
+def test_daily_window_cycle_makes_no_eeprom_writes(rig):
+    rig.run_until(START + timedelta(minutes=5))        # startup: closed, fail-safe written
     assert all(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(OFF_V) for u in rig.units)
+    assert all(u.eeprom_default_v == pytest.approx(43.5) for u in rig.units)
     base = rig.shelf.snapshot(rig.now).eeprom_writes
-    assert base == 1
+    assert base == 1                                   # the commissioning write
 
     rig.run_until(datetime(2026, 12, 18, 3, 0))        # inside the window
     snap = rig.shelf.snapshot(rig.now)
     assert not any(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(ON_V) for u in rig.units)
-    assert snap.total_current_a > 10.0 and snap.eeprom_writes == base + 1
+    assert snap.total_current_a > 10.0 and snap.eeprom_writes == base
 
-    rig.run_until(START + timedelta(days=1))           # back to 20:00
+    rig.run_until(START + timedelta(days=3))           # three more full daily cycles
     snap = rig.shelf.snapshot(rig.now)
-    assert snap.eeprom_writes == base + 2              # exactly 2 per daily cycle
+    assert snap.eeprom_writes == base                  # ZERO writes across the window cycles
+    assert not snap.eeprom_budget_exceeded
     assert not rig.violations, rig.violations[:3]
     assert rig.charging_seen and max(rig.charging_seen) > 10.0
     assert all(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(OFF_V) for u in rig.units)
+    assert all(u.eeprom_default_v == pytest.approx(43.5) for u in rig.units)
 
 
-def test_driver_stopped_outside_window_leaves_units_at_off_default(rig):
+def test_driver_stopped_outside_window_settles_at_failsafe_off(rig):
     rig.run_until(START + timedelta(hours=1))
     rig.driver_running = False
     rig.run_until(rig.wall + timedelta(seconds=40))    # keepalive lapses, logins expire
     for u in rig.units:
         assert not u.logged_in
-        assert u.target_v == pytest.approx(OFF_V)
+        assert u.target_v == pytest.approx(43.5)
     assert rig.battery.rectifier_a == pytest.approx(0.0, abs=0.1)
+
+
+def test_driver_stopped_outside_window_settles_at_failsafe_charge(charge_rig):
+    rig = charge_rig
+    rig.run_until(START + timedelta(hours=1))
+    assert all(u.eeprom_default_v == pytest.approx(52.0) for u in rig.units)
+    rig.driver_running = False
+    rig.run_until(rig.wall + timedelta(seconds=40))
+    for u in rig.units:
+        assert not u.logged_in
+        assert u.target_v == pytest.approx(52.0)

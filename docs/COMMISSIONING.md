@@ -39,8 +39,9 @@ The numbers are an example; use your battery's datasheet.
 max_voltage_v = 53.2        ; hard ceiling from ANY source (battery max charge V)
 ovp_voltage_v = 54.2        ; rectifier OVP, must be >= max_voltage_v + 1.0
 
-[shelf]
-default_voltage = 51.0      ; EEPROM fallback, see below
+[failsafe]
+mode = off                  ; off | charge: what the rectifiers do if the driver stops
+;charge_voltage = 51.0      ; only used when mode = charge, see below
 ```
 
 - **Ceiling (`max_voltage_v`)**: the highest voltage the driver will ever
@@ -53,13 +54,33 @@ default_voltage = 51.0      ; EEPROM fallback, see below
   something goes wrong.
 - **Fallback voltage/current**: used if the DVCC link goes stale. Choose a
   voltage at or below a normal float for your battery and a small current.
-- **EEPROM default (`default_voltage`)**: the voltage the rectifiers revert to,
-  at *full* current, about 15 s after the controller disappears. It is the
-  last line of defence if the driver or the GX dies. Choose a value your
-  battery can sit at indefinitely and that is below the ceiling (about
-  3.40 V per cell, 51 V for 15S LFP, as an example). The driver writes it
-  to the units, but the flash has limited write cycles: the driver writes once
-  per process start and when a new unit appears.
+- **Fail-safe (`[failsafe]`)**: the EEPROM default voltage. Rectifiers revert
+  to it, at *full* current, about 15 s after no controller is logging them in
+  (driver stopped or crashed, CAN fault, GX reboot). Choose one mode:
+  - `off` (default): 43.5 V, the lowest the rectifier accepts, below any
+    resting battery voltage, so ~0 A. The shelf never charges without the
+    driver: no expensive charging and no reliance on parking. Trade-off: no
+    Flatpack charging at all until the driver is back.
+  - `charge`: `charge_voltage` (43.5 to `max_voltage_v`; about 3.40 V per cell,
+    51 V for 15S LFP, as an example). Charging continues safely at any time of
+    day if the driver stops; the tariff window cannot be enforced then.
+  The driver writes it **once** (commissioning, a changed setting, a new
+  unit), never per charge window. The flash is rated for only ~10,000 cycles,
+  so the driver also enforces persisted wear guards: at most 4 writes per
+  rolling 24 h (`eeprom_write_budget_per_day`), a minimum interval per unit,
+  and a lifetime cap of 100 writes per units file (`eeprom_lifetime_cap`).
+  Beyond a guard the driver skips the write and sets
+  `/Control/EepromBudgetExceeded` = 1. The legacy `[shelf] default_voltage` is
+  deprecated (it maps to `mode = charge`).
+
+## 3a. Charge window and parking
+
+Outside the charge window (ESS scheduled-charge slots, or `/Control/Override`)
+the driver only **parks** the rectifiers: output off, no AC isolator. Parking
+does not touch the EEPROM. It is not latched: if the driver stops, a parked
+unit resumes about 5 s after the last keepalive and then follows the
+fail-safe above. Check `/Control/FailsafeMode` and `/Control/FailsafeVoltage`
+(read-only) match your config.
 
 ## 4. Run the simulator first (no battery, no rectifiers)
 
@@ -114,7 +135,10 @@ tools/flatpack2-cli.py --interface can1 --configure-link \
   takes effect at each unit's next logout (about 15 s after the last
   controller frame). The tool prints what it sent.
 - Flash has limited write cycles. Do not script this.
-- The driver also writes `default_voltage` itself, so the two must agree.
+- The driver writes the `[failsafe]` voltage itself (once, tracked in the units
+  file), so the two must agree; CLI writes count toward the lifetime cap. Prefer
+  letting the driver do the write: with `mode = off` or `charge` set, just start
+  the service and check `/Control/EepromWrites` = 1 per unit set.
 
 ## 7. First power-up with a low current limit
 
@@ -138,7 +162,10 @@ tools/flatpack2-cli.py --interface can1 --configure-link \
 ## 9. Failure tests (battery connected, low current)
 
 - [ ] **Stop the service**: `svc -d /service/dbus-eltek-flatpack2`. Within about 15 s
-  the units must fall back to the EEPROM default voltage. Measure it. Restart:
+  the units must fall back to the fail-safe voltage (43.5 V in `off` mode,
+  `charge_voltage` in `charge` mode); measure it and, in `off` mode, confirm ~0 A. Do
+  this once outside the charge window (parked units resume ~5 s after the last
+  keepalive, then fall back) and once inside it. Restart:
   `svc -u /service/dbus-eltek-flatpack2`.
 - [ ] **Kill the process** (`kill -9`): the same fallback; daemontools restarts it.
 - [ ] **Unplug CAN**: units stop being logged in and fall back; the service reports
@@ -146,7 +173,7 @@ tools/flatpack2-cli.py --interface can1 --configure-link \
 - [ ] **Stale DVCC link**: stop `dbus-systemcalc-py` briefly or disable DVCC;
   `/Control/Source` should become `fallback` with `/State` = 2 and a fault
   code, after the link timeout.
-- [ ] **Reboot the GX**: the shelf drops to the EEPROM default, then returns to
+- [ ] **Reboot the GX**: the shelf drops to the fail-safe voltage, then returns to
   control when the driver starts.
 - [ ] **Remove one rectifier**: the others carry on; `/Units/Count` drops.
 
@@ -162,5 +189,5 @@ so the documentation can be corrected.
 | 2 | VE.Can transceiver tolerates the Flatpack CAN reference (PSU negative = battery negative, shared with the GX) | measure ground difference; run for hours | | |
 | 3 | DVCC distributes CCL correctly with Quattro + MPPTs + alternator service together | `dbus-spy`: `/Link/ChargeCurrent` is written; total current respects the BMS | | |
 | 4 | `/Units/*` telemetry matches PowerSuite / front panel | compare V, I, temperatures, AC input | | |
-| 5 | Units fall back to EEPROM default within ~15 s of the driver stopping | stop service, measure | | |
+| 5 | Units settle at the fail-safe voltage within ~15 s of the driver stopping | stop service, measure | | |
 | 6 | EEPROM default written with the CLI persists across a power cycle | `set-default-voltage`, power cycle, measure | | |

@@ -80,8 +80,7 @@ class Driver:
                  on_reopen: Optional[Callable[[], None]] = None,
                  window: Optional[WindowController] = None,
                  wall_clock: Callable[[], datetime] = datetime.now,
-                 off_default_v: Optional[float] = None,
-                 on_default_v: Optional[float] = None,
+                 failsafe_v: Optional[float] = None,
                  on_override_reverted: Optional[Callable[[], None]] = None) -> None:
         self.transport = transport
         self.shelf = shelf
@@ -93,16 +92,15 @@ class Driver:
         self.on_reopen = on_reopen
         self.window = window
         self.wall_clock = wall_clock
-        self.off_default_v = off_default_v
-        self.on_default_v = (on_default_v if on_default_v is not None
-                             else shelf.cfg.default_voltage_v)
+        #: Comms-failure fail-safe (EEPROM default) voltage: a constant from
+        #: config, handed to the shelf once. None = the driver never writes it.
+        self.failsafe_v = failsafe_v
+        if failsafe_v is not None:
+            shelf.set_default_voltage(failsafe_v)
         self.on_override_reverted = on_override_reverted
         self.link_ok = True
         self.decision = None  # type: Optional[Decision]
         self.window_state = None  # type: Optional[WindowState]
-        #: EEPROM default last *desired* (None until first established; a bad
-        #: clock at start leaves it None so nothing is written).
-        self._desired_default = None  # type: Optional[float]
         self._last_publish = None  # type: Optional[float]
         self._next_recover = 0.0
 
@@ -168,7 +166,7 @@ class Driver:
         self.decision = self.policy.decide(now, self.mode_on(), self.user_limit(),
                                            window=state)
         self.shelf.set_output(self.decision.voltage_v, self.decision.current_a)
-        self._apply_off_state(self.decision, state)
+        self.shelf.set_parked(self.decision.park)
         if self.link_ok:
             self._send(self.shelf.tick(now))
 
@@ -190,29 +188,7 @@ class Driver:
             # time. Overrides and /Mode off are not clock-dependent and keep
             # their own reasons; no_schedule needs no clock either.
             state = WindowState(False, REASON_CLOCK_INVALID, None, state.override_mode,
-                                state.override_expires, False, state.override_reverted)
+                                state.override_expires, state.override_reverted)
         if state.override_reverted and self.on_override_reverted is not None:
             self.on_override_reverted()
         return state
-
-    def _apply_off_state(self, decision: Decision, state: Optional[WindowState]) -> None:
-        if state is None:
-            return
-        if self.on_default_v is None:
-            # EEPROM default management disabled ([shelf] default_voltage empty).
-            self.shelf.set_parked(decision.park)
-            return
-        if decision.park and decision.swap_eeprom and self.off_default_v is not None:
-            desired = self.off_default_v      # close sequence: park, then write off value
-        elif decision.park and state.reason == REASON_CLOCK_INVALID:
-            if self._desired_default is None:
-                # Boot with a bad clock: we cannot tell if the window is open.
-                # Park and write nothing until the clock is sane.
-                self.shelf.set_default_voltage(None)
-                self.shelf.set_parked(True)
-                return
-            desired = self._desired_default   # keep the last desired value
-        else:
-            desired = self.on_default_v       # open, soc_target, or swap disabled
-        self._desired_default = desired
-        self.shelf.apply_off_state(decision.park, desired)

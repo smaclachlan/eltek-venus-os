@@ -177,11 +177,9 @@ CLOSED_T = at(0, 12)
 def test_schedule_open_and_closed():
     c = ctl()
     s = c.evaluate(OPEN_T)
-    assert (s.open, s.reason, s.swap_eeprom, s.next_change) == (True, "schedule_open", False,
-                                                                at(0, 8))
+    assert (s.open, s.reason, s.next_change) == (True, "schedule_open", at(0, 8))
     s = c.evaluate(CLOSED_T)
-    assert (s.open, s.reason, s.swap_eeprom, s.next_change) == (False, "schedule_closed", True,
-                                                                at(1, 2))
+    assert (s.open, s.reason, s.next_change) == (False, "schedule_closed", at(1, 2))
 
 
 def test_mode_off_beats_override_on():
@@ -189,17 +187,17 @@ def test_mode_off_beats_override_on():
     c.set_override(1, None)
     c.set_mode_on(False)
     s = c.evaluate(OPEN_T)
-    assert (s.open, s.reason, s.swap_eeprom) == (False, "mode_off", True)
+    assert (s.open, s.reason) == (False, "mode_off")
 
 
 def test_override_on_and_off():
     c = ctl()
     c.set_override(1, None)
     s = c.evaluate(CLOSED_T)
-    assert (s.open, s.reason, s.swap_eeprom, s.override_mode) == (True, "override_on", False, 1)
+    assert (s.open, s.reason, s.override_mode) == (True, "override_on", 1)
     c.set_override(2, None)
     s = c.evaluate(OPEN_T)
-    assert (s.open, s.reason, s.swap_eeprom, s.override_mode) == (False, "override_off", True, 2)
+    assert (s.open, s.reason, s.override_mode) == (False, "override_off", 2)
 
 
 def test_override_expiry_reverts_and_reports():
@@ -235,7 +233,7 @@ def test_soc_target():
     c = ctl()
     c.set_scheduled_charge(0)
     s = c.evaluate(OPEN_T)
-    assert (s.open, s.reason, s.swap_eeprom) == (False, "soc_target", False)
+    assert (s.open, s.reason) == (False, "soc_target")
     c.set_scheduled_charge(1)
     assert c.evaluate(OPEN_T).open
     c.set_scheduled_charge(None)
@@ -260,10 +258,10 @@ def test_soc_target_ignored_when_disabled_and_by_override():
 def test_no_schedule_policy(slots):
     on = ctl(slots)
     s = on.evaluate(CLOSED_T)
-    assert (s.open, s.reason, s.swap_eeprom, s.next_change) == (True, "no_schedule", False, None)
+    assert (s.open, s.reason, s.next_change) == (True, "no_schedule", None)
     off = ctl(slots, no_schedule_policy="off")
     s = off.evaluate(CLOSED_T)
-    assert (s.open, s.reason, s.swap_eeprom) == (False, "no_schedule", True)
+    assert (s.open, s.reason) == (False, "no_schedule")
     off.set_override(1, None)
     assert off.evaluate(CLOSED_T).open
 
@@ -273,25 +271,7 @@ def test_invalid_policy_rejected():
         WindowConfig(no_schedule_policy="maybe")
 
 
-def test_swap_truth_table():
-    def run(swap, setup, now):
-        c = ctl(eeprom_swap=swap)
-        setup(c)
-        return c.evaluate(now)
-
-    cases = [
-        (lambda c: c.set_mode_on(False), OPEN_T, "mode_off", True),
-        (lambda c: c.set_override(2, None), OPEN_T, "override_off", True),
-        (lambda c: None, CLOSED_T, "schedule_closed", True),
-        (lambda c: c.set_scheduled_charge(0), OPEN_T, "soc_target", False),
-        (lambda c: c.set_override(1, None), CLOSED_T, "override_on", False),
-        (lambda c: None, OPEN_T, "schedule_open", False),
-    ]
-    for setup, now, reason, swap_expected in cases:
-        s = run(True, setup, now)
-        assert s.reason == reason and s.swap_eeprom is swap_expected
-        assert run(False, setup, now).swap_eeprom is False
-    s = ctl([], no_schedule_policy="off").evaluate(CLOSED_T)
-    assert s.swap_eeprom is True
-    assert ctl([], no_schedule_policy="off", eeprom_swap=False).evaluate(CLOSED_T).swap_eeprom \
-        is False
+def test_window_config_has_no_eeprom_keys():
+    with pytest.raises(TypeError):
+        WindowConfig(eeprom_swap=True)
+    assert not hasattr(w.WindowState(True, "schedule_open"), "swap_eeprom")

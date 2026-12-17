@@ -140,8 +140,7 @@ def main(argv=None):
     driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
                     on_reopen=ensure_watch, window=WindowController(cfg.window),
-                    off_default_v=cfg.window.off_default_voltage_v,
-                    on_default_v=cfg.on_default_voltage,
+                    failsafe_v=cfg.failsafe_voltage,
                     on_override_reverted=service.clear_override)
     service.bind(driver)          # restores the persisted override; routes new writes
     if sim_slot is not None:
