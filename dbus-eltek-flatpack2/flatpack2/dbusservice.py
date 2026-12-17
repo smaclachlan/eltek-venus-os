@@ -46,7 +46,7 @@ log = logging.getLogger(__name__)
 _errors = RateLimitedLog(log)
 
 PROCESS_NAME = "dbus-eltek-flatpack2"
-PROCESS_VERSION = "0.1.0"
+PROCESS_VERSION = "0.3.0"
 PRODUCT_NAME = "Eltek Flatpack2 shelf"
 #: Victron's "generic alternator" product id: the stock gui-v2 alternator page
 #: then shows Mode/State/Error, and the Flatpack2 GUI plugin is keyed to it (its

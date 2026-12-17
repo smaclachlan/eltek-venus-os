@@ -232,7 +232,7 @@ def main(argv=None, sleep=None):
             log.warning("no localsettings service: using in-memory settings (simulate)")
             settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
-    # EEPROM write count survives restarts (budget/wear visibility).
+    # EEPROM write count survives restarts (wear visibility).
     shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file, legacy_path=cfg.legacy_units_file))
     # The EEPROM wear history also lives in localsettings: the effective lifetime
     # count is the max of the unit store's and this one, so losing either file
