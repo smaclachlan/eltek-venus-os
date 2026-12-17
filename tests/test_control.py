@@ -304,3 +304,16 @@ def test_dvcc_extremes_never_exceed_limits(v, i):
     d = pol.decide(1.0, True, 1e12)
     assert 43.5 <= d.voltage_v <= lim.max_voltage_v
     assert 0.0 <= d.current_a <= lim.max_current_a
+
+
+def test_link_active_independent_of_window_and_mode():
+    pol = ControlPolicy(Limits(link_timeout_s=90.0))
+    assert not pol.link_active(0.0)
+    pol.update_link(52.0, 10.0, 10.0)
+    assert pol.link_active(10.0) and pol.link_active(100.0)
+    assert not pol.link_active(100.1)
+    assert not pol.link_active(float("nan"))
+    closed = WindowState(False, "schedule_closed")
+    assert pol.decide(50.0, True, 100.0, window=closed).source == "schedule_closed"
+    assert pol.link_active(50.0)
+    assert pol.decide(50.0, False, 100.0).source == "off" and pol.link_active(50.0)

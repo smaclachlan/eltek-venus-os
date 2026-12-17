@@ -138,6 +138,16 @@ def test_window_paths_open_and_closed():
     assert p["/Control/EepromBudgetExceeded"] == 0
 
 
+def test_link_paths_follow_link_active_not_window():
+    closed = WindowState(False, "schedule_closed")
+    p = build_paths(snap([uv(1, parked=True)]), CLOSED, CFG, 4, closed, True)
+    assert p["/Settings/BmsPresent"] == 1 and p["/Link/NetworkStatus"] == 1
+    p = build_paths(snap([uv(1)]), DVCC, CFG, 4, None, False)
+    assert p["/Settings/BmsPresent"] == 0 and p["/Link/NetworkStatus"] == 4
+    p = build_paths(snap([uv(1)]), CLOSED, CFG, 4, closed)   # None: legacy fallback
+    assert p["/Settings/BmsPresent"] == 0
+
+
 def test_window_paths_without_window_are_invalid():
     p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
     assert p["/Control/WindowOpen"] is None and p["/Control/WindowReason"] is None
@@ -294,6 +304,7 @@ policy.update_link = lambda v, i, now: (calls.append((v, i)), real(v, i, now))
 class FakeDriver:
     def __init__(self):
         self.calls = []
+        self.policy = policy
 
     def set_override(self, mode, expires):
         self.calls.append((mode, expires))
@@ -314,6 +325,12 @@ assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writ
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), eeprom_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
 assert mem["EepromWrites"] == 3 and svc._service["/Control/EepromWrites"] == 3
+# BmsPresent follows the policy's link state, not the (closed-window) decision
+real(52.0, 10.0, 2.0)
+svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 3.0)
+assert svc._service["/Settings/BmsPresent"] == 1 and svc._service["/Link/NetworkStatus"] == 1
+svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 500.0)
+assert svc._service["/Settings/BmsPresent"] == 0 and svc._service["/Link/NetworkStatus"] == 4
 loop = GLib.MainLoop()
 proc = subprocess.Popen([sys.executable, "-c", CLIENT], stdout=subprocess.PIPE, text=True)
 def poll():

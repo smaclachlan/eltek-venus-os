@@ -124,12 +124,16 @@ def _unix(dt: Optional[datetime]) -> Optional[int]:
 
 
 def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
-                max_units: int, window: Optional[WindowState] = None) -> Dict[str, Any]:
+                max_units: int, window: Optional[WindowState] = None,
+                link_active: Optional[bool] = None) -> Dict[str, Any]:
     """Every non-writable path -> value. ``None`` means invalid on D-Bus.
 
     ``window`` is the phase 2 charge-window state (None: no window control).
+    ``link_active`` says whether DVCC wrote within link_timeout_s, independent
+    of the window (``ControlPolicy.link_active``); None falls back to
+    ``decision.source == "dvcc"``.
     """
-    dvcc = decision.source == "dvcc"
+    dvcc = (decision.source == "dvcc") if link_active is None else bool(link_active)
     units = list(snapshot.units)
     first = units[0] if units else None
     p = {}  # type: Dict[str, Any]
@@ -539,7 +543,10 @@ class FlatpackDbusService:
 
     def publish(self, snapshot: ShelfSnapshot, decision: Decision, now: float,
                 window: Optional[WindowState] = None) -> None:
-        paths = build_paths(snapshot, decision, self.cfg, self.max_units, window)
+        policy = getattr(self._driver, "policy", None)
+        link_active = policy.link_active(now) if policy is not None else None
+        paths = build_paths(snapshot, decision, self.cfg, self.max_units, window,
+                            link_active)
         if window is None:
             # No window controller: the override paths are owned by the write callbacks.
             paths.pop("/Control/OverrideExpires", None)

@@ -136,6 +136,13 @@ class ControlPolicy:
         if seen:
             self._link_seen_at = now
 
+    def link_active(self, now: float) -> bool:
+        """True if DVCC has written within ``link_timeout_s``. Independent of
+        mode and of the charge window (DVCC keeps writing while parked)."""
+        if self._link_seen_at is None or not _finite(now):
+            return False
+        return now - self._link_seen_at <= self.limits.link_timeout_s
+
     def _volts(self, v: float) -> float:
         return _clamp(v, MIN_VOLTAGE_V, self.limits.max_voltage_v)
 
