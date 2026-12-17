@@ -30,16 +30,11 @@ from flatpack2.dbusservice import (  # noqa: E402
     settings_table,
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
+from flatpack2.link import LinkConfigurator, resolve_interface  # noqa: E402
 from flatpack2.shelf import ShelfManager  # noqa: E402
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units  # noqa: E402
 from flatpack2.store import DEFAULT_STORE_PATH, UnitStore  # noqa: E402
-from flatpack2.transport import (  # noqa: E402
-    LinkConfigurator,
-    LoopbackPair,
-    SocketCanTransport,
-    TransportError,
-    resolve_interface,
-)
+from flatpack2.transport import LoopbackPair, SocketCanTransport, TransportError  # noqa: E402
 from flatpack2.window import WindowController  # noqa: E402
 
 log = logging.getLogger("dbus-eltek-flatpack2")
@@ -233,7 +228,7 @@ def main(argv=None, sleep=None):
             return fail_slowly(sleep)
         cfg = config_mod.replace_interface(cfg, ifname)
         # Link configuration is done by the supervisor (rate-limited, re-done on link loss).
-        transport = SocketCanTransport(ifname, bitrate=config_mod.BITRATE, configure_link=False)
+        transport = SocketCanTransport(ifname)
         supervisor = SocketCanSupervisor(transport, LinkConfigurator(), config_mod.BITRATE,
                                          config_mod.RESTART_MS)
 

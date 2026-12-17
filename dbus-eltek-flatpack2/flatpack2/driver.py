@@ -19,8 +19,9 @@ from typing import Any, Callable, List, Optional
 
 from .control import ControlPolicy, Decision
 from .guard import RateLimitedLog
+from .link import LinkConfigurator
 from .shelf import ShelfManager, ShelfSnapshot
-from .transport import CanTransport, LinkConfigurator, SocketCanTransport, TransportError
+from .transport import CanTransport, SocketCanTransport, TransportError
 from .window import ScheduleSlot, WindowController, WindowState
 
 log = logging.getLogger(__name__)
