@@ -6,14 +6,16 @@ from flatpack2 import config
 BASE = os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2")
 
 
-def load_with(tmp_path, text, require_interface=False):
+def load_with(tmp_path, text, require_interface=False, require_current=None):
     p = tmp_path / "config.ini"
     p.write_text(text)
-    return config.load(str(p), base_dir=BASE, require_interface=require_interface)
+    rc = require_interface if require_current is None else require_current
+    return config.load(str(p), base_dir=BASE, require_interface=require_interface,
+                       require_current=rc)
 
 
 def load_defaults():
-    return config.load(base_dir=BASE, require_interface=False)
+    return config.load(base_dir=BASE, require_interface=False, require_current=False)
 
 
 def test_defaults():
@@ -119,3 +121,9 @@ def test_max_current_required_for_the_service(tmp_path):
 def test_max_current_not_required_for_simulate(tmp_path):
     # --simulate (require_interface=False) runs without site settings.
     assert load_with(tmp_path, "", require_interface=False).limits.max_current_a > 0
+
+
+def test_max_current_required_even_with_interface_override(tmp_path):
+    # --interface supplies the port, but the service still needs a current limit.
+    with pytest.raises(config.ConfigError, match="max_current_a is not set"):
+        load_with(tmp_path, "", require_interface=False, require_current=True)

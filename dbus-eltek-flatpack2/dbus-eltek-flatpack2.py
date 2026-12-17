@@ -188,7 +188,8 @@ def main(argv=None, sleep=None):
     try:
         # --interface / --simulate supply the interface themselves.
         cfg = config_mod.load(args.config,
-                              require_interface=not (args.interface or args.simulate))
+                              require_interface=not (args.interface or args.simulate),
+                              require_current=not args.simulate)
         if args.interface:
             cfg = config_mod.replace_interface(cfg, args.interface)
     except config_mod.InterfaceNotSetError as exc:

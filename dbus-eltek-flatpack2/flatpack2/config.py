@@ -91,11 +91,14 @@ def _read(paths: List[str]) -> configparser.ConfigParser:
     return parser
 
 
-def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> Config:
+def parse(parser: configparser.ConfigParser, require_interface: bool = True,
+          require_current: bool = True) -> Config:
     """Turn a populated parser into a validated Config.
 
     ``require_interface=False`` skips the empty ``[can] interface`` check, for
     callers that supply the interface another way (``--interface``, simulation).
+    ``require_current=False`` skips the ``[limits] max_current_a`` check; only
+    simulation and the CLI (which never sets a current) may skip it.
     """
     raw = {}  # type: Dict[str, Dict[str, str]]
     for section in parser.sections():
@@ -131,7 +134,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
             "'cat /etc/venus/canbus_ports' and 'ip -details link show type can'. "
             "Never use the BMS-Can (Pylontech) port.")
 
-    if require_interface and not raw.get("limits", {}).get("max_current_a", ""):
+    if require_current and not raw.get("limits", {}).get("max_current_a", ""):
         raise ConfigError(
             "[limits] max_current_a is not set. Set it in config.ini to the lowest "
             "current rating of the Flatpack2 DC cabling, fuse or busbar (A). DVCC limits "
@@ -160,7 +163,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None,
-         require_interface: bool = True) -> Config:
+         require_interface: bool = True, require_current: bool = True) -> Config:
     """Load defaults, then merge ``path`` (or ``config.ini`` in ``base_dir``) over them.
 
     ``base_dir`` defaults to the directory above this package, where
@@ -176,7 +179,7 @@ def load(path: Optional[str] = None, base_dir: Optional[str] = None,
         user = os.path.join(base, USER_FILE)
         if os.path.isfile(user):
             files.append(user)
-    return parse(_read(files), require_interface)
+    return parse(_read(files), require_interface, require_current)
 
 
 def replace_interface(cfg: Config, interface: str) -> Config:

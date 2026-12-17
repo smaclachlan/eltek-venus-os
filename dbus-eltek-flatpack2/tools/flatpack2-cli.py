@@ -621,7 +621,7 @@ def open_transport(spec: str, configure_link: bool) -> SocketCanTransport:
 def main(argv: Optional[List[str]] = None, runner: Runner = default_runner) -> int:
     args = build_parser().parse_args(argv)
     try:
-        cfg = config.load(args.config, require_interface=False)
+        cfg = config.load(args.config, require_interface=False, require_current=False)
         if args.interface:
             cfg = config.replace_interface(cfg, args.interface)
         if not cfg.interface:
