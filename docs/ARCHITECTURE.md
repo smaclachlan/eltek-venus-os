@@ -174,7 +174,7 @@ Alternator paths: `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power`, `/Dc/0/Temper
 
 Writes to `/Link/*` are accepted via the `onchangecallback` and forwarded to `ControlPolicy.update_link` with a timestamp. *Every* write refreshes the timestamp, even if the value is unchanged. velib's `SetValue` skips the callback when the value is equal, so these two paths use an item class whose `is_equal` is always False (DVCC keepalive rewrites must reach the policy).
 
-Custom diagnostic paths (not shown by GUI; useful via dbus-spy/MQTT/Node-RED): `/Units/Count`, `/Units/<n>/Serial`, `/Units/<n>/Id`, `/Units/<n>/Online`, `/Units/<n>/Voltage`, `/Units/<n>/Current`, `/Units/<n>/AcVoltage`, `/Units/<n>/TempIntake`, `/Units/<n>/TempExhaust`, `/Units/<n>/State`, `/Units/<n>/Warnings`, `/Units/<n>/Alarms`, `/Units/<n>/AlarmText`, `/Units/<n>/MaxCurrent`, `/Units/<n>/Model`, `/Units/<n>/PartNumber`. Use slots 0..N-1 sized to `max_units` (config, default 4), pre-created.
+Custom diagnostic paths (not shown by GUI; useful via dbus-spy/MQTT/Node-RED): `/Units/Count`, `/Units/<n>/Serial`, `/Units/<n>/Id`, `/Units/<n>/Online`, `/Units/<n>/Voltage`, `/Units/<n>/Current`, `/Units/<n>/AcVoltage`, `/Units/<n>/TempIntake`, `/Units/<n>/TempExhaust`, `/Units/<n>/State`, `/Units/<n>/Warnings`, `/Units/<n>/Alarms`, `/Units/<n>/AlarmText`, `/Units/<n>/MaxCurrent`, `/Units/<n>/Model`, `/Units/<n>/PartNumber`. Use slots 0..N-1 sized to `max_units` (config, default 4), pre-created. `max_units` limits only the diagnostic slots: every unit is controlled; units without a slot are counted in `/Units/NotShown`.
 `/Control/Source` (dvcc/standalone/fallback/off), `/Control/TargetVoltage`, `/Control/TargetCurrent`.
 
 Settings (localsettings via `SettingsDevice`), under `/Settings/Devices/eltek_flatpack2_<ifname>/`: `ClassAndVrmInstance` (default `alternator:40`, using the standard Venus instance mechanism), `CustomName`, `Mode`, `ChargeCurrentLimit`, `EnergyOut`.
@@ -264,7 +264,7 @@ Precedence, highest first:
 ### 7.3 Parking (`shelf.py`)
 
 - `ShelfManager.set_parked(all_units: bool)` parks or releases every unit. Per unit: `park(id, park_voltage_v=45.6)` every `park_keepalive_s=3.5`, release with `release(id)` (repeat 3x, 1 s apart; release is idempotent). A unit counts as parked if it acks (`ParkAck`) **or** reports ~0 A with state 0x10/0x04 alternating. Some units don't ack (PROTOCOL.md), so a missing ack is not a failure. While parked, no setpoint current is allocated to that unit (`_carrying_units()` excludes it). The setpoint broadcast continues (it keeps logins alive), at `off_voltage_v` (43.5 V) as belt and braces.
-- Mode Off, override-off, schedule-closed, `soc_target` and `clock_invalid` all just park. **No EEPROM write is ever tied to the window.**
+- Mode Off, override-off, schedule-closed, `soc_target` and `clock_invalid` all just park. **No EEPROM write is ever tied to the window.** Parking and the fail-safe write are independent: no ordering between them.
 - Parking is not latched: if the driver stops, a parked unit resumes ~5 s after the last keepalive, at its EEPROM default (the fail-safe below).
 
 ### 7.3a Comms-failure fail-safe (EEPROM default voltage)

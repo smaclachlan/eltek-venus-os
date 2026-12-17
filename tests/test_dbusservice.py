@@ -74,7 +74,7 @@ def test_three_units_under_dvcc():
     assert p["/Link/NetworkStatus"] == NETWORK_SLAVE and p["/Settings/BmsPresent"] == 1
     assert p["/Control/Source"] == "dvcc"
     assert p["/Control/TargetVoltage"] == 53.0 and p["/Control/TargetCurrent"] == 30.0
-    assert p["/Units/Count"] == 3 and p["/Units/Ignored"] == 0
+    assert p["/Units/Count"] == 3 and p["/Units/NotShown"] == 0
     assert p["/Units/0/Serial"] == "1A2B3C4D0001" and p["/Units/2/Id"] == 3
     assert p["/Units/1/Online"] == 1 and p["/Units/1/AcVoltage"] == 230
     assert p["/Units/0/AlarmText"] == ""
@@ -110,7 +110,7 @@ def test_mains_bits_do_not_raise_victron_alarms():
 def test_slot_overflow_ignored_but_counted():
     s = snap([uv(i) for i in range(1, 6)])
     p = build_paths(s, DVCC, CFG, 3)
-    assert p["/Units/Count"] == 5 and p["/Units/Ignored"] == 2
+    assert p["/Units/Count"] == 5 and p["/Units/NotShown"] == 2
     assert "/Units/3/Serial" not in p and p["/Units/2/Id"] == 3
     assert p["/Connected"] == 1
 

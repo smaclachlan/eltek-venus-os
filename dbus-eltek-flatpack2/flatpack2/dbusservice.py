@@ -180,7 +180,7 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/FailsafeVoltage"] = _r(fs.voltage_v, 2)
 
     p["/Units/Count"] = snapshot.known_count
-    p["/Units/Ignored"] = max(0, snapshot.known_count - max_units)
+    p["/Units/NotShown"] = max(0, snapshot.known_count - max_units)
     for n in range(max_units):
         base = f"/Units/{n}/"
         u = units[n] if n < len(units) else None
