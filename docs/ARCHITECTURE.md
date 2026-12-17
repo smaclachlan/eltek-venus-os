@@ -130,7 +130,7 @@ class ShelfManager:
     def tick(self, now: float) -> List[Frame]                     # periodic work
     def set_output(self, voltage_v: float, total_current_a: Optional[float]) -> None
     @property units -> Dict[bytes, Unit]      # keyed by serial
-    def snapshot(self) -> ShelfSnapshot       # immutable aggregate for the D-Bus layer
+    def snapshot(self, now: float) -> ShelfSnapshot  # immutable aggregate; staleness evaluated at `now`
 ```
 
 Behaviour (timings from PROTOCOL.md section 8; all in `ShelfConfig`, defaults below):
@@ -158,8 +158,10 @@ Rules, in priority order:
 1. `mode_on=False` -> voltage = `limits.off_voltage_v` (default 43.5 V, below any LFP/Li bank's resting voltage, so the rectifier sources ~0 A), current = minimum. source `off`, state 0. (Phase 2 replaces this with parking.)
 2. A DVCC write was seen within `link_timeout_s` (default 90 s; Victron requires ChargeCurrent rewritten at least every 60 s): voltage = `min(link_voltage, max_voltage_v)`, current = `min(link_current, user_current_limit, max_current_a)`. source `dvcc`, state 252 (External control).
 3. DVCC has *never* written since start and `limits.standalone_allowed`: use configured `standalone_voltage_v` / `standalone_current_a`. source `standalone`, state 3 (Bulk).
-4. Otherwise (link went stale): `fallback_voltage_v` / `fallback_current_a`. source `fallback`, state 2 (Fault) with an error code.
+4. DVCC has never written and we are within `startup_grace_s` (default 60 s) of the first `decide()`: fallback values, source `startup`, state 3, **no** error. This avoids a spurious fault on every boot.
+5. Otherwise (link went stale, or never arrived after the grace period): `fallback_voltage_v` / `fallback_current_a`. source `fallback`, state 2 (Fault) with an error code.
 - **Invariants (must have tests)**: the output voltage is never above `max_voltage_v`, never below 43.5; current is never above `max_current_a`; NaN/None inputs never propagate.
+- Partial DVCC writes: keep the last valid value of each component; a component never written uses the fallback value. Invalid (NaN/inf/None) writes do not refresh the link timestamp.
 - Defaults: `max_voltage_v=53.5`, `ovp_voltage_v=55.5` (must be >= max+1.0, else config error), `fallback_voltage_v=52.0`, `fallback_current_a=10`, `standalone_allowed=False`.
 
 ### 3.5 `dbusservice.py`
