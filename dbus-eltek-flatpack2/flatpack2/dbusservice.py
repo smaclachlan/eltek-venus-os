@@ -22,13 +22,23 @@ Verified against ext/velib_python:
 import logging
 import math
 import re
+import time
 from dataclasses import replace
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from . import protocol
 from .config import Config
 from .control import ControlPolicy, Decision
 from .shelf import ShelfSnapshot
+from .window import (
+    DAY_EVERY,
+    OVERRIDE_AUTO,
+    OVERRIDE_OFF,
+    OVERRIDE_ON,
+    ScheduleSlot,
+    WindowState,
+)
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +73,7 @@ ENERGY_PERSIST_S = 15 * 60
 
 UNIT_FIELDS = ("Serial", "Id", "Online", "Voltage", "Current", "AcVoltage", "TempIntake",
                "TempExhaust", "State", "Warnings", "Alarms", "AlarmText", "MaxCurrent",
-               "Model", "PartNumber")
+               "Model", "PartNumber", "Parked", "ParkConfirmed")
 
 _TEXT = {
     "/Dc/0/Voltage": "{:.2f}V",
@@ -108,9 +118,17 @@ def empty_snapshot() -> ShelfSnapshot:
         total_capability_a=None)
 
 
+def _unix(dt: Optional[datetime]) -> Optional[int]:
+    """Naive local datetime -> unix timestamp (None stays None)."""
+    return None if dt is None else int(dt.timestamp())
+
+
 def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
-                max_units: int) -> Dict[str, Any]:
-    """Every non-writable path -> value. ``None`` means invalid on D-Bus."""
+                max_units: int, window: Optional[WindowState] = None) -> Dict[str, Any]:
+    """Every non-writable path -> value. ``None`` means invalid on D-Bus.
+
+    ``window`` is the phase 2 charge-window state (None: no window control).
+    """
     dvcc = decision.source == "dvcc"
     units = list(snapshot.units)
     first = units[0] if units else None
@@ -129,7 +147,9 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Dc/0/Power"] = _r(snapshot.total_power_w, 0)
     p["/Dc/0/Temperature"] = snapshot.max_exhaust_c
     # No unit online -> nothing is charging: report Off rather than a stale state.
-    p["/State"] = decision.state if snapshot.online_count >= 1 else 0
+    # Parked (window closed, or every unit commanded parked) is Off too.
+    parked = decision.park or (bool(units) and all(u.parked for u in units))
+    p["/State"] = decision.state if snapshot.online_count >= 1 and not parked else 0
     p["/ErrorCode"] = decision.error_code
 
     # DVCC active: we are controlled by another device -> Slave. Otherwise
@@ -144,6 +164,12 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/Source"] = decision.source
     p["/Control/TargetVoltage"] = _r(decision.voltage_v, 2)
     p["/Control/TargetCurrent"] = _r(decision.current_a, 1)
+    p["/Control/WindowOpen"] = None if window is None else int(window.open)
+    p["/Control/WindowReason"] = None if window is None else window.reason
+    p["/Control/NextChange"] = None if window is None else _unix(window.next_change)
+    p["/Control/OverrideExpires"] = None if window is None else _unix(window.override_expires)
+    p["/Control/EepromWrites"] = snapshot.eeprom_writes
+    p["/Control/EepromBudgetExceeded"] = int(snapshot.eeprom_budget_exceeded)
 
     p["/Units/Count"] = snapshot.known_count
     p["/Units/Ignored"] = max(0, snapshot.known_count - max_units)
@@ -170,7 +196,117 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
         p[base + "MaxCurrent"] = _r(u.capability_a, 1)
         p[base + "Model"] = u.model
         p[base + "PartNumber"] = u.part_number
+        p[base + "Parked"] = int(u.parked)
+        p[base + "ParkConfirmed"] = int(u.park_confirmed)
     return p
+
+
+# --------------------------------------------------------------------------
+# Charge window inputs (pure helpers)
+# --------------------------------------------------------------------------
+
+ESS_SLOTS = 5
+SETTINGS_SERVICE = "com.victronenergy.settings"
+SYSTEM_SERVICE = "com.victronenergy.system"
+SCHEDULED_CHARGE_PATH = "/Control/ScheduledCharge"
+_SCHEDULE_BASE = "/Settings/CGwacs/BatteryLife/Schedule/Charge"
+
+
+def schedule_paths() -> List[str]:
+    return [f"{_SCHEDULE_BASE}/{n}/{f}" for n in range(ESS_SLOTS)
+            for f in ("Day", "Start", "Duration")]
+
+
+def _int_or_none(v: Any) -> Optional[int]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return None
+    return int(v)
+
+
+def slots_from_values(values: Dict[str, Any]) -> List[ScheduleSlot]:
+    """ESS schedule settings ({path: value}) -> enabled slots.
+
+    A slot needs numeric Day, Start and Duration; missing/None values (service
+    absent) or a negative Day (disabled in Victron's encoding) drop the slot.
+    """
+    slots = []  # type: List[ScheduleSlot]
+    for n in range(ESS_SLOTS):
+        day, start, dur = (_int_or_none(values.get(f"{_SCHEDULE_BASE}/{n}/{f}"))
+                           for f in ("Day", "Start", "Duration"))
+        if day is None or start is None or dur is None or day < 0:
+            continue
+        slots.append(ScheduleSlot(day, start, dur))
+    return slots
+
+
+def parse_sim_schedule(text: str) -> ScheduleSlot:
+    """'HH:MM+HOURS' -> an every-day slot (dev use: --sim-schedule)."""
+    m = re.fullmatch(r"\s*(\d{1,2}):(\d{2})\+(\d+(?:\.\d+)?)\s*", text)
+    if not m:
+        raise ValueError(f"expected HH:MM+HOURS, got {text!r}")
+    hh, mm, hours = int(m.group(1)), int(m.group(2)), float(m.group(3))
+    if hh > 23 or mm > 59 or not 0 < hours <= 24:
+        raise ValueError(f"schedule out of range: {text!r}")
+    return ScheduleSlot(DAY_EVERY, hh * 3600 + mm * 60, int(hours * 3600))
+
+
+def override_expiry(mode: int, timeout_s: Any, now_unix: float) -> float:
+    """Unix expiry for a new override write: now + timeout, or 0 (= never)."""
+    if mode == OVERRIDE_AUTO or not _finite_number(timeout_s) or timeout_s <= 0:
+        return 0.0
+    return float(now_unix) + float(timeout_s)
+
+
+def expiry_to_datetime(expires_unix: Any) -> Optional[datetime]:
+    """Persisted unix expiry (0/None = none) -> naive local datetime."""
+    if not _finite_number(expires_unix) or expires_unix <= 0:
+        return None
+    return datetime.fromtimestamp(float(expires_unix))
+
+
+class EssScheduleMonitor:
+    """Watches the ESS charge schedule and ``/Control/ScheduledCharge`` via velib's
+    DbusMonitor and reports changes. Missing services or paths read as an empty
+    schedule / ``None``; DbusMonitor rescans when the services (re)appear.
+    ``monitor`` is injectable for tests (anything with ``get_value``)."""
+
+    def __init__(self, on_schedule: Callable[[List[ScheduleSlot]], None],
+                 on_scheduled_charge: Callable[[Optional[int]], None],
+                 monitor: Any = None) -> None:
+        self._on_schedule = on_schedule
+        self._on_scheduled_charge = on_scheduled_charge
+        self._slots = None  # type: Optional[List[ScheduleSlot]]
+        self._charge = None  # type: Optional[int]
+        self._first = True
+        if monitor is None:
+            from dbusmonitor import DbusMonitor  # lazy: needs dbus
+
+            dummy = {"code": None, "whenToLog": "configChange", "accessLevel": None}
+            tree = {SETTINGS_SERVICE: {p: dummy for p in schedule_paths()},
+                    SYSTEM_SERVICE: {SCHEDULED_CHARGE_PATH: dummy}}
+            monitor = DbusMonitor(tree, self._changed, self._device_event,
+                                  self._device_event)
+        self._monitor = monitor
+        self.refresh()
+
+    def _changed(self, *args: Any) -> None:
+        self.refresh()
+
+    def _device_event(self, *args: Any) -> None:
+        self.refresh()
+
+    def refresh(self) -> None:
+        values = {p: self._monitor.get_value(SETTINGS_SERVICE, p) for p in schedule_paths()}
+        slots = slots_from_values(values)
+        raw = self._monitor.get_value(SYSTEM_SERVICE, SCHEDULED_CHARGE_PATH)
+        charge = _int_or_none(raw)
+        if self._first or slots != self._slots:
+            self._slots = slots
+            self._on_schedule(slots)
+        if self._first or charge != self._charge:
+            self._charge = charge
+            self._on_scheduled_charge(charge)
+        self._first = False
 
 
 class MemorySettings:
@@ -195,12 +331,15 @@ class FlatpackDbusService:
     """velib glue. Construct after the DBusGMainLoop is set; call ``publish`` at 1 Hz."""
 
     def __init__(self, cfg: Config, policy: ControlPolicy, clock: Callable[[], float],
-                 bus: Any = None, settings: Any = None) -> None:
+                 bus: Any = None, settings: Any = None,
+                 time_fn: Callable[[], float] = time.time) -> None:
         from vedbus import VeDbusItemExport, VeDbusService  # lazy: needs dbus
 
         self.cfg = cfg
         self.policy = policy
         self._clock = clock
+        self._time = time_fn
+        self._driver = None  # type: Any
         self.ifname = sanitize_ifname(cfg.can.interface)
         self.max_units = cfg.max_units
         self.name = "com.victronenergy.alternator.eltek_" + self.ifname
@@ -216,6 +355,7 @@ class FlatpackDbusService:
         self._last_energy_t = None  # type: Optional[float]
         self._last_persist_t = clock()
         self._energy_kwh = float(self.settings["EnergyOut"])
+        self._persisted_writes = int(self.settings["EepromWrites"])
 
         instance = parse_instance(self.settings["ClassAndVrmInstance"])
         svc = self._service
@@ -241,6 +381,15 @@ class FlatpackDbusService:
           onchangecallback=self._on_link_voltage)
         w("/Link/ChargeCurrent", None, writeable=True, itemtype=AlwaysNotifyItem,
           onchangecallback=self._on_link_current)
+        # Charge window override (ARCHITECTURE 7.4). Rewriting the same value
+        # must reach the callback: it refreshes the TTL (automation keepalive).
+        mode, expires = self._restored_override()
+        w("/Control/Override", mode, writeable=True, itemtype=AlwaysNotifyItem,
+          onchangecallback=self._on_override)
+        w("/Control/OverrideTimeout", int(self.settings["OverrideTimeout"]), writeable=True,
+          onchangecallback=self._on_override_timeout)
+        self._service["/Control/OverrideExpires"] = (
+            None if expires is None else int(expires.timestamp()))
         svc.register()
         log.info("Registered %s (DeviceInstance %d)", self.name, instance)
 
@@ -258,6 +407,10 @@ class FlatpackDbusService:
             "Mode": [base + "/Mode", 1, 0, 0],
             "ChargeCurrentLimit": [base + "/ChargeCurrentLimit", float(lim.max_current_a), 0, 0],
             "EnergyOut": [base + "/EnergyOut", 0.0, 0, 0],
+            "Override": [base + "/Override", 0, 0, 2],
+            "OverrideTimeout": [base + "/OverrideTimeout", 0, 0, 0],
+            "OverrideExpires": [base + "/OverrideExpires", 0, 0, 0],
+            "EepromWrites": [base + "/EepromWrites", 0, 0, 0],
         }
         return SettingsDevice(self._service.dbusconn if bus is None else bus, supported,
                               self._on_setting_changed, timeout=10)
@@ -268,7 +421,9 @@ class FlatpackDbusService:
         return {"ClassAndVrmInstance": ["", DEFAULT_CLASS_AND_INSTANCE, 0, 0],
                 "CustomName": ["", "", 0, 0], "Mode": ["", 1, 0, 0],
                 "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
-                "EnergyOut": ["", 0.0, 0, 0]}
+                "EnergyOut": ["", 0.0, 0, 0], "Override": ["", 0, 0, 2],
+                "OverrideTimeout": ["", 0, 0, 0], "OverrideExpires": ["", 0, 0, 0],
+                "EepromWrites": ["", 0, 0, 0]}
 
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
         """A setting changed in localsettings (e.g. by the GUI): mirror it."""
@@ -314,6 +469,54 @@ class FlatpackDbusService:
         self.policy.update_link(None, float(value), self._clock())
         return True
 
+    def _restored_override(self):
+        """Persisted override -> (mode, expiry datetime or None). An expiry that
+        lapsed while we were down is kept: WindowController reverts it on the
+        first evaluation (and the driver then clears the setting)."""
+        mode = _int_or_none(self.settings["Override"])
+        if mode not in (OVERRIDE_AUTO, OVERRIDE_ON, OVERRIDE_OFF):
+            mode = OVERRIDE_AUTO
+        if mode == OVERRIDE_AUTO:
+            return OVERRIDE_AUTO, None
+        return mode, expiry_to_datetime(self.settings["OverrideExpires"])
+
+    def _on_override(self, path: str, value: Any) -> bool:
+        if isinstance(value, bool) or value not in (OVERRIDE_AUTO, OVERRIDE_ON, OVERRIDE_OFF):
+            return False
+        mode = int(value)
+        expiry = override_expiry(mode, self._service["/Control/OverrideTimeout"], self._time())
+        self.settings["Override"] = mode
+        self.settings["OverrideExpires"] = int(expiry)
+        self._service["/Control/OverrideExpires"] = int(expiry) if expiry else None
+        if self._driver is not None:
+            self._driver.set_override(mode, expiry_to_datetime(expiry))
+        return True
+
+    def _on_override_timeout(self, path: str, value: Any) -> bool:
+        if not _finite_number(value) or value < 0:
+            return False
+        self.settings["OverrideTimeout"] = int(value)
+        return True
+
+    def clear_override(self) -> None:
+        """The override expired and the window reverted to auto: forget it."""
+        self.settings["Override"] = OVERRIDE_AUTO
+        self.settings["OverrideExpires"] = 0
+        self._service["/Control/Override"] = OVERRIDE_AUTO
+        self._service["/Control/OverrideExpires"] = None
+        log.info("override expired; reverted to auto")
+
+    def bind(self, driver: Any) -> None:
+        """Connect the driver: push the restored override now, new writes later."""
+        self._driver = driver
+        mode, expires = self._restored_override()
+        driver.set_override(mode, expires)
+
+    @property
+    def initial_eeprom_writes(self) -> int:
+        """Persisted EEPROM write count, for ShelfManager(initial_eeprom_writes=)."""
+        return self._persisted_writes
+
     # -- driver-facing API ------------------------------------------------
 
     @property
@@ -334,8 +537,15 @@ class FlatpackDbusService:
                 n += 1
         return n
 
-    def publish(self, snapshot: ShelfSnapshot, decision: Decision, now: float) -> None:
-        paths = build_paths(snapshot, decision, self.cfg, self.max_units)
+    def publish(self, snapshot: ShelfSnapshot, decision: Decision, now: float,
+                window: Optional[WindowState] = None) -> None:
+        paths = build_paths(snapshot, decision, self.cfg, self.max_units, window)
+        if window is None:
+            # No window controller: the override paths are owned by the write callbacks.
+            paths.pop("/Control/OverrideExpires", None)
+        if snapshot.eeprom_writes != self._persisted_writes:
+            self._persisted_writes = snapshot.eeprom_writes
+            self.settings["EepromWrites"] = self._persisted_writes
         self._integrate_energy(snapshot.total_power_w, now)
         paths["/History/EnergyOut"] = round(self._energy_kwh, 3)
         self.apply(paths)
@@ -365,5 +575,7 @@ def with_resolved_interface(cfg: Config, ifname: str) -> Config:
     return replace(cfg, can=replace(cfg.can, interface=ifname))
 
 
-__all__: List[str] = ["FlatpackDbusService", "MemorySettings", "build_paths", "empty_snapshot",
-                      "parse_instance", "sanitize_ifname", "with_resolved_interface"]
+__all__: List[str] = ["EssScheduleMonitor", "FlatpackDbusService", "MemorySettings",
+                      "build_paths", "empty_snapshot", "expiry_to_datetime", "override_expiry",
+                      "parse_instance", "parse_sim_schedule", "sanitize_ifname",
+                      "slots_from_values", "with_resolved_interface"]

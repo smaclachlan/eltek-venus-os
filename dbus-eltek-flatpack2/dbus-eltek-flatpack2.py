@@ -21,8 +21,10 @@ for _p in ("/opt/victronenergy/dbus-systemcalc-py/ext/velib_python",
 from flatpack2 import config as config_mod  # noqa: E402
 from flatpack2.control import ControlPolicy  # noqa: E402
 from flatpack2.dbusservice import (  # noqa: E402
+    EssScheduleMonitor,
     FlatpackDbusService,
     MemorySettings,
+    parse_sim_schedule,
     with_resolved_interface,
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
@@ -35,6 +37,7 @@ from flatpack2.transport import (  # noqa: E402
     TransportError,
     resolve_interface,
 )
+from flatpack2.window import WindowController  # noqa: E402
 
 log = logging.getLogger("dbus-eltek-flatpack2")
 
@@ -48,6 +51,9 @@ def parse_args(argv=None):
     ap.add_argument("--interface", help="override [can] interface (name or driver:<name>)")
     ap.add_argument("--simulate", type=int, metavar="N",
                     help="run N simulated rectifiers in-process; no CAN hardware needed")
+    ap.add_argument("--sim-schedule", metavar="HH:MM+HOURS",
+                    help="with --simulate: fake every-day charge window (e.g. 01:00+6) "
+                         "instead of reading the ESS schedule from localsettings")
     ap.add_argument("--debug", action="store_true")
     return ap.parse_args(argv)
 
@@ -56,6 +62,16 @@ def main(argv=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    sim_slot = None
+    if args.sim_schedule:
+        if not args.simulate:
+            log.error("--sim-schedule needs --simulate")
+            return 2
+        try:
+            sim_slot = parse_sim_schedule(args.sim_schedule)
+        except ValueError as exc:
+            log.error("--sim-schedule: %s", exc)
+            return 2
     try:
         cfg = config_mod.load(args.config)
         if args.interface:
@@ -94,7 +110,6 @@ def main(argv=None):
         supervisor = SocketCanSupervisor(transport, LinkConfigurator(), cfg.can.bitrate,
                                          cfg.can.restart_ms, cfg.can.configure_link)
 
-    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file))
     policy = ControlPolicy(cfg.limits)
 
     settings = None
@@ -106,6 +121,9 @@ def main(argv=None):
             log.warning("no localsettings service: using in-memory settings (simulate)")
             settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
+    # EEPROM write count survives restarts (budget/wear visibility).
+    shelf = ShelfManager(cfg.shelf, IdStore(cfg.units_file),
+                         initial_eeprom_writes=service.initial_eeprom_writes)
 
     watch = {"id": None}
 
@@ -121,7 +139,19 @@ def main(argv=None):
 
     driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
-                    on_reopen=ensure_watch)
+                    on_reopen=ensure_watch, window=WindowController(cfg.window),
+                    off_default_v=cfg.window.off_default_voltage_v,
+                    on_default_v=cfg.on_default_voltage,
+                    on_override_reverted=service.clear_override)
+    service.bind(driver)          # restores the persisted override; routes new writes
+    if sim_slot is not None:
+        driver.set_schedule([sim_slot])
+        log.info("simulated charge window: %s", args.sim_schedule)
+    else:
+        # ESS schedule + /Control/ScheduledCharge from localsettings / systemcalc.
+        # Absent services read as an empty schedule (-> no_schedule_policy).
+        ess_monitor = EssScheduleMonitor(  # noqa: F841  (kept alive for its callbacks)
+            driver.set_schedule, driver.set_scheduled_charge)
 
     if supervisor is not None:
         driver.link_ok = supervisor.recover(clock())
