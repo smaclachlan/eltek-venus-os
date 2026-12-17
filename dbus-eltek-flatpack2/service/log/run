@@ -1,0 +1,5 @@
+#!/bin/sh
+# multilog: timestamped (tai64n), 25000-byte files, keep 4.
+# /var/log is a tmpfs on Venus OS, so the directory must be recreated after a reboot.
+mkdir -p /var/log/dbus-eltek-flatpack2
+exec multilog t s25000 n4 /var/log/dbus-eltek-flatpack2

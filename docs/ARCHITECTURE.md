@@ -119,7 +119,7 @@ bitrate of ports with an active profile. The port's profile must be set to
 **Disabled** in *Settings -> Services -> VE.Can port*. The driver then
 configures 125 kbit/s itself. If the link later goes down or the bitrate
 changes under us, log it, reconfigure (rate-limited to once per 30 s), and
-carry on. This is a **hardware verification item**: see section 8.
+carry on. `LinkConfigurator.ensure()` is rate-limited as a whole (30 s); the mainloop additionally checks `is_link_up()` (cheap sysfs read) every tick and catches `TransportError` from send/recv (ENETDOWN) to trigger `ensure()` + reopen. This is a **hardware verification item**: see section 8.
 
 ### 3.3 `shelf.py` (pure state machine, clock injected)
 
@@ -130,16 +130,16 @@ class ShelfManager:
     def tick(self, now: float) -> List[Frame]                     # periodic work
     def set_output(self, voltage_v: float, total_current_a: Optional[float]) -> None
     @property units -> Dict[bytes, Unit]      # keyed by serial
-    def snapshot(self) -> ShelfSnapshot       # immutable aggregate for the D-Bus layer
+    def snapshot(self, now: float) -> ShelfSnapshot  # immutable aggregate; staleness evaluated at `now`
 ```
 
 Behaviour (timings from PROTOCOL.md section 8; all in `ShelfConfig`, defaults below):
 - **Discovery**: on `Hello` or `LoginRequest`, register the unit (serial). Assign `unit_id` via `IdStore`. Respect a unit's existing ID if it arrives on `0x05XX4400` with XX != 0; otherwise allocate the lowest free 1..0x3F. Persist the serial->id map (JSON file, atomic write; path configurable, default `/data/etc/dbus-eltek-flatpack2/units.json`).
-- **Login**: send `login()` for every known unit on discovery and every `login_refresh_s=5`. Expiry on the rectifier side is about 15 s.
+- **Login**: send `login()` for every known unit on discovery and every `login_refresh_s=5`. Expiry on the rectifier side is ~12.8 s (YAML) to ~15 s (PROTOCOL.md); 5 s refresh gives margin for both.
 - **Enumeration prompt**: at startup, then every `enum_interval_s=30`.
 - **Setpoint broadcast** every `setpoint_interval_s=1.0` once at least one unit is logged in. measured_v = median of fresh units' voltages (fallback: target). Current field = `total_current / n_carrying_units` (D4: all units carry in v1), capped at each unit's last known capability. `None` = no limit (`FF FF`) only if config allows it; the default sends the configured max.
 - **Polling**: capability every `capability_interval_s=30` per unit. Identity once per unit (model, part number, build date). Warnings/alarms when status state is 08/0C, and every `alarm_poll_s=30` otherwise.
-- **Staleness**: a unit with no `Status` for `stale_s=5` is `online=False`. Remove it from the active count, but keep it in the registry.
+- **Staleness**: a unit with no `Status` for `stale_s=3` (reference YAML online timeout) is `online=False`. Remove it from the active count, but keep it in the registry.
 - **Default-voltage (D3)**: if `cfg.default_voltage_v` is set, send `write_default_voltage()` once per process lifetime after the first unit logs in, and again when a new serial is discovered. EEPROM wear note in the code. Never send it if the value is outside 43.5..57.6 V or above `cfg.max_voltage_v`.
 - Snapshot aggregates: total current, bus voltage (median), total power, AC input V (mean), max temperatures, worst state, OR of alarm/warning bits, online count, total available capability.
 - **Phase-2 hook**: `Unit.parked: bool` (always False in v1), and the carrying-unit set is computed by one method `_carrying_units()` that phase 2 overrides.
@@ -158,8 +158,10 @@ Rules, in priority order:
 1. `mode_on=False` -> voltage = `limits.off_voltage_v` (default 43.5 V, below any LFP/Li bank's resting voltage, so the rectifier sources ~0 A), current = minimum. source `off`, state 0. (Phase 2 replaces this with parking.)
 2. A DVCC write was seen within `link_timeout_s` (default 90 s; Victron requires ChargeCurrent rewritten at least every 60 s): voltage = `min(link_voltage, max_voltage_v)`, current = `min(link_current, user_current_limit, max_current_a)`. source `dvcc`, state 252 (External control).
 3. DVCC has *never* written since start and `limits.standalone_allowed`: use configured `standalone_voltage_v` / `standalone_current_a`. source `standalone`, state 3 (Bulk).
-4. Otherwise (link went stale): `fallback_voltage_v` / `fallback_current_a`. source `fallback`, state 2 (Fault) with an error code.
+4. DVCC has never written and we are within `startup_grace_s` (default 60 s) of the first `decide()`: fallback values, source `startup`, state 3, **no** error. This avoids a spurious fault on every boot.
+5. Otherwise (link went stale, or never arrived after the grace period): `fallback_voltage_v` / `fallback_current_a`. source `fallback`, state 2 (Fault) with an error code.
 - **Invariants (must have tests)**: the output voltage is never above `max_voltage_v`, never below 43.5; current is never above `max_current_a`; NaN/None inputs never propagate.
+- Partial DVCC writes: keep the last valid value of each component; a component never written uses the fallback value. Invalid (NaN/inf/None) writes do not refresh the link timestamp.
 - Defaults: `max_voltage_v=53.5`, `ovp_voltage_v=55.5` (must be >= max+1.0, else config error), `fallback_voltage_v=52.0`, `fallback_current_a=10`, `standalone_allowed=False`.
 
 ### 3.5 `dbusservice.py`
@@ -170,9 +172,9 @@ Mandatory/generic paths: `/Mgmt/ProcessName`, `/Mgmt/ProcessVersion`, `/Mgmt/Con
 
 Alternator paths: `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power`, `/Dc/0/Temperature` (max exhaust temp), `/State`, `/ErrorCode`, `/Mode` (writable 1/4, persisted), `/Link/NetworkMode` (writable), `/Link/ChargeVoltage` (writable), `/Link/ChargeCurrent` (writable), `/Link/NetworkStatus`, `/Settings/ChargeCurrentLimit` (writable, persisted; default = configured max), `/Settings/BmsPresent`, `/Settings/DeviceFunction` = 0, `/Settings/OutputBattery` = 0, `/Alarms/LowVoltage`, `/Alarms/HighVoltage`, `/Alarms/HighTemperature` (0/1/2), `/History/EnergyOut` (kWh, integrated, persisted every 15 min).
 
-Writes to `/Link/*` are accepted via the `onchangecallback` and forwarded to `ControlPolicy.update_link` with a timestamp. *Every* write refreshes the timestamp, even if the value is unchanged. velib calls the callback for every SetValue, so verify this.
+Writes to `/Link/*` are accepted via the `onchangecallback` and forwarded to `ControlPolicy.update_link` with a timestamp. *Every* write refreshes the timestamp, even if the value is unchanged. velib's `SetValue` skips the callback when the value is equal, so these two paths use an item class whose `is_equal` is always False (DVCC keepalive rewrites must reach the policy).
 
-Custom diagnostic paths (not shown by GUI; useful via dbus-spy/MQTT/Node-RED): `/Units/Count`, `/Units/<n>/Serial`, `/Units/<n>/Id`, `/Units/<n>/Online`, `/Units/<n>/Voltage`, `/Units/<n>/Current`, `/Units/<n>/AcVoltage`, `/Units/<n>/TempIntake`, `/Units/<n>/TempExhaust`, `/Units/<n>/State`, `/Units/<n>/Warnings`, `/Units/<n>/Alarms`, `/Units/<n>/AlarmText`, `/Units/<n>/MaxCurrent`, `/Units/<n>/Model`, `/Units/<n>/PartNumber`. Use slots 0..N-1 sized to `max_units` (config, default 4), pre-created.
+Custom diagnostic paths (not shown by GUI; useful via dbus-spy/MQTT/Node-RED): `/Units/Count`, `/Units/<n>/Serial`, `/Units/<n>/Id`, `/Units/<n>/Online`, `/Units/<n>/Voltage`, `/Units/<n>/Current`, `/Units/<n>/AcVoltage`, `/Units/<n>/TempIntake`, `/Units/<n>/TempExhaust`, `/Units/<n>/State`, `/Units/<n>/Warnings`, `/Units/<n>/Alarms`, `/Units/<n>/AlarmText`, `/Units/<n>/MaxCurrent`, `/Units/<n>/Model`, `/Units/<n>/PartNumber`. Use slots 0..N-1 sized to `max_units` (config, default 4), pre-created. `max_units` limits only the diagnostic slots: every unit is controlled; units without a slot are counted in `/Units/NotShown`.
 `/Control/Source` (dvcc/standalone/fallback/off), `/Control/TargetVoltage`, `/Control/TargetCurrent`.
 
 Settings (localsettings via `SettingsDevice`), under `/Settings/Devices/eltek_flatpack2_<ifname>/`: `ClassAndVrmInstance` (default `alternator:40`, using the standard Venus instance mechanism), `CustomName`, `Mode`, `ChargeCurrentLimit`, `EnergyOut`.
@@ -192,14 +194,14 @@ Mapping from ShelfSnapshot+Decision to the path dict must be a **pure function**
 
 ### 3.7 Packaging
 
-- Installed to `/data/etc/dbus-eltek-flatpack2/`. `install.sh` symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
+- Installed to `/data/etc/dbus-eltek-flatpack2/`. `config.ini` is an overlay on `config.default.ini`; `install.sh` creates a commented stub (never a full copy, so updated defaults still apply). `install.sh` symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
 - `service/run`: `exec 2>&1; exec python3 /data/etc/dbus-eltek-flatpack2/dbus-eltek-flatpack2.py`.
 - `service/log/run`: `exec multilog t s25000 n4 /var/log/dbus-eltek-flatpack2`.
 - Layout must also work as a kwindrem SetupHelper package later (phase 2): keep install logic in `install.sh`.
 
 ### 3.8 `tools/flatpack2-cli.py`
 
-`scan` (listen + enumeration prompt, print units), `info <serial|id>` (identity, capability, alarms), `sniff` (decoded live view), `set-default-voltage <V> --yes-i-understand` (refuses without the flag, refuses out of range). It must refuse to run if the daemon is running on the same interface (check `svstat` / a pidfile lock), unless `--force` is given.
+`scan` (listen + enumeration prompt, print units), `info <serial|id>` (identity, capability, alarms), `sniff` (decoded live view), `set-default-voltage <V> --yes-i-understand` (refuses without the flag, refuses out of range). Phase 2 validation: `park <id|serial|all> [--seconds N]` (keepalives for N s, default 30, prints acks and current, then releases), `release <id|serial|all>`, `read-default-voltage` (EXPERIMENTAL; prints the replies or `no reply: readback not supported by this firmware`). It refuses to transmit while the driver service is up (`svstat` shows `: up`), unless `--force` is given; listen-only `sniff` is allowed. Before `info`/`set-default-voltage` it logs units in using their reported IDs (lowest free ID for units without one), since logged-out units cannot be addressed.
 
 ---
 
@@ -222,7 +224,7 @@ Mapping from ShelfSnapshot+Decision to the path dict must be a **pure function**
 
 `SimulatedRectifier(serial, model='FLATPACK2 48/2000 HE', max_current_a=41.7)`:
 emits hello when logged out, login request every ~16 s; accepts login (stores
-ID); status every 200 ms (ESP shows ~0.2 s; confirm from the YAML) with a simple
+ID); status every 100 ms (reference YAML: ~10 Hz per unit) with a simple
 model: output voltage tracks the setpoint when logged in, else the EEPROM
 default; current from a `LoadModel` (a constant-voltage battery with internal
 resistance, shared between units); login expires 15 s after the last addressed
@@ -231,11 +233,72 @@ fault injection (`set_alarm_bits`, `go_silent`). `SimulatedShelf` hosts N units
 on one transport. It can also run standalone on a socketcan interface
 (`python -m flatpack2.simulator vcan0 --units 3`).
 
-## 7. Phase 2 (not in v1)
+## 7. Phase 2: charge window and off-state
 
-Efficiency parking (50/80% band, 30 s averaging and hold), redundancy N+1,
-make-before-break duty rotation, park keepalive 3.5 s, `Mode=Off` -> park all.
-Optional gui-v2 plugin. SetupHelper package.
+Owner's use case: one Flatpack2 per bank (more later), charging only inside a
+daily tariff window, and **off outside it without an AC isolator**.
+
+### 7.1 Decisions
+
+| # | Decision |
+|---|----------|
+| P1 | The window comes from the **ESS scheduled-charge slots**. **External control overrides** them (Home Assistant / Node-RED via D-Bus or MQTT). |
+| P2 | Off = **park** every unit. The EEPROM default voltage is **not** used as a per-window switch (rated EEPROM endurance is ~10k cycles and the implementation is unknown, so no recurring writes). Instead the owner chooses one **comms-failure fail-safe** (7.3a), written once. |
+| P3 | One shelf = one bank = one CAN bus. Multi-bank grouping on a single bus is out of scope. |
+| P4 | The multi-unit efficiency manager is deferred (phase 3), but per-unit parking and the `_carrying_units()` hook are built now. |
+| P5 | gui-v2 device page (Venus >= 3.70; the owner runs 3.86) is last and non-critical. |
+
+### 7.2 Effective on/off (`window.py`, pure)
+
+```
+WindowController.evaluate(now: datetime) -> WindowState   # wall clock only; no monotonic dependency
+WindowState(open, reason, next_change, override_mode, override_expires, override_reverted)
+```
+Precedence, highest first:
+1. `/Mode` = 4 (Off): off, reason `mode_off`. This is the user's master switch, as in v1.
+2. External override (`/Control/Override`): 1 = force on, 2 = force off, 0 = auto. An optional TTL (`/Control/OverrideTimeout`, seconds, 0 = no expiry) reverts to auto when it lapses, so a dead automation can't hold a state forever. The override and its expiry (wall-clock) are persisted in localsettings across restarts.
+3. Auto: the ESS schedule. The **window is time-based**, evaluated by the driver from `/Settings/CGwacs/BatteryLife/Schedule/Charge/{0..4}/{Day,Start,Duration}` with Victron's day encoding (negative = disabled; 0-6 Sun..Sat; 7 every day; 8 weekdays; 9 weekend), local time, and windows that cross midnight (start + duration > 24 h). It does **not** depend on `/Control/ScheduledCharge` (which also drops when the SoC target is reached).
+   - Inside the window, if `respect_ess_soc_target` (default true) and `com.victronenergy.system /Control/ScheduledCharge` == 0 while the time window is open (ESS says the SoC target is reached), the units are parked (reason `soc_target`). If the path is unavailable, ignore it.
+   - No enabled slots and no override: behaviour is set by `no_schedule_policy` = `on` (default, v1 behaviour) | `off`.
+
+### 7.3 Parking (`shelf.py`)
+
+- `ShelfManager.set_parked(all_units: bool)` parks or releases every unit. Per unit: `park(id, park_voltage_v=45.6)` every `park_keepalive_s=3.5`, release with `release(id)` (repeat 3x, 1 s apart; release is idempotent). A unit counts as parked if it acks (`ParkAck`) **or** reports ~0 A with state 0x10/0x04 alternating. Some units don't ack (PROTOCOL.md), so a missing ack is not a failure. While parked, no setpoint current is allocated to that unit (`_carrying_units()` excludes it). The setpoint broadcast continues (it keeps logins alive), at `off_voltage_v` (43.5 V) as belt and braces.
+- Mode Off, override-off, schedule-closed, `soc_target` and `clock_invalid` all just park. **No EEPROM write is ever tied to the window.** Parking and the fail-safe write are independent: no ordering between them.
+- Parking is not latched: if the driver stops, a parked unit resumes ~5 s after the last keepalive, at its EEPROM default (the fail-safe below).
+
+### 7.3a Comms-failure fail-safe (EEPROM default voltage)
+
+The EEPROM default is what a rectifier outputs (at full current) whenever no controller is logging it in: driver stopped or crashed, CAN fault, GX rebooting. The owner chooses, in `config.ini`:
+
+```
+[failsafe]
+mode = off            ; off | charge
+charge_voltage = 52.0 ; used when mode = charge
+```
+
+- `off` (**default**): EEPROM default = 43.5 V, the lowest the rectifier accepts. That is below any LFP/Li bank's resting voltage, so the unit delivers ~0 A. Never charges without the driver, so no expensive charging, and parking failures are covered too. Trade-off: no Flatpack charging at all until the driver is back.
+- `charge`: EEPROM default = `charge_voltage` (43.5..`max_voltage_v`). The system keeps charging at a safe voltage without the driver, at any time of day (tariff windows are not enforced).
+- Written by the driver only when a logged-in unit's persisted `default_v` (units JSON) differs from the configured value (>0.005 V) or is unknown (new serial). In practice: commissioning, a config change, a replaced unit. A restart with an unchanged value writes nothing (EEPROM is non-volatile).
+- Wear guards (all persisted, wall clock, so they survive crash loops): `eeprom_write_budget_per_day` (default **4**) rolling 24 h; per-serial `default_write_min_interval_s`; and a lifetime cap `eeprom_lifetime_cap` (default **100** driver writes per store); over it the driver refuses further writes and raises `/Control/EepromBudgetExceeded` (the CLI can still write, deliberately). With an implausible clock (<2025) nothing is pruned.
+- Legacy `[shelf] default_voltage = X` maps to `mode = charge, charge_voltage = X` (deprecation warning); empty maps to "driver never writes EEPROM".
+- `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage` are published read-only.
+
+### 7.4 Control and D-Bus changes
+
+- `ControlPolicy.decide(..., window: Optional[WindowState])`: closed gives a decision with source = the window reason (`mode_off`, `override_off`, `schedule_closed`, `soc_target`, `no_schedule`), state 0, current 0, voltage `off_voltage_v` and `park=True`. `Decision` gains `park`.
+- **Clock sanity**: the schedule needs Venus local time. If the wall clock is implausible (year < 2025, e.g. after a boot without NTP or RTC), the driver treats the window as closed with reason `clock_invalid` (park); overrides and `/Mode` Off still apply, and `no_schedule` (which needs no clock) is not affected. The driver re-evaluates every tick, so override expiry and clock recovery take effect within 100 ms.
+- **EEPROM guard tripped**: the write is skipped and `/Control/EepromBudgetExceeded` = 1; nothing else changes (parking and control are independent of EEPROM writes).
+- New D-Bus paths: `/Control/Override` (w), `/Control/OverrideTimeout` (w), `/Control/OverrideExpires` (unix ts or null), `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix ts), `/Control/EepromWrites`, `/Control/EepromBudgetExceeded`, `/Control/FailsafeMode`, `/Control/FailsafeVoltage`, `/Units/<n>/Parked`, `/Units/<n>/ParkConfirmed`.
+- The driver reads the ESS schedule settings and `/Control/ScheduledCharge` via velib `DBusMonitor` (or `SettingsDevice` read-only). Wall clock comes from `datetime.now()` (Venus local time); everything else stays monotonic.
+
+### 7.5 Hardware verification additions
+
+Park/release on the real unit (ack or not, LEDs dark, 0 A); fail-safe observed by stopping the service (unit settles at the configured fail-safe voltage within ~15 s, or ~5 s after the last park keepalive); whether `0x28 0x15` reads the default back (grammar suggests read = write op - 1; CLI `read-default-voltage`, experimental).
+
+### 7.6 Later (phase 3)
+
+Efficiency manager (50/80% band, N+1, make-before-break rotation); SetupHelper / `/data/apps` packaging; multi-bank grouping.
 
 ## 8. Hardware verification items (owner, on the Cerbo)
 
