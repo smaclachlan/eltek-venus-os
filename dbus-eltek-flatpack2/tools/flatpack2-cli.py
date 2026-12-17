@@ -59,7 +59,7 @@ MIN_LOGGED_IN_S = 10.0
 LOGIN_REFRESH_S = 3.5
 STATUS_MAX_AGE_S = 5.0
 _INTERFACE_RE = re.compile(r"[A-Za-z0-9_.:-]+")    # i.e. ^[A-Za-z0-9_.:-]+$
-DEFAULT_PARK_VOLTAGE = 45.6     # ShelfConfig.park_voltage_v
+DEFAULT_PARK_VOLTAGE = 45.6     # shelf.PARK_VOLTAGE_V
 PARK_KEEPALIVE_S = 3.5
 RELEASE_REPEATS = 3
 

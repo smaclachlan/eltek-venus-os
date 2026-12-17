@@ -9,7 +9,7 @@ section 3.3.
 
 Frame ordering inside ``tick``: setpoint, park keepalives, releases, logins,
 enumeration prompt, default-voltage write, read-back, then at most one poll.
-At most ``ShelfConfig.max_frames_per_tick`` frames are sent per tick; anything
+At most ``MAX_FRAMES_PER_TICK`` frames are sent per tick; anything
 that does not fit stays due and is sent on a later tick.
 
 Send contract (ARCHITECTURE 9): ``tick(now, send)`` hands each frame to
@@ -39,74 +39,76 @@ STATE_SEVERITY = {
 }
 
 
-#: Observed rectifier behaviour these timings must respect (docs/PROTOCOL.md,
-#: upstream bench data). A login lapses ~12.8-15 s after the last addressed
-#: frame; a parked unit resumes ~5 s after the last park keepalive. If either
-#: refresh runs late, the unit silently falls back (to its EEPROM default, or
-#: back to charging). config.py enforces the hard limits below.
-LOGIN_EXPIRY_MIN_S = 12.8
-PARK_RESUME_MIN_S = 5.0
-LOGIN_REFRESH_MAX_S = 8.0        # hard limit: leaves >4 s margin to expiry
-LOGIN_REFRESH_WARN_S = 6.0
-PARK_KEEPALIVE_MAX_S = 4.5       # hard limit: 0.5 s margin to resume
-PARK_KEEPALIVE_WARN_S = 4.0
+# Timings and thresholds. Fixed on purpose: a wrong value makes a rectifier
+# silently fall back to its EEPROM default or resume charging, so none of them
+# is configurable. Observed behaviour (docs/PROTOCOL.md, upstream bench data):
+# a login lapses 12.8-15 s after the last addressed frame, and a parked unit
+# resumes ~5 s after the last park keepalive.
 
-
-@dataclass
-class ShelfConfig:
-    # Must stay well below LOGIN_EXPIRY_MIN_S (see above); validated in config.py.
-    login_refresh_s: float = 5.0
-    login_seen_window_s: float = 60.0   # stop logging in units silent for longer
-    # Conservative: below the shortest observed expiry, so we never believe a
-    # unit is logged in after it has actually lapsed.
-    login_valid_s: float = 12.0
-    # Enumeration (upstream): wait ``enum_startup_delay_s`` after start, then
-    # ``enum_startup_count`` prompts ``enum_startup_spacing_s`` apart, then one
-    # every ``enum_interval_s``.
-    enum_startup_delay_s: float = 4.0
-    enum_interval_s: float = 30.0
-    enum_startup_count: int = 3
-    enum_startup_spacing_s: float = 1.5
-    # A departed unit's ID is not handed to another serial for this long
-    # (upstream ``address_reuse_ms``).
-    address_reuse_s: float = 30.0
-    setpoint_interval_s: float = 1.0
-    capability_interval_s: float = 30.0
-    alarm_poll_s: float = 30.0
-    alarm_poll_active_s: float = 5.0    # while state is warning/alarm
-    identity_retry_s: float = 10.0
-    identity_max_attempts: int = 3
-    stale_s: float = 3.0
-    max_frames_per_tick: int = 4
-    max_voltage_v: float = 53.5
-    ovp_voltage_v: float = 55.5
-    max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
-    allow_unlimited_current: bool = False  # total None -> FF FF instead of the cap
-    failsafe_v: Optional[float] = None   # EEPROM fail-safe voltage; None: never written
-    # Fail-safe write preconditions (ARCHITECTURE 9): a unit must have been
-    # logged in for this long and refreshed this often.
-    failsafe_min_refreshes: int = 3
-    failsafe_min_logged_in_s: float = 10.0
-    # Read the EEPROM default back before and after writing it (experimental
-    # frame, unverified on hardware until the CLI bench test).
-    readback: bool = False
-    # phase 2 (ARCHITECTURE 7.3)
-    park_voltage_v: float = 45.6
-    # Must stay below PARK_RESUME_MIN_S (see above); validated in config.py.
-    park_keepalive_s: float = 3.5
-    release_repeats: int = 3
-    release_spacing_s: float = 1.0
-    eeprom_lifetime_cap: int = 100
-
-
+#: Re-send each login this often: well inside the 12.8 s expiry.
+LOGIN_REFRESH_S = 5.0
+#: Believe a unit is logged in for this long after our last login: below the
+#: shortest observed expiry, so a lapsed login is never trusted.
+LOGIN_VALID_S = 12.0
+#: Stop refreshing the login of a unit that has been silent this long.
+LOGIN_GIVE_UP_S = 60.0
+#: A unit with no status frame for this long is offline (status comes ~10 Hz).
+STALE_S = 3.0
+#: Setpoint broadcast period; upstream sends it about once a second.
+SETPOINT_INTERVAL_S = 1.0
+#: Park keepalive period: 1.5 s inside the ~5 s resume time.
+PARK_KEEPALIVE_S = 3.5
+#: Voltage held while parked: below any resting battery, so the unit sources ~0 A.
+PARK_VOLTAGE_V = 45.6
+#: A release is sent this many times, this far apart, as one frame can be lost.
+RELEASE_REPEATS = 3
+RELEASE_SPACING_S = 1.0
+#: Enumeration (upstream timings): wait ENUM_DELAY_S after start, then
+#: ENUM_PROMPTS prompts ENUM_SPACING_S apart, then one every ENUM_INTERVAL_S.
+ENUM_DELAY_S = 4.0
+ENUM_PROMPTS = 3
+ENUM_SPACING_S = 1.5
+ENUM_INTERVAL_S = 30.0
+#: Capability and warning/alarm polls: slow-changing, so every 30 s; alarm bits
+#: every 5 s while a unit reports a warning or alarm.
+CAPABILITY_POLL_S = 30.0
+ALARM_POLL_S = 30.0
+ALARM_POLL_ACTIVE_S = 5.0
+#: Identity strings never change: ask 3 times, 10 s apart, then give up.
+IDENTITY_RETRY_S = 10.0
+IDENTITY_MAX_ATTEMPTS = 3
+#: Frames sent per tick at most: keeps a burst from flooding the CAN bus.
+MAX_FRAMES_PER_TICK = 4
+#: A departed unit's id is not given to another serial for this long (upstream
+#: ``address_reuse_ms``): the old unit may still be on the bus, silent.
+ADDRESS_REUSE_S = 30.0
+#: Fail-safe write preconditions: the unit has been logged in this long, with
+#: this many login refreshes, so it surely holds its login (the write is
+#: broadcast and needs a logged-in unit).
+SETTLE_S = 10.0
+SETTLE_REFRESHES = 3
 #: An EEPROM default read back within this of the wanted value counts as equal.
 FAILSAFE_TOLERANCE_V = 0.05
 #: How long to wait for a read-back answer before falling back to the store.
 READBACK_TIMEOUT_S = 2.0
+#: Driver writes allowed per store (~1% of the EEPROM's rated life).
+LIFETIME_CAP = 100
 #: Minimum seconds between "write blocked" log lines.
 BLOCKED_LOG_S = 3600.0
 #: Minimum seconds between attempts to save a store that failed to save.
 SAVE_RETRY_S = 30.0
+
+
+@dataclass
+class ShelfConfig:
+    """What a user or the driver legitimately sets (see ``config.py``)."""
+    max_voltage_v: float = 53.5
+    ovp_voltage_v: float = 55.5
+    #: EEPROM fail-safe voltage the units fall back to; None: never written.
+    failsafe_v: Optional[float] = None
+    #: Read the EEPROM default back before writing (experimental frame).
+    readback: bool = False
+    max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
 
 
 # --------------------------------------------------------------------------
@@ -283,7 +285,7 @@ class ShelfManager:
             elif u.parked:
                 u.parked = False
                 u.park_sent_at = None
-                u.release_left = max(1, self.cfg.release_repeats)
+                u.release_left = max(1, RELEASE_REPEATS)
                 u.release_sent_at = None
 
     def on_frame(self, frame: Frame, now: float) -> List[Frame]:
@@ -334,7 +336,6 @@ class ShelfManager:
         self._refresh_online(now)
         if self._boot_t is None:
             self._boot_t = now
-        cfg = self.cfg
         # candidates: (frame, commit callback)
         cands = []  # type: List[Tuple[Frame, Callable[[], None]]]
 
@@ -355,7 +356,7 @@ class ShelfManager:
             cands.append(poll)
 
         out = []  # type: List[Frame]
-        for frame, commit in cands[:max(0, cfg.max_frames_per_tick)]:
+        for frame, commit in cands[:max(0, MAX_FRAMES_PER_TICK)]:
             try:
                 ok = bool(send(frame))
             except Exception:   # noqa: BLE001  (a send must never break the state machine)
@@ -431,18 +432,18 @@ class ShelfManager:
         return [u for u in self._units.values()
                 if not u.parked and self._is_logged_in(u, now)
                 and u.last_status_at is not None
-                and now - u.last_status_at <= self.cfg.login_valid_s]
+                and now - u.last_status_at <= LOGIN_VALID_S]
 
     # -- internals -----------------------------------------------------------
 
     def _is_logged_in(self, u: Unit, now: float) -> bool:
         return (u.logged_in_at is not None and u.unit_id is not None
-                and now - u.logged_in_at <= self.cfg.login_valid_s)
+                and now - u.logged_in_at <= LOGIN_VALID_S)
 
     def _refresh_online(self, now: float) -> None:
         for u in self._units.values():
             u.online = (u.last_status_at is not None
-                        and now - u.last_status_at <= self.cfg.stale_s)
+                        and now - u.last_status_at <= STALE_S)
 
     def _unit_by_id(self, unit_id: Optional[int]) -> Optional[Unit]:
         serial = self._by_id.get(unit_id) if unit_id is not None else None
@@ -454,7 +455,7 @@ class ShelfManager:
     def _addr_recent(self, uid: int, now: float) -> bool:
         """Something was heard at this CAN address within ``address_reuse_s``."""
         heard = self._id_heard.get(uid)
-        return heard is not None and now - heard < self.cfg.address_reuse_s
+        return heard is not None and now - heard < ADDRESS_REUSE_S
 
     def _addr_quiet(self, uid: int, now: float) -> bool:
         """Nothing heard at this address for ``address_reuse_s``; an address
@@ -463,7 +464,7 @@ class ShelfManager:
         heard = self._id_heard.get(uid)
         if heard is None:
             heard = self._boot_t if self._boot_t is not None else now
-        return now - heard >= self.cfg.address_reuse_s
+        return now - heard >= ADDRESS_REUSE_S
 
     def _choose_id(self, serial: bytes, now: float) -> Optional[int]:
         """Pick the unit ID for ``serial``: its current ID, else the ID in our
@@ -581,7 +582,7 @@ class ShelfManager:
         if not self._have_output or self._target_v is None:
             return None
         if (self._last_setpoint is not None
-                and now - self._last_setpoint < cfg.setpoint_interval_s):
+                and now - self._last_setpoint < SETPOINT_INTERVAL_S):
             return None
         carrying = self._carrying_units(now)
         if not [u for u in self._units.values() if self._is_logged_in(u, now)]:
@@ -590,7 +591,7 @@ class ShelfManager:
         cap = min(caps + [cfg.max_unit_current_a])
         n = len(carrying)   # logged-in, unparked units (online or not)
         if self._total_current is None:
-            per = None if cfg.allow_unlimited_current else cap
+            per = cap
         else:
             per = min(self._total_current / n, cap) if n else 0.0
         if per is not None:
@@ -604,14 +605,13 @@ class ShelfManager:
         return frame, commit
 
     def _login_candidates(self, now: float):
-        cfg = self.cfg
         due = []
         for u in self._units.values():
             if u.unit_id is None or u.last_seen_at is None:
                 continue
-            if now - u.last_seen_at > cfg.login_seen_window_s:
+            if now - u.last_seen_at > LOGIN_GIVE_UP_S:
                 continue
-            if u.logged_in_at is None or now - u.logged_in_at >= cfg.login_refresh_s:
+            if u.logged_in_at is None or now - u.logged_in_at >= LOGIN_REFRESH_S:
                 due.append(u)
         due.sort(key=lambda u: (u.logged_in_at if u.logged_in_at is not None else -math.inf,
                                 u.unit_id))
@@ -627,14 +627,13 @@ class ShelfManager:
         """Boot: wait ``enum_startup_delay_s``, then ``enum_startup_count``
         prompts ``enum_startup_spacing_s`` apart, then every ``enum_interval_s``
         (upstream timings)."""
-        cfg = self.cfg
         if self._enum_last is None:
             boot = self._boot_t if self._boot_t is not None else now
-            due = now - boot >= cfg.enum_startup_delay_s
-        elif self._enum_sent < cfg.enum_startup_count:
-            due = now - self._enum_last >= cfg.enum_startup_spacing_s
+            due = now - boot >= ENUM_DELAY_S
+        elif self._enum_sent < ENUM_PROMPTS:
+            due = now - self._enum_last >= ENUM_SPACING_S
         else:
-            due = now - self._enum_last >= cfg.enum_interval_s
+            due = now - self._enum_last >= ENUM_INTERVAL_S
         if not due:
             return None
 
@@ -644,28 +643,26 @@ class ShelfManager:
         return protocol.enumeration_prompt(), commit
 
     def _park_candidates(self, now: float):
-        cfg = self.cfg
         res = []
         for u in sorted(self._units.values(), key=lambda x: x.unit_id or 0):
             if not u.parked or u.unit_id is None or not self._is_logged_in(u, now):
                 continue
-            if u.park_sent_at is not None and now - u.park_sent_at < cfg.park_keepalive_s:
+            if u.park_sent_at is not None and now - u.park_sent_at < PARK_KEEPALIVE_S:
                 continue
 
             def commit(u: Unit = u) -> None:
                 u.park_sent_at = now
-            res.append((protocol.park(u.unit_id, cfg.park_voltage_v), commit))
+            res.append((protocol.park(u.unit_id, PARK_VOLTAGE_V), commit))
         return res
 
     def _release_candidates(self, now: float):
-        cfg = self.cfg
         res = []
         for u in sorted(self._units.values(), key=lambda x: x.unit_id or 0):
             if (u.parked or u.release_left <= 0 or u.unit_id is None
                     or not self._is_logged_in(u, now)):
                 continue
             if (u.release_sent_at is not None
-                    and now - u.release_sent_at < cfg.release_spacing_s):
+                    and now - u.release_sent_at < RELEASE_SPACING_S):
                 continue
 
             def commit(u: Unit = u) -> None:
@@ -676,7 +673,7 @@ class ShelfManager:
 
     def _write_blocked(self) -> bool:
         """The lifetime cap is reached: the driver writes no more EEPROM."""
-        return self.store.lifetime_writes >= self.cfg.eeprom_lifetime_cap
+        return self.store.lifetime_writes >= LIFETIME_CAP
 
     @staticmethod
     def _matches(a: Optional[float], b: Optional[float]) -> bool:
@@ -684,13 +681,11 @@ class ShelfManager:
 
     def _settled(self, u: Unit, now: float) -> bool:
         """Online, has sent a status frame since its latest login, and has been
-        logged in for ``failsafe_min_logged_in_s`` with at least
-        ``failsafe_min_refreshes`` refreshes."""
-        cfg = self.cfg
+        logged in for ``SETTLE_S`` with at least ``SETTLE_REFRESHES`` refreshes."""
         return bool(u.online and self._is_logged_in(u, now) and u.session_status_seen
                     and u.session_start is not None
-                    and u.session_refreshes >= cfg.failsafe_min_refreshes
-                    and now - u.session_start >= cfg.failsafe_min_logged_in_s)
+                    and u.session_refreshes >= SETTLE_REFRESHES
+                    and now - u.session_start >= SETTLE_S)
 
     def _failsafe_decide(self, u: Unit) -> None:
         """No read-back answer: the store's record for this serial decides."""
@@ -733,7 +728,7 @@ class ShelfManager:
                                    "or not saving)")
             return None
         if self._write_blocked():
-            self._log_blocked(now, f"EEPROM lifetime cap ({self.cfg.eeprom_lifetime_cap} "
+            self._log_blocked(now, f"EEPROM lifetime cap ({LIFETIME_CAP} "
                                    "writes) reached; use the CLI to write deliberately")
             return None
 
@@ -770,23 +765,22 @@ class ShelfManager:
 
     def _poll_candidate(self, now: float):
         """Pick the single most overdue poll across all online units."""
-        cfg = self.cfg
         best = None
         for u in self._units.values():
             if not u.online or u.unit_id is None:
                 continue
-            items = [(("cap", 0), cfg.capability_interval_s,
+            items = [(("cap", 0), CAPABILITY_POLL_S,
                       protocol.read_capability(u.unit_id))]
             for sel in (protocol.SEL_MODEL, protocol.SEL_PART_NUMBER, protocol.SEL_BUILD_YEAR,
                         protocol.SEL_BUILD_MONTH, protocol.SEL_BUILD_DAY):
                 if self._identity_has(u, sel):
                     continue
-                if u.identity_attempts.get(sel, 0) >= cfg.identity_max_attempts:
+                if u.identity_attempts.get(sel, 0) >= IDENTITY_MAX_ATTEMPTS:
                     continue
-                items.append((("id", sel), cfg.identity_retry_s,
+                items.append((("id", sel), IDENTITY_RETRY_S,
                               protocol.read_identity(u.unit_id, sel)))
             active = u.state in (protocol.STATE_WARNING, protocol.STATE_ALARM)
-            bits_iv = cfg.alarm_poll_active_s if active else cfg.alarm_poll_s
+            bits_iv = ALARM_POLL_ACTIVE_S if active else ALARM_POLL_S
             items.append((("bits", 0x04), bits_iv, protocol.read_warnings(u.unit_id)))
             items.append((("bits", 0x08), bits_iv, protocol.read_alarms(u.unit_id)))
             for key, interval, frame in items:

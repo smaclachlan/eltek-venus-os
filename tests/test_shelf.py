@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2"))
 
 from flatpack2 import protocol as p
+from flatpack2 import shelf as shelf_mod
 from flatpack2.protocol import Frame
 from flatpack2.shelf import ShelfConfig, ShelfManager
 from flatpack2.store import UnitStore
@@ -58,6 +59,15 @@ def identity(uid, sel, payload):
 WALL0 = 1.8e9   # a plausible wall clock; tests run on simulated seconds from here
 
 
+@pytest.fixture(autouse=True)
+def quiet_shelf(monkeypatch):
+    """No boot enumeration and no settle wait unless a test asks for them."""
+    monkeypatch.setattr(shelf_mod, "ENUM_PROMPTS", 0)
+    monkeypatch.setattr(shelf_mod, "ENUM_INTERVAL_S", 1e9)
+    monkeypatch.setattr(shelf_mod, "SETTLE_S", 0.0)
+    monkeypatch.setattr(shelf_mod, "SETTLE_REFRESHES", 0)
+
+
 class TimedManager(ShelfManager):
     """ShelfManager whose ``tick`` defaults to an always-successful send."""
 
@@ -67,10 +77,6 @@ class TimedManager(ShelfManager):
 
 
 def make(**kw):
-    # Most tests are not about the strict fail-safe settle rules (tested in
-    # their own section below), so those default to "no wait" here.
-    kw.setdefault("failsafe_min_refreshes", 0)
-    kw.setdefault("failsafe_min_logged_in_s", 0.0)
     cfg = ShelfConfig(**kw)
     return TimedManager(cfg, UnitStore()), cfg
 
@@ -197,7 +203,7 @@ def test_id_exhaustion():
 # ---------------------------------------------------------------- login refresh
 
 def test_login_refresh_cadence():
-    m, _ = make(enum_startup_count=0, enum_interval_s=1e9)
+    m, _ = make()
     m.on_frame(hello(S1), 0.0)
     logins = lambda t: [f for f in m.tick(t) if f.can_id == 0x05004804]  # noqa: E731
     assert logins(1.0) == [] and logins(4.9) == []
@@ -207,7 +213,7 @@ def test_login_refresh_cadence():
 
 
 def test_login_stops_for_units_long_gone():
-    m, _ = make(enum_startup_count=0, enum_interval_s=1e9)
+    m, _ = make()
     m.on_frame(hello(S1), 0.0)
     m.on_frame(status(1), 0.0)
     assert any(f.can_id == 0x05004804 for f in m.tick(55.0))
@@ -219,27 +225,23 @@ def test_login_stops_for_units_long_gone():
 
 # ---------------------------------------------------------------- enumeration
 
-def test_enumeration_cadence():
-    m, _ = make()
-    enum = p.enumeration_prompt()
-    times = [t * 0.1 for t in range(0, 400)]
-    sent = [round(t, 1) for t in times if enum in m.tick(t)]
-    assert sent[:3] == [4.0, 5.5, 7.0]   # 4 s delay, then 3 prompts 1.5 s apart
-    assert sent[3:] == [37.0]            # then every 30 s
+@pytest.fixture
+def real_enum(monkeypatch):
+    monkeypatch.setattr(shelf_mod, "ENUM_PROMPTS", 3)
+    monkeypatch.setattr(shelf_mod, "ENUM_INTERVAL_S", 30.0)
 
 
-def test_enumeration_second_cycle():
+def test_enumeration_cadence(real_enum):
     m, _ = make()
     enum = p.enumeration_prompt()
-    sent = [t / 2 for t in range(0, 200) if enum in m.tick(t / 2)]
+    sent = [round(k * 0.1, 1) for k in range(1000) if enum in m.tick(k * 0.1)]
+    # 4 s delay, 3 prompts 1.5 s apart, then every 30 s
     assert sent == [4.0, 5.5, 7.0, 37.0, 67.0, 97.0]
 
 
 # ---------------------------------------------------------------- setpoint
 
 def online_shelf(n=2, **kw):
-    kw.setdefault("enum_startup_count", 0)
-    kw.setdefault("enum_interval_s", 1e9)
     m, cfg = make(**kw)
     serials = [S1, S2, S3][:n]
     for s in serials:
@@ -253,7 +255,7 @@ def test_no_setpoint_before_set_output():
 
 
 def test_no_setpoint_without_logged_in_unit():
-    m, _ = make(enum_startup_count=0)
+    m, _ = make()
     m.set_output(52.0, 10.0)
     assert tick_frames(m, 1.0, 0x05FF4004) == []
 
@@ -291,9 +293,6 @@ def test_setpoint_total_none():
     m, _ = online_shelf(1, max_unit_current_a=41.7)
     m.set_output(52.0, None)
     assert sp(tick_frames(m, 1.0, 0x05FF4004)[0])[0] == 41.7
-    m2, _ = online_shelf(1, allow_unlimited_current=True)
-    m2.set_output(52.0, None)
-    assert sp(tick_frames(m2, 1.0, 0x05FF4004)[0])[0] is None
 
 
 def test_setpoint_zero_current_and_invalid_current():
@@ -410,8 +409,6 @@ def test_carrying_units_excludes_parked():
 
 def default_shelf(**kw):
     kw.setdefault("failsafe_v", 48.0)
-    kw.setdefault("enum_startup_count", 0)
-    kw.setdefault("enum_interval_s", 1e9)
     return make(**kw)
 
 
@@ -457,8 +454,10 @@ def test_capability_repolled_every_30s_and_identity_stops_when_known():
     assert len(caps) >= 1  # re-polled around t=30 (and again at 60 beyond this window)
 
 
-def test_identity_gives_up_after_max_attempts():
-    m, _ = online_shelf(1, identity_max_attempts=2, identity_retry_s=1.0)
+def test_identity_gives_up_after_max_attempts(monkeypatch):
+    monkeypatch.setattr(shelf_mod, "IDENTITY_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(shelf_mod, "IDENTITY_RETRY_S", 1.0)
+    m, _ = online_shelf(1)
     seen = []
     for k in range(600):
         t = k * 0.1
@@ -484,7 +483,7 @@ def test_alarm_polling_faster_when_state_active_and_bits_cleared_on_recovery():
 
 
 def test_poll_only_for_online_units():
-    m, _ = make(enum_startup_count=0, enum_interval_s=1e9)
+    m, _ = make()
     m.on_frame(hello(S1), 0.0)  # discovered, no status yet
     assert [f for f in m.tick(0.0) if f.can_id in (0x05019C00, 0x0501BC00, 0x0501BFFC)] == []
 
@@ -693,18 +692,6 @@ def test_new_unit_while_parked_gets_parked():
 
 # ---------------------------------------------------------------- phase 2: EEPROM default
 
-def test_only_the_lifetime_cap_remains_as_a_wear_guard():
-    assert ShelfConfig().eeprom_lifetime_cap == 100
-    for gone in ("eeprom_write_budget_per_day", "default_write_min_interval_s",
-                 "eeprom_budget_window_s", "verify_readback"):
-        assert not hasattr(ShelfConfig(), gone)
-    assert ShelfConfig().readback is False
-
-
-def test_apply_off_state_is_gone():
-    assert not hasattr(ShelfManager, "apply_off_state")
-
-
 # ---------------------------------------------------------------- phase 2: park vs default
 
 def first_index(frames, pred):
@@ -715,8 +702,6 @@ def first_index(frames, pred):
 
 def restart(path, desired=48.0, eeprom=None, **kw):
     """A fresh process: new store + manager on the same file; returns writes seen."""
-    kw.setdefault("failsafe_min_refreshes", 0)
-    kw.setdefault("failsafe_min_logged_in_s", 0.0)
     m = strict(path, failsafe_v=desired, **kw)
     m.on_frame(hello(S1), 0.0)
     writes = [f for f in drive(m, 0.0, 3.0, eeprom=eeprom) if is_default_write(f)]
@@ -738,8 +723,6 @@ import stat  # noqa: E402
 def strict(path=None, **kw):
     """A plain ShelfManager with the strict (default) settle rules."""
     kw.setdefault("failsafe_v", 48.0)
-    kw.setdefault("enum_startup_count", 0)
-    kw.setdefault("enum_interval_s", 1e9)
     store = UnitStore(path) if path else UnitStore()
     return ShelfManager(ShelfConfig(**kw), store)
 
@@ -827,7 +810,7 @@ def test_restart_loop_with_unwritable_directory_writes_nothing(tmp_path):
         path = str(d / "sub" / "units.json")
         total = []
         for _ in range(10):
-            m = strict(path, failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
+            m = strict(path)
             m.on_frame(hello(S1), 0.0)
             total += [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
             snap = m.snapshot(3.0)
@@ -853,18 +836,7 @@ def test_id_collision_moves_id_only_and_keeps_default_v(tmp_path):
 
 # ---- enumeration at boot
 
-def test_boot_enumeration_4s_delay_3_prompts_1_5s_apart_then_30s():
-    m, _ = make()
-    enum = p.enumeration_prompt()
-    sent = []
-    for k in range(0, 1000):
-        t = k * 0.1
-        if enum in m.tick(t):
-            sent.append(round(t, 1))
-    assert sent == [4.0, 5.5, 7.0, 37.0, 67.0, 97.0]
-
-
-def test_enumeration_send_failure_is_retried():
+def test_enumeration_send_failure_is_retried(real_enum):
     m, _ = make()
     enum = p.enumeration_prompt()
     m.tick(0.0, lambda f: True)
@@ -914,14 +886,11 @@ def test_free_id_with_recent_traffic_is_skipped():
 
 def rb_shelf(path=None, **kw):
     kw.setdefault("readback", True)
-    kw.setdefault("failsafe_min_refreshes", 0)
-    kw.setdefault("failsafe_min_logged_in_s", 0.0)
     return strict(path, **kw)
 
 
 def writes_of(sent):
     return [f for f in sent if is_default_write(f)]
-
 
 
 def test_readback_match_means_no_write_and_is_recorded():
@@ -963,7 +932,7 @@ def test_no_readback_reply_falls_back_to_the_store():
 
 
 def test_readback_off_never_reads_and_the_store_decides():
-    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
+    m = strict()
     m.on_frame(hello(S1), 0.0)
     sent = drive(m, 0.0, 3.0)
     assert p.read_default_voltage() not in sent and len(writes_of(sent)) == 1
@@ -980,7 +949,7 @@ def test_restart_loop_writes_once_in_total(tmp_path):
 
 
 def test_a_failed_send_is_not_recorded_and_is_retried_until_it_goes_out():
-    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
+    m = strict()
     m.on_frame(hello(S1), 0.0)
     drive(m, 0.0, 3.0, send=lambda f: not is_default_write(f))
     assert m.store.lifetime_writes == 0 and m.store.get_failsafe(S1) is None
@@ -989,16 +958,18 @@ def test_a_failed_send_is_not_recorded_and_is_retried_until_it_goes_out():
     assert not writes_of(drive(m, 6.0, 12.0))           # once per process
 
 
-def test_write_waits_until_the_unit_is_settled():
-    m = strict()                                        # 10 s and 3 refreshes
+def test_write_waits_until_the_unit_is_settled(monkeypatch):
+    monkeypatch.setattr(shelf_mod, "SETTLE_S", 10.0)
+    monkeypatch.setattr(shelf_mod, "SETTLE_REFRESHES", 3)
+    m = strict()
     m.on_frame(hello(S1), 0.0)
     assert not writes_of(drive(m, 0.0, 9.0))
     assert len(writes_of(drive(m, 9.0, 17.0))) == 1
 
 
-def test_lifetime_cap_blocks_writes_and_raises_the_flag(caplog):
-    m = strict(failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0,
-               eeprom_lifetime_cap=1)
+def test_lifetime_cap_blocks_writes_and_raises_the_flag(caplog, monkeypatch):
+    monkeypatch.setattr(shelf_mod, "LIFETIME_CAP", 1)
+    m = strict()
     m.store.record_failsafe([S2], 50.0)                 # one write already on record
     m.on_frame(hello(S1), 0.0)
     with caplog.at_level("ERROR"):
@@ -1012,7 +983,7 @@ def test_lifetime_cap_blocks_writes_and_raises_the_flag(caplog):
 def test_an_unhealthy_store_blocks_writes_and_is_flagged(tmp_path):
     path = tmp_path / "units.json"
     path.write_text("{broken")
-    m = strict(str(path), failsafe_min_refreshes=0, failsafe_min_logged_in_s=0.0)
+    m = strict(str(path))
     m.on_frame(hello(S1), 0.0)
     assert not writes_of(drive(m, 0.0, 5.0))
     assert not m.snapshot(5.0).store_healthy

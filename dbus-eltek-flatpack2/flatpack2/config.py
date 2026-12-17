@@ -118,28 +118,16 @@ def _str(s: str) -> str:
     return s.strip()
 
 
-# Removed keys (the EEPROM budget/interval guards): still parsed so an old
-# config starts, then dropped with a warning (see _drop_deprecated).
-_DEPRECATED_SHELF = {"eeprom_write_budget_per_day": _int}
-_DEPRECATED_TIMING = {"default_write_min_interval_s": _float}
-
 # section -> key -> converter
 _SCHEMA = {
     "can": {"interface": _str, "bitrate": _int, "configure_link": _bool, "restart_ms": _int,
             "force_reconfigure": _bool},
     "shelf": {"max_units": _int, "units_file": _str, "default_voltage": _str,
-              "max_unit_current": _float, "park_voltage_v": _float,
-              "eeprom_lifetime_cap": _int, **_DEPRECATED_SHELF},
+              "max_unit_current": _float},
     "failsafe": {"mode": _str, "charge_voltage": _float, "readback": _bool,
                  "verify_readback": _bool},
     "window": {"respect_ess_soc_target": _bool, "no_schedule_policy": _str},
     "limits": {f.name: (_bool if f.type in (bool, "bool") else _float) for f in fields(Limits)},
-    "timing": {"login_refresh_s": _float, "enum_interval_s": _float,
-               "setpoint_interval_s": _float, "capability_interval_s": _float,
-               "alarm_poll_s": _float, "alarm_poll_active_s": _float, "stale_s": _float,
-               "max_frames_per_tick": _int, "park_keepalive_s": _float,
-               "release_repeats": _int, "release_spacing_s": _float,
-               **_DEPRECATED_TIMING},
 }  # type: Dict[str, Dict[str, Callable[[str], object]]]
 
 
@@ -172,16 +160,6 @@ def _typed(parser: configparser.ConfigParser) -> Dict[str, Dict[str, object]]:
             except ValueError as exc:
                 raise ConfigError(f"[{section}] {key} = {raw!r}: {exc}") from exc
     return out
-
-
-def _drop_deprecated(data: Dict[str, Dict[str, object]]) -> None:
-    for section, keys in (("shelf", _DEPRECATED_SHELF), ("timing", _DEPRECATED_TIMING)):
-        for key in keys:
-            if key in data.get(section, {}):
-                del data[section][key]
-                log.warning("[%s] %s is DEPRECATED and ignored: EEPROM writes are now "
-                            "limited by read-back and eeprom_lifetime_cap only. "
-                            "Delete the line from config.ini", section, key)
 
 
 def _failsafe(data: Dict[str, object], legacy: Optional[str],
@@ -227,11 +205,9 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     callers that supply the interface another way (``--interface``, simulation).
     """
     data = _typed(parser)
-    _drop_deprecated(data)
     can_d = data.get("can", {})
     shelf_d = data.get("shelf", {})
     limits_d = data.get("limits", {})
-    timing_d = data.get("timing", {})
     window_d = data.get("window", {})
     failsafe_d = data.get("failsafe", {})
 
@@ -264,32 +240,9 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     if not 0 < unit_a < 6553.4:
         raise ConfigError("[shelf] max_unit_current must be > 0")
 
-    park_d = {k: shelf_d[k] for k in ("park_voltage_v", "eeprom_lifetime_cap") if k in shelf_d}
-    try:
-        shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v,
-                            ovp_voltage_v=limits.ovp_voltage_v,
-                            max_unit_current_a=unit_a, failsafe_v=failsafe.voltage_v,
-                            readback=failsafe.readback,
-                            **park_d, **timing_d)  # type: ignore[arg-type]
-    except TypeError as exc:  # pragma: no cover - schema guards this
-        raise ConfigError(str(exc)) from exc
-    for name in ("login_refresh_s", "enum_interval_s", "setpoint_interval_s",
-                 "capability_interval_s", "alarm_poll_s", "alarm_poll_active_s", "stale_s"):
-        if getattr(shelf, name) <= 0:
-            raise ConfigError(f"[timing] {name} must be > 0")
-    if shelf.max_frames_per_tick < 1:
-        raise ConfigError("[timing] max_frames_per_tick must be >= 1")
-    for name in ("park_keepalive_s", "release_spacing_s"):
-        if getattr(shelf, name) <= 0:
-            raise ConfigError(f"[timing] {name} must be > 0")
-    _check_keepalive_timing(shelf)
-    if shelf.release_repeats < 1:
-        raise ConfigError("[timing] release_repeats must be >= 1")
-    if not protocol.PARK_VOLTAGE_MIN <= shelf.park_voltage_v <= protocol.PARK_VOLTAGE_MAX:
-        raise ConfigError(f"[shelf] park_voltage_v must be within "
-                          f"{protocol.PARK_VOLTAGE_MIN}..{protocol.PARK_VOLTAGE_MAX} V")
-    if shelf.eeprom_lifetime_cap < 1:
-        raise ConfigError("[shelf] eeprom_lifetime_cap must be >= 1")
+    shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v, ovp_voltage_v=limits.ovp_voltage_v,
+                        failsafe_v=failsafe.voltage_v, readback=failsafe.readback,
+                        max_unit_current_a=unit_a)
 
     if "respect_ess_soc_target" in window_d:
         # Removed feature (it read the wrong ESS flag). Not an error: old
@@ -332,40 +285,3 @@ def replace_interface(cfg: Config, interface: str) -> Config:
         raise ConfigError("--interface must not be empty")
     validate_interface(interface)
     return replace(cfg, can=replace(cfg.can, interface=interface))
-
-
-def _check_keepalive_timing(shelf: ShelfConfig) -> None:
-    """Refuse timings that would let a login or a park lapse on the rectifier.
-
-    A late login refresh makes the unit fall back to its EEPROM default; a late
-    park keepalive makes a parked unit resume charging. Both happen silently,
-    so they are hard errors, not warnings. Values close to the limit warn.
-    """
-    from .shelf import (
-        LOGIN_EXPIRY_MIN_S,
-        LOGIN_REFRESH_MAX_S,
-        LOGIN_REFRESH_WARN_S,
-        PARK_KEEPALIVE_MAX_S,
-        PARK_KEEPALIVE_WARN_S,
-        PARK_RESUME_MIN_S,
-    )
-    if shelf.login_refresh_s > LOGIN_REFRESH_MAX_S:
-        raise ConfigError(
-            f"[timing] login_refresh_s = {shelf.login_refresh_s} is too long: rectifiers "
-            f"drop their login ~{LOGIN_EXPIRY_MIN_S} s after the last frame and fall back "
-            f"to their EEPROM default. Use <= {LOGIN_REFRESH_MAX_S} (default 5.0).")
-    if shelf.login_refresh_s > LOGIN_REFRESH_WARN_S:
-        log.warning("[timing] login_refresh_s = %s leaves little margin to the ~%s s "
-                    "login expiry; 5.0 is recommended", shelf.login_refresh_s,
-                    LOGIN_EXPIRY_MIN_S)
-    if shelf.park_keepalive_s > PARK_KEEPALIVE_MAX_S:
-        raise ConfigError(
-            f"[timing] park_keepalive_s = {shelf.park_keepalive_s} is too long: a parked "
-            f"rectifier resumes ~{PARK_RESUME_MIN_S} s after the last keepalive. "
-            f"Use <= {PARK_KEEPALIVE_MAX_S} (default 3.5).")
-    if shelf.park_keepalive_s > PARK_KEEPALIVE_WARN_S:
-        log.warning("[timing] park_keepalive_s = %s leaves little margin to the ~%s s "
-                    "park resume; 3.5 is recommended", shelf.park_keepalive_s,
-                    PARK_RESUME_MIN_S)
-    if shelf.login_valid_s >= LOGIN_EXPIRY_MIN_S:
-        raise ConfigError(f"login_valid_s must be < {LOGIN_EXPIRY_MIN_S}")

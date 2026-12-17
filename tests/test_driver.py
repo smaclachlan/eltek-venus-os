@@ -147,7 +147,7 @@ FAILSAFE_V = 43.7
 
 
 class WindowRig:
-    def __init__(self, wall=NOON, budget=2, window_cfg=None, n_units=1, schedule=(SLOT,),
+    def __init__(self, wall=NOON, window_cfg=None, n_units=1, schedule=(SLOT,),
                  failsafe_v=FAILSAFE_V):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
@@ -159,7 +159,7 @@ class WindowRig:
         self.mode = True
         self.policy = ControlPolicy(Limits())
         self.shelf = ShelfManager(
-            ShelfConfig(eeprom_lifetime_cap=budget, failsafe_v=failsafe_v), UnitStore())
+            ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),
@@ -283,8 +283,9 @@ def test_override_reverted_notifies_once():
     assert r.reverted == 1
 
 
-def test_budget_exhausted_still_parks_and_surfaces_on_publisher():
-    r = WindowRig(wall=NOON, budget=1)
+def test_budget_exhausted_still_parks_and_surfaces_on_publisher(monkeypatch):
+    monkeypatch.setattr("flatpack2.shelf.LIFETIME_CAP", 1)
+    r = WindowRig(wall=NOON)
     r.run(15.0)                                   # the one allowed write
     assert r.snap.lifetime_writes == 1 and r.units[0].parked
     r.run(12.0)
