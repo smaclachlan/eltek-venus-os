@@ -243,7 +243,7 @@ daily tariff window, and **off outside it without an AC isolator**.
 | # | Decision |
 |---|----------|
 | P1 | The window comes from the **ESS scheduled-charge slots**. **External control overrides** them (Home Assistant / Node-RED via D-Bus or MQTT). |
-| P2 | Off = **park** every unit, and (configurable, **on by default**) **swap the EEPROM default voltage** to `off_default_voltage_v` (43.5 V), so a dead driver fails *off* outside the window. |
+| P2 | Off = **park** every unit. The EEPROM default voltage is **not** used as a per-window switch (rated EEPROM endurance is ~10k cycles and the implementation is unknown, so no recurring writes). Instead the owner chooses one **comms-failure fail-safe** (7.3a), written once. |
 | P3 | One shelf = one bank = one CAN bus. Multi-bank grouping on a single bus is out of scope. |
 | P4 | The multi-unit efficiency manager is deferred (phase 3), but per-unit parking and the `_carrying_units()` hook are built now. |
 | P5 | gui-v2 device page (Venus >= 3.70; the owner runs 3.86) is last and non-critical. |
@@ -252,34 +252,49 @@ daily tariff window, and **off outside it without an AC isolator**.
 
 ```
 WindowController.evaluate(now: datetime) -> WindowState   # wall clock only; no monotonic dependency
-WindowState(open, reason, next_change, override_mode, override_expires, swap_eeprom, override_reverted)
+WindowState(open, reason, next_change, override_mode, override_expires, override_reverted)
 ```
 Precedence, highest first:
 1. `/Mode` = 4 (Off): off, reason `mode_off`. This is the user's master switch, as in v1.
 2. External override (`/Control/Override`): 1 = force on, 2 = force off, 0 = auto. An optional TTL (`/Control/OverrideTimeout`, seconds, 0 = no expiry) reverts to auto when it lapses, so a dead automation can't hold a state forever. The override and its expiry (wall-clock) are persisted in localsettings across restarts.
-3. Auto: the ESS schedule. The **window is time-based**, evaluated by the driver from `/Settings/CGwacs/BatteryLife/Schedule/Charge/{0..4}/{Day,Start,Duration}` with Victron's day encoding (negative = disabled; 0-6 Sun..Sat; 7 every day; 8 weekdays; 9 weekend), local time, and windows that cross midnight (start + duration > 24 h). It does **not** depend on `/Control/ScheduledCharge`, so EEPROM swaps happen only at time boundaries (at most 2/day per window).
-   - Inside the window, if `respect_ess_soc_target` (default true) and `com.victronenergy.system /Control/ScheduledCharge` == 0 while the time window is open (ESS says the SoC target is reached), the units are parked **without** an EEPROM swap (reason `soc_target`). If the path is unavailable, ignore it.
+3. Auto: the ESS schedule. The **window is time-based**, evaluated by the driver from `/Settings/CGwacs/BatteryLife/Schedule/Charge/{0..4}/{Day,Start,Duration}` with Victron's day encoding (negative = disabled; 0-6 Sun..Sat; 7 every day; 8 weekdays; 9 weekend), local time, and windows that cross midnight (start + duration > 24 h). It does **not** depend on `/Control/ScheduledCharge` (which also drops when the SoC target is reached).
+   - Inside the window, if `respect_ess_soc_target` (default true) and `com.victronenergy.system /Control/ScheduledCharge` == 0 while the time window is open (ESS says the SoC target is reached), the units are parked (reason `soc_target`). If the path is unavailable, ignore it.
    - No enabled slots and no override: behaviour is set by `no_schedule_policy` = `on` (default, v1 behaviour) | `off`.
 
-### 7.3 Off-state sequencing (`shelf.py`)
+### 7.3 Parking (`shelf.py`)
 
-- `ShelfManager.set_parked(all_units: bool)` parks or releases every unit. Per unit: `park(id, park_voltage_v=45.6)` every `park_keepalive_s=3.5`, release with `release(id)` once (repeat 3x, 1 s apart; release is idempotent). A unit counts as parked if it acks (`ParkAck`) **or** reports ~0 A with state 0x10/0x04 alternating. Some units don't ack (PROTOCOL.md), so a missing ack is not a failure. While parked, no setpoint current is allocated to that unit (`_carrying_units()` excludes it). The setpoint broadcast continues (it keeps logins alive).
-- `ShelfManager.set_default_voltage(v)` replaces the static `default_voltage_v`. The manager writes only when a logged-in serial's persisted `default_v` (units JSON) differs from the desired value (>0.005 V) or is absent; EEPROM is non-volatile, so a restart with an unchanged value writes nothing. The budget timestamps (wall clock, `eeprom_write_times`) and a per-serial `default_write_min_interval_s` guard are persisted too, so they hold across crash loops; with an implausible clock (<2025) nothing is pruned. Writes are **budgeted**: `eeprom_write_budget_per_day` (default 8) in a rolling 24 h window. Over budget: skip the write, log an error and raise a D-Bus flag. Parking still happens. Write count is exposed and persisted (`/Control/EepromWrites`).
-- **Close sequence**: park first (immediate effect), then write the off default.
-- **Open sequence**: write the on default first, then release. Rationale: at every instant the EEPROM default matches what the unit is doing, so a crash at any point fails into the current state.
-- Mode Off and override-off use the same sequence. The v1 "43.5 V setpoint" off stays as a belt-and-braces setpoint while parked.
+- `ShelfManager.set_parked(all_units: bool)` parks or releases every unit. Per unit: `park(id, park_voltage_v=45.6)` every `park_keepalive_s=3.5`, release with `release(id)` (repeat 3x, 1 s apart; release is idempotent). A unit counts as parked if it acks (`ParkAck`) **or** reports ~0 A with state 0x10/0x04 alternating. Some units don't ack (PROTOCOL.md), so a missing ack is not a failure. While parked, no setpoint current is allocated to that unit (`_carrying_units()` excludes it). The setpoint broadcast continues (it keeps logins alive), at `off_voltage_v` (43.5 V) as belt and braces.
+- Mode Off, override-off, schedule-closed, `soc_target` and `clock_invalid` all just park. **No EEPROM write is ever tied to the window.**
+- Parking is not latched: if the driver stops, a parked unit resumes ~5 s after the last keepalive, at its EEPROM default (the fail-safe below).
+
+### 7.3a Comms-failure fail-safe (EEPROM default voltage)
+
+The EEPROM default is what a rectifier outputs (at full current) whenever no controller is logging it in: driver stopped or crashed, CAN fault, GX rebooting. The owner chooses, in `config.ini`:
+
+```
+[failsafe]
+mode = off            ; off | charge
+charge_voltage = 52.0 ; used when mode = charge
+```
+
+- `off` (**default**): EEPROM default = 43.5 V, the lowest the rectifier accepts. That is below any LFP/Li bank's resting voltage, so the unit delivers ~0 A. Never charges without the driver, so no expensive charging, and parking failures are covered too. Trade-off: no Flatpack charging at all until the driver is back.
+- `charge`: EEPROM default = `charge_voltage` (43.5..`max_voltage_v`). The system keeps charging at a safe voltage without the driver, at any time of day (tariff windows are not enforced).
+- Written by the driver only when a logged-in unit's persisted `default_v` (units JSON) differs from the configured value (>0.005 V) or is unknown (new serial). In practice: commissioning, a config change, a replaced unit. A restart with an unchanged value writes nothing (EEPROM is non-volatile).
+- Wear guards (all persisted, wall clock, so they survive crash loops): `eeprom_write_budget_per_day` (default **2**) rolling 24 h; per-serial `default_write_min_interval_s`; and a lifetime cap `eeprom_lifetime_cap` (default **50** driver writes per store); over it the driver refuses further writes and raises `/Control/EepromBudgetExceeded` (the CLI can still write, deliberately). With an implausible clock (<2025) nothing is pruned.
+- Legacy `[shelf] default_voltage = X` maps to `mode = charge, charge_voltage = X` (deprecation warning); empty maps to "driver never writes EEPROM".
+- `/Control/FailsafeMode` (0 off, 1 charge) and `/Control/FailsafeVoltage` are published read-only.
 
 ### 7.4 Control and D-Bus changes
 
-- `ControlPolicy.decide(..., window: Optional[WindowState])`: closed gives a decision with source = the window reason (`mode_off`, `override_off`, `schedule_closed`, `soc_target`, `no_schedule`), state 0, current 0, voltage `off_voltage_v`, `park=True` and `swap_eeprom` copied from the window. `Decision` gains `park` and `swap_eeprom`.
-- **Clock sanity**: the schedule needs Venus local time. If the wall clock is implausible (year < 2025, e.g. after a boot without NTP or RTC), the driver treats the window as closed with reason `clock_invalid` and **no** EEPROM swap; overrides and `/Mode` Off still apply, and `no_schedule` (which needs no clock) is not affected. At boot with a bad clock nothing is written to the EEPROM until the clock is sane; later the last desired default is kept. The driver re-evaluates every tick, so override expiry and clock recovery take effect within 100 ms.
-- **EEPROM budget exhausted**: the close still parks (the default stays at its on-value, so it fails *on*); the open still releases (the default stays at its off-value, so it fails *off*). `/Control/EepromBudgetExceeded` = 1 until no write is wanted or the window rolls. `default_write_min_interval_s` (10 s) can delay a release after a rapid close/open, which keeps the unit parked (safe).
-- New D-Bus paths: `/Control/Override` (w), `/Control/OverrideTimeout` (w), `/Control/OverrideExpires` (unix ts or null), `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix ts), `/Control/EepromWrites`, `/Control/EepromBudgetExceeded`, `/Units/<n>/Parked`.
+- `ControlPolicy.decide(..., window: Optional[WindowState])`: closed gives a decision with source = the window reason (`mode_off`, `override_off`, `schedule_closed`, `soc_target`, `no_schedule`), state 0, current 0, voltage `off_voltage_v` and `park=True`. `Decision` gains `park`.
+- **Clock sanity**: the schedule needs Venus local time. If the wall clock is implausible (year < 2025, e.g. after a boot without NTP or RTC), the driver treats the window as closed with reason `clock_invalid` (park); overrides and `/Mode` Off still apply, and `no_schedule` (which needs no clock) is not affected. The driver re-evaluates every tick, so override expiry and clock recovery take effect within 100 ms.
+- **EEPROM guard tripped**: the write is skipped and `/Control/EepromBudgetExceeded` = 1; nothing else changes (parking and control are independent of EEPROM writes).
+- New D-Bus paths: `/Control/Override` (w), `/Control/OverrideTimeout` (w), `/Control/OverrideExpires` (unix ts or null), `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix ts), `/Control/EepromWrites`, `/Control/EepromBudgetExceeded`, `/Control/FailsafeMode`, `/Control/FailsafeVoltage`, `/Units/<n>/Parked`, `/Units/<n>/ParkConfirmed`.
 - The driver reads the ESS schedule settings and `/Control/ScheduledCharge` via velib `DBusMonitor` (or `SettingsDevice` read-only). Wall clock comes from `datetime.now()` (Venus local time); everything else stays monotonic.
 
 ### 7.5 Hardware verification additions
 
-Park/release on the real unit (ack or not, LEDs dark, 0 A); EEPROM default swap observed by stopping the service inside and outside the window; whether `0x28 0x15` reads the default back (grammar suggests read = write op - 1; CLI `read-default-voltage`, experimental).
+Park/release on the real unit (ack or not, LEDs dark, 0 A); fail-safe observed by stopping the service (unit settles at the configured fail-safe voltage within ~15 s, or ~5 s after the last park keepalive); whether `0x28 0x15` reads the default back (grammar suggests read = write op - 1; CLI `read-default-voltage`, experimental).
 
 ### 7.6 Later (phase 3)
 
