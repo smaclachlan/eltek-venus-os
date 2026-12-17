@@ -251,8 +251,8 @@ daily tariff window, and **off outside it without an AC isolator**.
 ### 7.2 Effective on/off (`window.py`, pure)
 
 ```
-WindowController.evaluate(now_wall: datetime, now_mono: float) -> WindowState
-WindowState(open: bool, reason: str, next_change: Optional[datetime])
+WindowController.evaluate(now: datetime) -> WindowState   # wall clock only; no monotonic dependency
+WindowState(open, reason, next_change, override_mode, override_expires, swap_eeprom, override_reverted)
 ```
 Precedence, highest first:
 1. `/Mode` = 4 (Off): off, reason `mode_off`. This is the user's master switch, as in v1.
@@ -271,7 +271,9 @@ Precedence, highest first:
 
 ### 7.4 Control and D-Bus changes
 
-- `ControlPolicy.decide(..., window: WindowState)`: closed gives a decision with source `window` (or `mode_off` / `override` / `soc_target`), state 0, current 0, voltage `off_voltage_v`, and `park=True`; `Decision` gains `park: bool`.
+- `ControlPolicy.decide(..., window: Optional[WindowState])`: closed gives a decision with source = the window reason (`mode_off`, `override_off`, `schedule_closed`, `soc_target`, `no_schedule`), state 0, current 0, voltage `off_voltage_v`, `park=True` and `swap_eeprom` copied from the window. `Decision` gains `park` and `swap_eeprom`.
+- **Clock sanity**: the schedule needs Venus local time. If the wall clock is implausible (year < 2025, e.g. after a boot without NTP or RTC), the driver treats the window as closed with reason `clock_invalid` and **no** EEPROM swap; overrides still apply. The driver re-evaluates every tick, so override expiry and clock recovery take effect within 100 ms.
+- **EEPROM budget exhausted**: the close still parks (the default stays at its on-value, so it fails *on*); the open still releases (the default stays at its off-value, so it fails *off*). `/Control/EepromBudgetExceeded` = 1 until no write is wanted or the window rolls. `default_write_min_interval_s` (10 s) can delay a release after a rapid close/open, which keeps the unit parked (safe).
 - New D-Bus paths: `/Control/Override` (w), `/Control/OverrideTimeout` (w), `/Control/OverrideExpires` (unix ts or null), `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix ts), `/Control/EepromWrites`, `/Control/EepromBudgetExceeded`, `/Units/<n>/Parked`.
 - The driver reads the ESS schedule settings and `/Control/ScheduledCharge` via velib `DBusMonitor` (or `SettingsDevice` read-only). Wall clock comes from `datetime.now()` (Venus local time); everything else stays monotonic.
 
