@@ -1,0 +1,6 @@
+#!/bin/sh
+# daemontools run script for dbus-eltek-flatpack2 (Venus OS, BusyBox sh).
+exec 2>&1
+cd /data/etc/dbus-eltek-flatpack2 || exit 1
+echo "*** starting dbus-eltek-flatpack2 ***"
+exec python3 /data/etc/dbus-eltek-flatpack2/dbus-eltek-flatpack2.py
