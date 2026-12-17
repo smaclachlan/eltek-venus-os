@@ -212,19 +212,19 @@ def test_override_expiry_reverts_and_reports():
     c.set_override(1, exp)
     s = c.evaluate(at(0, 12, 59))
     assert s.open and s.reason == "override_on" and s.override_expires == exp
-    assert s.next_change == exp and not s.override_reverted
+    assert s.next_change == exp
     s = c.evaluate(exp)
-    assert s.reason == "schedule_closed" and s.override_mode == 0 and s.override_reverted
+    assert s.reason == "schedule_closed" and s.override_mode == 0
     assert s.override_expires is None
     s2 = c.evaluate(exp + timedelta(seconds=1))
-    assert not s2.override_reverted and s2.override_mode == 0
+    assert s2.override_mode == 0
 
 
 def test_override_expiry_reverts_even_when_mode_off():
     c = ctl()
     c.set_override(1, at(0, 1))
     c.set_mode_on(False)
-    assert c.evaluate(at(0, 2)).override_reverted
+    assert c.evaluate(at(0, 2)).override_mode == 0
 
 
 def test_set_override_auto_clears_expiry_and_validates():

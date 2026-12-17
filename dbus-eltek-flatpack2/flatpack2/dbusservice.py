@@ -399,13 +399,10 @@ class FlatpackDbusService:
           onchangecallback=self._on_link_current)
         # Charge window override (ARCHITECTURE 7.4). Rewriting the same value
         # must reach the callback: it refreshes the TTL (automation keepalive).
-        mode, expires = self._restored_override()
-        w("/Control/Override", mode, writeable=True, itemtype=AlwaysNotifyItem,
+        w("/Control/Override", OVERRIDE_AUTO, writeable=True, itemtype=AlwaysNotifyItem,
           onchangecallback=self._on_override)
         w("/Control/OverrideTimeout", int(self.settings["OverrideTimeout"]), writeable=True,
           onchangecallback=self._on_override_timeout)
-        self._service["/Control/OverrideExpires"] = (
-            None if expires is None else int(expires.timestamp()))
         svc.register()
         log.info("Registered %s (DeviceInstance %d)", self.name, instance)
 
@@ -423,9 +420,7 @@ class FlatpackDbusService:
             "Mode": [base + "/Mode", 1, 0, 0],
             "ChargeCurrentLimit": [base + "/ChargeCurrentLimit", float(lim.max_current_a), 0, 0],
             "EnergyOut": [base + "/EnergyOut", 0.0, 0, 0],
-            "Override": [base + "/Override", 0, 0, 2],
             "OverrideTimeout": [base + "/OverrideTimeout", 0, 0, 0],
-            "OverrideExpires": [base + "/OverrideExpires", 0, 0, 0],
             # Mirror of the unit store's lifetime EEPROM write count (the wear
             # history survives a lost or reset units.json: effective = max of both).
             "EepromLifetimeWrites": [base + "/EepromLifetimeWrites", 0, 0, 0],
@@ -449,8 +444,7 @@ class FlatpackDbusService:
         return {"ClassAndVrmInstance": ["", DEFAULT_CLASS_AND_INSTANCE, 0, 0],
                 "CustomName": ["", "", 0, 0], "Mode": ["", 1, 0, 0],
                 "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
-                "EnergyOut": ["", 0.0, 0, 0], "Override": ["", 0, 0, 2],
-                "OverrideTimeout": ["", 0, 0, 0], "OverrideExpires": ["", 0, 0, 0],
+                "EnergyOut": ["", 0.0, 0, 0], "OverrideTimeout": ["", 0, 0, 0],
                 "EepromLifetimeWrites": ["", 0, 0, 0]}
 
     @guarded(_errors, "localsettings change", None)
@@ -504,26 +498,12 @@ class FlatpackDbusService:
         self.policy.update_link(None, float(value), self._clock())
         return True
 
-    def _restored_override(self):
-        """Persisted override -> (mode, expiry datetime or None). An expiry that
-        lapsed while we were down is kept: WindowController reverts it on the
-        first evaluation (and the driver then clears the setting)."""
-        mode = _int_or_none(self.settings["Override"])
-        if mode not in (OVERRIDE_AUTO, OVERRIDE_ON, OVERRIDE_OFF):
-            mode = OVERRIDE_AUTO
-        if mode == OVERRIDE_AUTO:
-            return OVERRIDE_AUTO, None
-        return mode, expiry_to_datetime(self.settings["OverrideExpires"])
-
     @guarded(_errors, "Override write", False)
     def _on_override(self, path: str, value: Any) -> bool:
         if isinstance(value, bool) or value not in (OVERRIDE_AUTO, OVERRIDE_ON, OVERRIDE_OFF):
             return False
         mode = int(value)
         expiry = override_expiry(mode, self._service["/Control/OverrideTimeout"], self._time())
-        self.settings["Override"] = mode
-        self.settings["OverrideExpires"] = int(expiry)
-        self._service["/Control/OverrideExpires"] = int(expiry) if expiry else None
         if self._driver is not None:
             self._driver.set_override(mode, expiry_to_datetime(expiry))
         return True
@@ -535,19 +515,9 @@ class FlatpackDbusService:
         self.settings["OverrideTimeout"] = int(value)
         return True
 
-    def clear_override(self) -> None:
-        """The override expired and the window reverted to auto: forget it."""
-        self.settings["Override"] = OVERRIDE_AUTO
-        self.settings["OverrideExpires"] = 0
-        self._service["/Control/Override"] = OVERRIDE_AUTO
-        self._service["/Control/OverrideExpires"] = None
-        log.info("override expired; reverted to auto")
-
     def bind(self, driver: Any) -> None:
-        """Connect the driver: push the restored override now, new writes later."""
+        """Connect the driver: new override writes are routed to it."""
         self._driver = driver
-        mode, expires = self._restored_override()
-        driver.set_override(mode, expires)
 
     @property
     def initial_eeprom_writes(self) -> int:
@@ -582,8 +552,10 @@ class FlatpackDbusService:
         paths = build_paths(snapshot, decision, self.cfg, self.max_units, window,
                             link_active)
         if window is None:
-            # No window controller: the override paths are owned by the write callbacks.
             paths.pop("/Control/OverrideExpires", None)
+        else:
+            # An override that lapsed in the window reads back as auto.
+            paths["/Control/Override"] = window.override_mode
         if snapshot.lifetime_writes > self._persisted_writes:      # the count only grows
             self._persisted_writes = snapshot.lifetime_writes
             self.settings["EepromLifetimeWrites"] = self._persisted_writes

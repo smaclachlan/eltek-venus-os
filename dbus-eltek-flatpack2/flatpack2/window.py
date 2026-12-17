@@ -62,9 +62,6 @@ class WindowState:
     next_change: Optional[datetime] = None
     override_mode: int = OVERRIDE_AUTO
     override_expires: Optional[datetime] = None
-    #: True on the one evaluation where an expired override reverted to auto,
-    #: so the caller can clear the persisted setting.
-    override_reverted: bool = False
 
 
 def _day_matches(day: int, vday: int) -> bool:
@@ -166,15 +163,13 @@ class WindowController:
         self._mode_on = bool(on)
 
     def evaluate(self, now: datetime) -> WindowState:
-        reverted = False
         if (self._override != OVERRIDE_AUTO and self._expires is not None
                 and now >= self._expires):
             self._override, self._expires = OVERRIDE_AUTO, None
-            reverted = True
         ov, exp = self._override, self._expires
 
         def state(open_: bool, reason: str, nxt: Optional[datetime]) -> WindowState:
-            return WindowState(open_, reason, nxt, ov, exp, reverted)
+            return WindowState(open_, reason, nxt, ov, exp)
 
         if not self._mode_on:
             return state(False, REASON_MODE_OFF, None)

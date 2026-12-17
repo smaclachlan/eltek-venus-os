@@ -5,9 +5,10 @@ and ``tick`` to a 100 ms timer, and passes in a ``publisher`` callable. This is
 the same wiring as tests/test_e2e.py plus link supervision and 1 Hz publishing.
 See docs/ARCHITECTURE.md section 3.6.
 
-Failure isolation (section 9): ``publisher`` and the override-reverted callback
-are called inside try/except with a rate-limited error log; only errors in the
-control core (policy, shelf, transport handling) propagate and end the process.
+Failure isolation (section 9): ``publisher`` is called inside try/except with a
+rate-limited error log;
+only errors in the control core (policy, shelf, transport handling) propagate
+and end the process.
 Link recovery runs the blocking ``ip`` commands through an injected ``executor``
 (the entry script supplies a worker thread that hands the result back on the
 mainloop), so the mainloop never waits on a subprocess.
@@ -117,7 +118,6 @@ class Driver:
                  on_reopen: Optional[Callable[[], None]] = None,
                  window: Optional[WindowController] = None,
                  wall_clock: Callable[[], datetime] = datetime.now,
-                 on_override_reverted: Optional[Callable[[], None]] = None,
                  executor: Executor = run_inline,
                  on_link_down: Optional[Callable[[], None]] = None) -> None:
         self.transport = transport
@@ -130,7 +130,6 @@ class Driver:
         self.on_reopen = on_reopen
         self.window = window
         self.wall_clock = wall_clock
-        self.on_override_reverted = on_override_reverted
         #: Called once when the link is lost, before any close/reopen: the entry
         #: script removes its I/O watch here.
         self.on_link_down = on_link_down
@@ -259,10 +258,5 @@ class Driver:
             # time. Overrides and /Mode off are not clock-dependent and keep
             # their own reasons; no_schedule needs no clock either.
             state = WindowState(False, REASON_CLOCK_INVALID, None, state.override_mode,
-                                state.override_expires, state.override_reverted)
-        if state.override_reverted and self.on_override_reverted is not None:
-            try:
-                self.on_override_reverted()
-            except Exception:
-                self._errors.error("override_reverted", "clearing the expired override failed")
+                                state.override_expires)
         return state

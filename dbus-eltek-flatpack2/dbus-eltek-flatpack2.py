@@ -249,10 +249,9 @@ def main(argv=None, sleep=None):
     driver = Driver(transport, shelf, policy, service.publish, supervisor=supervisor,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
                     on_reopen=reattach_watch, window=WindowController(cfg.window),
-                    on_override_reverted=service.clear_override,
                     executor=make_thread_executor(GLib.idle_add),
                     on_link_down=watch.detach)
-    service.bind(driver)          # restores the persisted override; routes new writes
+    service.bind(driver)          # routes override writes to the driver
     if sim_slot is not None:
         driver.set_schedule([sim_slot])
         log.info("simulated charge window: %s", args.sim_schedule)

@@ -154,7 +154,6 @@ class WindowRig:
         self.sim = SimulatedShelf(self.pair.simulator, self.units,
                                   BatteryModel(ocv=51.0, r_int=0.01))
         self.published = []
-        self.reverted = 0
         self.wall = wall
         self.mode = True
         self.policy = ControlPolicy(Limits())
@@ -164,14 +163,10 @@ class WindowRig:
             self.pair.driver, self.shelf, self.policy,
             lambda s, d, n, w: self.published.append((n, s, d, w)),
             mode_on=lambda: self.mode, window=WindowController(window_cfg or WindowConfig()),
-            wall_clock=lambda: self.wall,
-            on_override_reverted=self._reverted)
+            wall_clock=lambda: self.wall)
         self.driver.set_schedule(list(schedule))
         self.now = 0.0
         self._next_tick = 0.0
-
-    def _reverted(self):
-        self.reverted += 1
 
     def run(self, seconds):
         end = self.now + seconds
@@ -270,17 +265,15 @@ def test_clock_invalid_does_not_hide_mode_off_or_no_schedule():
     assert r.driver.window_state.reason == "mode_off"
 
 
-def test_override_reverted_notifies_once():
+def test_expired_override_reverts_to_auto():
     r = WindowRig(wall=NOON)
     r.driver.set_override(1, NOON + timedelta(seconds=5))
     r.run(1.0)
-    assert r.driver.window_state.reason == "override_on" and r.reverted == 0
+    assert r.driver.window_state.reason == "override_on"
     r.wall = NOON + timedelta(seconds=6)
     r.run(1.0)
-    assert r.reverted == 1
     assert r.driver.window_state.reason == "schedule_closed"
-    r.run(1.0)
-    assert r.reverted == 1
+    assert r.driver.window_state.override_mode == 0
 
 
 def test_budget_exhausted_still_parks_and_surfaces_on_publisher(monkeypatch):
@@ -318,21 +311,6 @@ def test_publish_exceptions_do_not_stop_control_ticks(caplog):
     failures = [rec for rec in caplog.records if "publish failed" in rec.message]
     assert len(failures) == 1                      # rate-limited: one log per minute
     assert "dbus exploded" in caplog.text
-
-
-def test_override_reverted_callback_errors_are_isolated(caplog):
-    r = WindowRig(wall=NOON)
-
-    def boom():
-        raise RuntimeError("settings gone")
-
-    r.driver.on_override_reverted = boom
-    r.driver.set_override(1, NOON + timedelta(seconds=2))
-    r.run(1.0)
-    r.wall = NOON + timedelta(seconds=3)            # the override lapses
-    r.run(2.0)
-    assert r.driver.window_state.reason == "schedule_closed"
-    assert "clearing the expired override failed" in caplog.text
 
 
 def test_control_core_errors_still_propagate():

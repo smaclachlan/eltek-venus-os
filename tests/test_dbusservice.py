@@ -342,6 +342,7 @@ dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 from flatpack2 import config
 from flatpack2.control import ControlPolicy, Decision
 from flatpack2.dbusservice import FlatpackDbusService, MemorySettings, empty_snapshot
+from flatpack2.window import WindowState
 
 CLIENT = '''
 import json, dbus
@@ -370,7 +371,6 @@ res["ov_bad_str"] = call("/Control/Override", 1.5)
 res["to_bad"] = call("/Control/OverrideTimeout", -5)
 res["to_ok"] = call("/Control/OverrideTimeout", 600)
 res["ov_on"] = call("/Control/Override", 1)
-res["expires"] = int(get("/Control/OverrideExpires"))
 res["ov_on_again"] = call("/Control/Override", 1)       # same value: still notifies
 res["ov_off"] = call("/Control/Override", 2)
 res["ov_auto"] = call("/Control/Override", 0)
@@ -401,19 +401,15 @@ class FlakySettings(MemorySettings):
 mem = FlakySettings(FlatpackDbusService.default_settings(cfg))
 mem["ChargeCurrentLimit"] = 5000.0     # stored before the config's max_current_a was lowered
 mem["EepromLifetimeWrites"] = 7        # wear history kept in localsettings
-mem["Override"] = 2                    # persisted from a previous run
-mem["OverrideExpires"] = 5000          # unix ts
 svc = FlatpackDbusService(cfg, policy, lambda: 1.0, settings=mem, time_fn=lambda: 1000.0)
 # the stored limit is re-clamped to max_current_a at start, in settings and on D-Bus
 assert mem["ChargeCurrentLimit"] == cfg.limits.max_current_a, mem["ChargeCurrentLimit"]
 assert svc._service["/Settings/ChargeCurrentLimit"] == cfg.limits.max_current_a
 drv = FakeDriver()
 svc.bind(drv)
-assert drv.calls == [(2, datetime.fromtimestamp(5000))], drv.calls   # restored at startup
-drv.calls.clear()
+assert drv.calls == []                  # nothing is restored: an override never survives a restart
 svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0)
-assert svc._service["/Control/Override"] == 2
-assert svc._service["/Control/OverrideExpires"] == 5000
+assert svc._service["/Control/Override"] == 0
 assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
 assert svc._service["/ProductId"] == 0xB091
 assert svc._service["/Control/StoreHealthy"] == 1
@@ -452,16 +448,14 @@ assert calls == [(53.0, None), (None, 30.0), (None, 30.0), (None, 31.0)], calls 
 assert svc.mode_on is False
 assert res["ov_bad"] != 0 and res["ov_bad_str"] != 0 and res["to_bad"] != 0, res
 assert res["to_ok"] == 0 and res["ov_on"] == 0 and res["ov_on_again"] == 0, res
-assert res["expires"] == 1600, res                      # now (1000) + timeout (600)
 assert res["ov_off"] == 0 and res["ov_auto"] == 0 and res["ov_value"] == 0, res
-assert mem["Override"] == 0 and mem["OverrideExpires"] == 0 and mem["OverrideTimeout"] == 600
+assert mem["OverrideTimeout"] == 600
 assert drv.calls == [(1, datetime.fromtimestamp(1600)), (1, datetime.fromtimestamp(1600)),
                      (2, datetime.fromtimestamp(1600)), (0, None)], drv.calls
-assert svc._service["/Control/OverrideExpires"] is None
-# the driver reports an expired override: persisted state and paths are cleared
+# publishing follows the window: an override that expired there reads back as auto
 svc._service["/Control/Override"] = 1
-svc.clear_override()
-assert mem["Override"] == 0 and mem["OverrideExpires"] == 0
+svc.publish(empty_snapshot(), Decision(43.7, 0.0, "schedule_closed", 0, park=True), 600.0,
+            WindowState(False, "schedule_closed"))
 assert svc._service["/Control/Override"] == 0 and svc._service["/Control/OverrideExpires"] is None
 print("OK")
 """
