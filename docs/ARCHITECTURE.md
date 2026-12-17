@@ -172,7 +172,7 @@ Mandatory/generic paths: `/Mgmt/ProcessName`, `/Mgmt/ProcessVersion`, `/Mgmt/Con
 
 Alternator paths: `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power`, `/Dc/0/Temperature` (max exhaust temp), `/State`, `/ErrorCode`, `/Mode` (writable 1/4, persisted), `/Link/NetworkMode` (writable), `/Link/ChargeVoltage` (writable), `/Link/ChargeCurrent` (writable), `/Link/NetworkStatus`, `/Settings/ChargeCurrentLimit` (writable, persisted; default = configured max), `/Settings/BmsPresent`, `/Settings/DeviceFunction` = 0, `/Settings/OutputBattery` = 0, `/Alarms/LowVoltage`, `/Alarms/HighVoltage`, `/Alarms/HighTemperature` (0/1/2), `/History/EnergyOut` (kWh, integrated, persisted every 15 min).
 
-Writes to `/Link/*` are accepted via the `onchangecallback` and forwarded to `ControlPolicy.update_link` with a timestamp. *Every* write refreshes the timestamp, even if the value is unchanged. velib calls the callback for every SetValue, so verify this.
+Writes to `/Link/*` are accepted via the `onchangecallback` and forwarded to `ControlPolicy.update_link` with a timestamp. *Every* write refreshes the timestamp, even if the value is unchanged. velib's `SetValue` skips the callback when the value is equal, so these two paths use an item class whose `is_equal` is always False (DVCC keepalive rewrites must reach the policy).
 
 Custom diagnostic paths (not shown by GUI; useful via dbus-spy/MQTT/Node-RED): `/Units/Count`, `/Units/<n>/Serial`, `/Units/<n>/Id`, `/Units/<n>/Online`, `/Units/<n>/Voltage`, `/Units/<n>/Current`, `/Units/<n>/AcVoltage`, `/Units/<n>/TempIntake`, `/Units/<n>/TempExhaust`, `/Units/<n>/State`, `/Units/<n>/Warnings`, `/Units/<n>/Alarms`, `/Units/<n>/AlarmText`, `/Units/<n>/MaxCurrent`, `/Units/<n>/Model`, `/Units/<n>/PartNumber`. Use slots 0..N-1 sized to `max_units` (config, default 4), pre-created.
 `/Control/Source` (dvcc/standalone/fallback/off), `/Control/TargetVoltage`, `/Control/TargetCurrent`.
@@ -194,14 +194,14 @@ Mapping from ShelfSnapshot+Decision to the path dict must be a **pure function**
 
 ### 3.7 Packaging
 
-- Installed to `/data/etc/dbus-eltek-flatpack2/`. `install.sh` symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
+- Installed to `/data/etc/dbus-eltek-flatpack2/`. `config.ini` is an overlay on `config.default.ini`; `install.sh` creates a commented stub (never a full copy, so updated defaults still apply). `install.sh` symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
 - `service/run`: `exec 2>&1; exec python3 /data/etc/dbus-eltek-flatpack2/dbus-eltek-flatpack2.py`.
 - `service/log/run`: `exec multilog t s25000 n4 /var/log/dbus-eltek-flatpack2`.
 - Layout must also work as a kwindrem SetupHelper package later (phase 2): keep install logic in `install.sh`.
 
 ### 3.8 `tools/flatpack2-cli.py`
 
-`scan` (listen + enumeration prompt, print units), `info <serial|id>` (identity, capability, alarms), `sniff` (decoded live view), `set-default-voltage <V> --yes-i-understand` (refuses without the flag, refuses out of range). It must refuse to run if the daemon is running on the same interface (check `svstat` / a pidfile lock), unless `--force` is given.
+`scan` (listen + enumeration prompt, print units), `info <serial|id>` (identity, capability, alarms), `sniff` (decoded live view), `set-default-voltage <V> --yes-i-understand` (refuses without the flag, refuses out of range). It refuses to transmit while the driver service is up (`svstat` shows `: up`), unless `--force` is given; listen-only `sniff` is allowed. Before `info`/`set-default-voltage` it logs units in using their reported IDs (lowest free ID for units without one), since logged-out units cannot be addressed.
 
 ---
 
