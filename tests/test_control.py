@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-fla
 
 from flatpack2 import control as c
 from flatpack2.control import ControlPolicy, Decision, Limits
+from flatpack2.window import WindowState
 
 
 def policy(**kw):
@@ -169,6 +170,49 @@ def test_off_beats_everything():
     assert pol.decide(0.0, False, 100.0).source == "off"
 
 
+# ---------------------------------------------------------------- window integration
+
+def _closed(reason="schedule_closed", swap=True):
+    return WindowState(False, reason, None, 0, None, swap)
+
+
+def _open():
+    return WindowState(True, "schedule_open")
+
+
+@pytest.mark.parametrize("reason,swap", [("schedule_closed", True), ("soc_target", False),
+                                         ("override_off", True), ("mode_off", True),
+                                         ("no_schedule", True)])
+def test_window_closed_parks(reason, swap):
+    pol = policy()
+    pol.update_link(52.0, 50.0, 0.0)
+    d = pol.decide(1.0, True, 100.0, _closed(reason, swap))
+    assert d == Decision(43.5, 0.0, reason, 0, 0, park=True, swap_eeprom=swap)
+
+
+def test_window_open_is_normal_and_not_parked():
+    pol = policy()
+    pol.update_link(52.0, 50.0, 0.0)
+    d = pol.decide(1.0, True, 100.0, _open())
+    assert d == Decision(52.0, 50.0, "dvcc", 252, 0)
+    assert not d.park and not d.swap_eeprom
+
+
+def test_mode_off_wins_over_open_window():
+    d = policy().decide(0.0, False, 100.0, _open())
+    assert d.source == "off" and d.park and d.current_a == 0.0 and not d.swap_eeprom
+
+
+def test_window_none_is_v1():
+    d = policy().decide(0.0, False, 100.0)
+    assert d == Decision(43.5, 0.0, "off", 0, 0) and not d.park
+
+
+def test_closed_window_uses_limits_off_voltage():
+    d = policy(off_voltage_v=45.0).decide(0.0, True, 100.0, _closed())
+    assert d.voltage_v == 45.0
+
+
 def test_decision_is_frozen():
     d = policy().decide(0.0, True, 1.0)
     with pytest.raises(AttributeError):
@@ -207,16 +251,38 @@ def limits_st(draw):
         link_timeout_s=draw(st.floats(1, 1000)))
 
 
+window_st = st.one_of(
+    st.none(),
+    st.builds(WindowState, open=st.just(True),
+              reason=st.sampled_from(["override_on", "schedule_open", "no_schedule"])),
+    st.builds(WindowState, open=st.just(False),
+              reason=st.sampled_from(["mode_off", "override_off", "schedule_closed",
+                                      "soc_target", "no_schedule"]),
+              swap_eeprom=st.booleans()))
+
+
 @settings(max_examples=300, deadline=None)
 @given(limits=limits_st(),
        writes=st.lists(st.tuples(weird, weird, any_t), max_size=6),
-       now=any_t, mode_on=st.booleans(), user=weird)
-def test_invariants(limits, writes, now, mode_on, user):
+       now=any_t, mode_on=st.booleans(), user=weird, window=window_st)
+def test_invariants(limits, writes, now, mode_on, user, window):
     pol = ControlPolicy(limits)
     for v, i, t in writes:
         pol.update_link(v, i, t)
-    d = pol.decide(now, mode_on, user)
-    assert d.source in ("dvcc", "standalone", "startup", "fallback", "off")
+    d = pol.decide(now, mode_on, user, window)
+    assert d.source in ("dvcc", "standalone", "startup", "fallback", "off", "mode_off",
+                        "override_off", "schedule_closed", "soc_target", "no_schedule")
+    if window is not None and not window.open:
+        assert d.park and d.state == 0 and d.source == window.reason
+        assert d.swap_eeprom == window.swap_eeprom
+        assert d.current_a == min(limits.off_current_a, limits.max_current_a)
+    elif not mode_on:
+        assert d.source == "off" and d.state == 0 and d.current_a == min(
+            limits.off_current_a, limits.max_current_a)
+    if window is None:
+        assert not d.park and not d.swap_eeprom
+    if not d.park:
+        assert not d.swap_eeprom
     assert isinstance(d.voltage_v, float) and isinstance(d.current_a, float)
     assert not math.isnan(d.voltage_v) and not math.isnan(d.current_a)
     assert math.isfinite(d.voltage_v) and math.isfinite(d.current_a)
