@@ -123,13 +123,22 @@ def test_unit_dropout_redistributes_current(rig):
         assert u.limit_a == pytest.approx(15.0)
 
 
-def test_stale_dvcc_link_goes_to_fallback(rig):
+def test_stale_dvcc_link_goes_to_fallback():
+    rig = Rig(limits=Limits(fallback_current_a=10.0))     # charging fallback (opt-in)
     rig.run(10.0, dvcc=(53.4, 40.0))
     rig.run(95.0)  # no further DVCC writes
     assert rig.decision.source == "fallback" and rig.decision.error_code != 0
     for u in rig.units:
         assert u.target_v == pytest.approx(52.0)
         assert u.limit_a == pytest.approx(10.0 / 3, abs=0.1)
+    rig.driver_end.close()
+
+
+def test_stale_dvcc_link_default_fallback_is_zero_amps_and_parks(rig):
+    rig.run(10.0, dvcc=(53.4, 40.0))
+    rig.run(105.0)                      # stale from ~100 s, then 10 s hold
+    assert rig.decision.source == "zero_current" and rig.decision.park
+    assert rig.decision.current_a == 0.0 and rig.decision.error_code != 0
 
 
 def test_mode_off_drives_to_floor_voltage(rig):
