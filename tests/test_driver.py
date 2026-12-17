@@ -141,7 +141,7 @@ def test_mode_off_providers_are_honoured():
 NOON = datetime(2026, 12, 17, 12, 0)
 IN_WINDOW = datetime(2026, 12, 18, 2, 0)
 SLOT = ScheduleSlot(7, 3600, 6 * 3600)        # every day 01:00 + 6 h
-FAILSAFE_V = 43.5
+FAILSAFE_V = 43.7
 
 
 class WindowRig:

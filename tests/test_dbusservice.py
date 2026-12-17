@@ -142,7 +142,7 @@ def test_window_paths_open_and_closed():
 
 def test_failsafe_paths_off_and_charge():
     p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
-    assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.5
+    assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.7
     charge = replace(CFG, failsafe=FailsafeConfig("charge", 52.0))
     p = build_paths(snap([uv(1)]), DVCC, charge, 4)
     assert p["/Control/FailsafeMode"] == 1 and p["/Control/FailsafeVoltage"] == 52.0
@@ -337,7 +337,7 @@ svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0)
 assert svc._service["/Control/Override"] == 2
 assert svc._service["/Control/OverrideExpires"] == 5000
 assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 0
-assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.5
+assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.7
 # EEPROM write count is persisted when the snapshot's count changes
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), eeprom_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)

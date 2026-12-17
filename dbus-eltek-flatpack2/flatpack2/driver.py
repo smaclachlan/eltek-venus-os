@@ -113,6 +113,14 @@ class Driver:
             log.error("CAN link lost: %s", exc)
         self.link_ok = False
 
+    def _send_one(self, frame) -> bool:
+        """Send one frame; False if it was not sent (shelf retries it later)."""
+        try:
+            return bool(self.transport.send(frame))
+        except TransportError as exc:
+            self._fail(exc)
+            return False
+
     def _send(self, frames) -> None:
         for frame in frames:
             try:
@@ -170,7 +178,7 @@ class Driver:
         self.shelf.set_output(self.decision.voltage_v, self.decision.current_a)
         self.shelf.set_parked(self.decision.park)
         if self.link_ok:
-            self._send(self.shelf.tick(now))
+            self.shelf.tick(now, self._send_one)
 
         if self._last_publish is None or now - self._last_publish >= PUBLISH_INTERVAL_S:
             self._last_publish = now

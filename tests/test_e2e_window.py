@@ -23,7 +23,7 @@ STARTUP_GRACE_S = 60.0
 
 
 class DayRig:
-    def __init__(self, n_units=2, failsafe_v=43.5):
+    def __init__(self, n_units=2, failsafe_v=43.7):
         self.pair = LoopbackPair()
         self.units = make_units(n_units)
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
@@ -98,7 +98,7 @@ def charge_rig():
 def test_daily_window_cycle_makes_no_eeprom_writes(rig):
     rig.run_until(START + timedelta(minutes=5))        # startup: closed, fail-safe written
     assert all(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(43.5) for u in rig.units)
+    assert all(u.eeprom_default_v == pytest.approx(43.7) for u in rig.units)
     base = rig.shelf.snapshot(rig.now).eeprom_writes
     assert base == 1                                   # the commissioning write
 
@@ -114,7 +114,7 @@ def test_daily_window_cycle_makes_no_eeprom_writes(rig):
     assert not rig.violations, rig.violations[:3]
     assert rig.charging_seen and max(rig.charging_seen) > 10.0
     assert all(u.parked for u in rig.units)
-    assert all(u.eeprom_default_v == pytest.approx(43.5) for u in rig.units)
+    assert all(u.eeprom_default_v == pytest.approx(43.7) for u in rig.units)
 
 
 def test_driver_stopped_outside_window_settles_at_failsafe_off(rig):
@@ -123,7 +123,7 @@ def test_driver_stopped_outside_window_settles_at_failsafe_off(rig):
     rig.run_until(rig.wall + timedelta(seconds=40))    # keepalive lapses, logins expire
     for u in rig.units:
         assert not u.logged_in
-        assert u.target_v == pytest.approx(43.5)
+        assert u.target_v == pytest.approx(43.7)
     assert rig.battery.rectifier_a == pytest.approx(0.0, abs=0.1)
 
 

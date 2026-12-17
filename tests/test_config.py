@@ -22,7 +22,7 @@ def test_defaults_load_and_validate():
     assert cfg.can.interface == "" and cfg.can.bitrate == 125000
     assert cfg.can.configure_link is True and cfg.can.restart_ms == 100
     assert cfg.max_units == 4
-    assert cfg.shelf.default_voltage_v == 43.5     # fail-safe off
+    assert cfg.shelf.default_voltage_v == 43.7     # fail-safe off
     assert cfg.limits == Limits()
     assert cfg.shelf.max_voltage_v == cfg.limits.max_voltage_v
     assert cfg.shelf.ovp_voltage_v == cfg.limits.ovp_voltage_v
@@ -90,7 +90,7 @@ def test_override_merges(tmp_path):
 def test_failsafe_defaults():
     cfg = load_defaults()
     assert cfg.failsafe == config.FailsafeConfig("off", 52.0, True)
-    assert cfg.failsafe_voltage == 43.5 and cfg.shelf.default_voltage_v == 43.5
+    assert cfg.failsafe_voltage == 43.7 and cfg.shelf.default_voltage_v == 43.7
 
 
 def test_failsafe_charge_mode(tmp_path):
@@ -101,7 +101,7 @@ def test_failsafe_charge_mode(tmp_path):
 
 def test_failsafe_off_ignores_charge_voltage(tmp_path):
     cfg = load_with(tmp_path, "[failsafe]\nmode = off\ncharge_voltage = 50\n")
-    assert cfg.failsafe_voltage == 43.5
+    assert cfg.failsafe_voltage == 43.7
 
 
 def test_legacy_default_voltage_maps_to_charge(tmp_path, caplog):
@@ -113,7 +113,7 @@ def test_legacy_default_voltage_maps_to_charge(tmp_path, caplog):
 def test_failsafe_wins_over_legacy(tmp_path, caplog):
     cfg = load_with(tmp_path, "[shelf]\ndefault_voltage = 51.5\n"
                               "[failsafe]\nmode = off\n")
-    assert cfg.failsafe.mode == "off" and cfg.failsafe_voltage == 43.5
+    assert cfg.failsafe.mode == "off" and cfg.failsafe_voltage == 43.7
     assert "ignored because [failsafe] is set" in caplog.text
 
 

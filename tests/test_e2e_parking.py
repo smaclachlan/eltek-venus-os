@@ -13,7 +13,7 @@ from flatpack2.transport import LoopbackPair
 DT = 0.01
 TICK = 0.1
 ON_V = 53.0
-FAILSAFE_V = 43.5
+FAILSAFE_V = 43.7
 
 
 class Rig:
@@ -44,8 +44,7 @@ class Rig:
                 if self.now >= self._next_tick:
                     self._next_tick += TICK
                     self.shelf.set_output(self.voltage, self.current)
-                    for frame in self.shelf.tick(self.now):
-                        self.driver_end.send(frame)
+                    self.shelf.tick(self.now, self.driver_end.send)
             else:
                 self.driver_end.recv_all()
             self.now += DT

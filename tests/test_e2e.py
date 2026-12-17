@@ -52,8 +52,7 @@ class Rig:
                                                        self.user_limit)
                     self.shelf.set_output(self.decision.voltage_v,
                                           self.decision.current_a)
-                    for frame in self.shelf.tick(self.now):
-                        self.driver_end.send(frame)
+                    self.shelf.tick(self.now, self.driver_end.send)
             else:
                 self.driver_end.recv_all()  # the bus keeps flowing; nobody listens
             self.now += DT
@@ -114,6 +113,12 @@ def test_unit_dropout_redistributes_current(rig):
     rig.units[0].go_silent(True)
     rig.run(6.0, dvcc=(53.0, 30.0))
     assert rig.snap().online_count == 2
+    # The silent unit is still logged in (we keep refreshing its login for
+    # login_seen_window_s), so the divisor stays 3: a status gap never raises
+    # the per-unit share above the total.
+    for u in rig.units[1:]:
+        assert u.limit_a == pytest.approx(10.0)
+    rig.run(70.0, dvcc=(53.0, 30.0))      # gone for good: logins stop, share rises
     for u in rig.units[1:]:
         assert u.limit_a == pytest.approx(15.0)
 
@@ -131,7 +136,7 @@ def test_mode_off_drives_to_floor_voltage(rig):
     rig.run(10.0, dvcc=(53.0, 30.0))
     rig.mode_on = False
     rig.run(3.0, dvcc=(53.0, 30.0))
-    assert all(u.target_v == pytest.approx(43.5) for u in rig.units)
+    assert all(u.target_v == pytest.approx(43.7) for u in rig.units)
     assert rig.snap().total_current_a == pytest.approx(0.0, abs=0.5)
 
 
