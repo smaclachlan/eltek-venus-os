@@ -4,15 +4,22 @@
     flatpack2-cli.py scan [--seconds N]
     flatpack2-cli.py info <serial-hex|id> [--login]
     flatpack2-cli.py sniff [--raw] [--seconds N]
-    flatpack2-cli.py set-default-voltage <V> --yes-i-understand [--max-voltage 53.5]
+    flatpack2-cli.py set-default-voltage <V> --yes-i-understand [--max-voltage V]
     flatpack2-cli.py park <id|serial|all> [--seconds N] [--park-voltage V]
     flatpack2-cli.py release <id|serial|all>
     flatpack2-cli.py read-default-voltage            (EXPERIMENTAL)
 
 This tool is a *second controller*. It refuses to run while the driver
 service is up (two controllers on one bus fight over the rectifiers), unless
---force is given. ``sniff`` only listens, so it is allowed while the service
-runs (unless --configure-link is also given).
+--force is given. If ``svstat`` is missing it cannot tell, so it refuses too
+(fails closed; --force overrides). ``sniff`` only listens, so it is allowed
+while the service runs (unless --configure-link is also given).
+
+``set-default-voltage`` writes rectifier EEPROM. The voltage must be within
+43.7..57.6 V and not above ``[limits] max_voltage_v`` (config.default.ini plus
+config.ini) unless --max-voltage is passed explicitly (still <= 57.6 V). The
+write is sent only once every unit is online, has sent a status frame after our
+login, and has been logged in for at least 10 s with at least 3 login refreshes.
 
 All logic lives in functions that take an injectable ``Bus`` (transport,
 clock, sleep, pump) so tests can run it against the simulator.
@@ -38,7 +45,18 @@ from flatpack2.protocol import Frame  # noqa: E402
 
 SERVICE_PATH = "/service/dbus-eltek-flatpack2"
 DEFAULT_BITRATE = 125000
-DEFAULT_MAX_VOLTAGE = 53.5
+DEFAULT_MAX_VOLTAGE = 53.5      # used only if no config provides [limits] max_voltage_v
+# Local copies (protocol.py is owned elsewhere): the lowest voltage ever written
+# (ARCHITECTURE.md section 9: 43.7 V, not 43.5 V, until bench-verified) and the
+# protocol's absolute maximum.
+LOWEST_VOLTAGE = 43.7
+ABSOLUTE_MAX_VOLTAGE = 57.6
+# Strict preconditions for the EEPROM write (section 9).
+MIN_LOGIN_REFRESHES = 3
+MIN_LOGGED_IN_S = 10.0
+LOGIN_REFRESH_S = 3.5
+STATUS_MAX_AGE_S = 5.0
+_INTERFACE_RE = re.compile(r"[A-Za-z0-9_.:-]+")    # i.e. ^[A-Za-z0-9_.:-]+$
 DEFAULT_PARK_VOLTAGE = 45.6     # ShelfConfig.park_voltage_v
 PARK_KEEPALIVE_S = 3.5
 RELEASE_REPEATS = 3
@@ -151,24 +169,34 @@ class Bus:
 _UP_RE = re.compile(r":\s+up\b")
 
 
-def default_runner(args: List[str]) -> str:
+def default_runner(args: List[str]) -> Optional[str]:
+    """Run a command; None if it could not be run at all (missing, timeout)."""
     try:
         res = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return ""
+        return None
     return res.stdout
 
 
-def service_is_up(runner: Callable[[List[str]], str] = default_runner,
+def service_is_up(runner: Callable[[List[str]], Optional[str]] = default_runner,
                   path: str = SERVICE_PATH) -> bool:
     """True if ``svstat <path>`` reports the service up. "down ... normally up" is not up."""
-    return bool(_UP_RE.search(runner(["svstat", path])))
+    return bool(_UP_RE.search(runner(["svstat", path]) or ""))
 
 
 def check_service_not_running(force: bool,
-                              runner: Callable[[List[str]], str] = default_runner) -> None:
-    if force or not service_is_up(runner):
+                              runner: Callable[[List[str]], Optional[str]] = default_runner
+                              ) -> None:
+    if force:
+        return
+    out = runner(["svstat", SERVICE_PATH])
+    if out is None:
+        raise CliError(
+            "cannot run svstat, so I cannot tell whether the dbus-eltek-flatpack2 service "
+            "is running (two controllers on one bus fight over the rectifiers). Run this on "
+            "the GX device, or pass --force if you are sure the driver is not running.", 2)
+    if not _UP_RE.search(out):
         return
     raise CliError(
         "The dbus-eltek-flatpack2 service is running on this machine. This tool is a second "
@@ -179,13 +207,25 @@ def check_service_not_running(force: bool,
 
 
 def validate_default_voltage(volts: float, max_voltage: float) -> None:
-    if not (p.DEFAULT_VOLTAGE_MIN <= volts <= p.DEFAULT_VOLTAGE_MAX):
+    if not (LOWEST_VOLTAGE <= volts <= ABSOLUTE_MAX_VOLTAGE):
         raise CliError(f"{volts:.2f} V is outside the allowed range "
-                       f"{p.DEFAULT_VOLTAGE_MIN}..{p.DEFAULT_VOLTAGE_MAX} V", 2)
+                       f"{LOWEST_VOLTAGE}..{ABSOLUTE_MAX_VOLTAGE} V", 2)
+    if max_voltage > ABSOLUTE_MAX_VOLTAGE:
+        raise CliError(f"max voltage {max_voltage:.2f} V is above the protocol limit "
+                       f"{ABSOLUTE_MAX_VOLTAGE} V", 2)
     if volts > max_voltage:
-        raise CliError(f"{volts:.2f} V is above --max-voltage {max_voltage:.2f} V. "
-                       "Raise --max-voltage only if your battery's maximum charge "
-                       "voltage allows it.", 2)
+        raise CliError(f"{volts:.2f} V is above the max voltage {max_voltage:.2f} V "
+                       "([limits] max_voltage_v in config, or --max-voltage). Raise it only "
+                       "if your battery's maximum charge voltage allows it.", 2)
+
+
+def validate_interface(spec: str) -> str:
+    """Interface names reach ``ip`` and sysfs lookups: allow only plain names (and
+    ``driver:<name>``), and never something that looks like an option."""
+    if not spec or spec.startswith("-") or not _INTERFACE_RE.fullmatch(spec):
+        raise CliError(f"invalid interface {spec!r}: use letters, digits and _ . : - only, "
+                       "not starting with '-' (e.g. can1 or driver:gs_usb)", 2)
+    return spec
 
 
 # ---------------------------------------------------------------------------
@@ -351,7 +391,7 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float = DEFAULT_MAX
     if not units:
         raise CliError("no units answered; check wiring, termination and the interface")
     ids = allocate_ids(units)
-    login_all(bus, ids, 1.5)
+    verify_write_preconditions(bus, ids)
     frame = p.write_default_voltage(volts)
     bus.log("logged in {} unit(s): {}".format(
         len(ids), ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))))
@@ -363,6 +403,43 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float = DEFAULT_MAX
     if units_file:
         record_store_write(units_file, list(ids), volts, wall_clock())
     return frame, len(ids)
+
+
+def verify_write_preconditions(bus: Bus, ids: Dict[bytes, int]) -> None:
+    """Log all units in for >= 10 s (>= 3 refreshes), then require that each unit is
+    online and has sent a status frame after our login. Raises CliError otherwise,
+    before anything is written."""
+    bus.obs.status.clear()
+    seen = {}  # type: Dict[int, float]      # unit id -> clock of the last status frame
+    refreshes = [0]
+    start = bus.clock()
+
+    def refresh() -> None:
+        refreshes[0] += 1
+        for serial, uid in sorted(ids.items()):
+            bus.send(p.login(uid, serial))
+
+    def note(frame: Frame) -> None:
+        msg = p.decode(frame)
+        if isinstance(msg, p.Status):
+            seen[msg.unit_id] = bus.clock()
+
+    bus.run_for(MIN_LOGGED_IN_S + 0.5, on_frame=note, refresh=refresh,
+                refresh_every=LOGIN_REFRESH_S)
+    now = bus.clock()
+    problems = []
+    if refreshes[0] < MIN_LOGIN_REFRESHES or now - start < MIN_LOGGED_IN_S:
+        problems.append(f"fewer than {MIN_LOGIN_REFRESHES} login refreshes "
+                        f"over {MIN_LOGGED_IN_S:g} s")
+    for serial, uid in sorted(ids.items()):
+        last = seen.get(uid)
+        if last is None:
+            problems.append(f"unit {uid} ({serial.hex()}) sent no status after login")
+        elif now - last > STATUS_MAX_AGE_S:
+            problems.append(f"unit {uid} ({serial.hex()}) is no longer online")
+    if problems:
+        raise CliError("refusing the EEPROM write, nothing was written: "
+                       + "; ".join(problems), 1)
 
 
 def record_store_write(units_file: str, serials: List[bytes], volts: float,
@@ -526,10 +603,30 @@ def sniff(bus: Bus, seconds: Optional[float], raw: bool = False,
 # argument parsing and main
 # ---------------------------------------------------------------------------
 
+def _read_config() -> configparser.ConfigParser:
+    """config.default.ini overlaid by config.ini, parsed like the driver does."""
+    cp = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
+    try:
+        cp.read([os.path.join(_ROOT, "config.default.ini"), os.path.join(_ROOT, "config.ini")])
+    except configparser.Error as exc:
+        raise CliError(f"cannot read the config files: {exc}") from exc
+    return cp
+
+
+def _config_max_voltage() -> float:
+    """[limits] max_voltage_v from config.default.ini + config.ini (the driver's own ceiling)."""
+    cp = _read_config()
+    if not cp.has_option("limits", "max_voltage_v"):
+        return DEFAULT_MAX_VOLTAGE
+    try:
+        return cp.getfloat("limits", "max_voltage_v")
+    except ValueError as exc:
+        raise CliError(f"invalid [limits] max_voltage_v in config: {exc}") from exc
+
+
 def _config_defaults() -> Dict[str, object]:
-    """Read [can] from ../config.ini, if there is one."""
-    cp = configparser.ConfigParser()
-    cp.read(os.path.join(_ROOT, "config.ini"))
+    """Read [can] from config.default.ini overlaid by config.ini."""
+    cp = _read_config()
     out = {}  # type: Dict[str, object]
     if cp.has_option("can", "interface"):
         out["interface"] = cp.get("can", "interface").strip()
@@ -543,8 +640,7 @@ def _config_defaults() -> Dict[str, object]:
 
 def _config_units_file() -> Optional[str]:
     """[shelf] units_file from config.ini, else config.default.ini."""
-    cp = configparser.ConfigParser()
-    cp.read([os.path.join(_ROOT, "config.default.ini"), os.path.join(_ROOT, "config.ini")])
+    cp = _read_config()
     if cp.has_option("shelf", "units_file"):
         return cp.get("shelf", "units_file").strip() or None
     return None
@@ -574,8 +670,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--yes-i-understand", action="store_true", dest="confirmed")
     d.add_argument("--units-file", default=_config_units_file(),
                    help="driver unit store to update (default: [shelf] units_file)")
-    d.add_argument("--max-voltage", type=float, default=DEFAULT_MAX_VOLTAGE,
-                   help=f"refuse values above this (default {DEFAULT_MAX_VOLTAGE})")
+    d.add_argument("--max-voltage", type=float, default=None,
+                   help="refuse values above this (default: [limits] max_voltage_v from "
+                   f"config, else {DEFAULT_MAX_VOLTAGE}; an explicit value may be higher "
+                   f"than the config but never above {ABSOLUTE_MAX_VOLTAGE})")
     pk = sub.add_parser("park", help="park units (output off) with keepalives, then release")
     pk.add_argument("target", help="unit id, serial (12 hex digits) or 'all'")
     pk.add_argument("--seconds", type=float, default=30.0, help="how long to hold (default 30)")
@@ -600,7 +698,7 @@ def open_transport(args: argparse.Namespace):
 
 
 def main(argv: Optional[List[str]] = None,
-         runner: Callable[[List[str]], str] = default_runner) -> int:
+         runner: Callable[[List[str]], Optional[str]] = default_runner) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     try:
@@ -609,6 +707,7 @@ def main(argv: Optional[List[str]] = None,
             args.interface = defaults.get("interface")
         if not args.interface:
             raise CliError("no interface: pass --interface (e.g. can1 or driver:gs_usb)", 2)
+        validate_interface(args.interface)
         if args.bitrate is None:
             args.bitrate = defaults.get("bitrate", DEFAULT_BITRATE)
 
@@ -616,6 +715,8 @@ def main(argv: Optional[List[str]] = None,
         if args.cmd == "set-default-voltage":
             if not args.confirmed:
                 raise CliError("refusing without --yes-i-understand", 2)
+            if args.max_voltage is None:
+                args.max_voltage = _config_max_voltage()
             validate_default_voltage(args.volts, args.max_voltage)
         if args.cmd == "info":
             parse_target(args.target)
