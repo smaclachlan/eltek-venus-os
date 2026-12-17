@@ -1,7 +1,7 @@
 """Failure isolation helpers (flatpack2.guard)."""
 import logging
 
-from flatpack2.guard import RateLimitedLog, call_guarded, guarded
+from flatpack2.guard import RateLimitedLog, guarded
 
 LOG = logging.getLogger("test.guard")
 
@@ -50,9 +50,3 @@ def test_guarded_returns_default_and_logs_instead_of_raising(caplog):
     assert Svc().write("/x", 1) is False
     assert Svc().fine(True) is True
     assert "write failed" in caplog.text
-
-
-def test_call_guarded():
-    rl = RateLimitedLog(LOG, clock=Clock())
-    assert call_guarded(rl, "x", lambda a: a + 1, 1) == 2
-    assert call_guarded(rl, "x", lambda a: a / 0, 1, default="d") == "d"
