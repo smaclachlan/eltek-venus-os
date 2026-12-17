@@ -15,16 +15,18 @@ class FakeSupervisor(LinkSupervisor):
         self.up = True
         self.recovers = 0
         self.recover_ok = True
+        self.reopens = 0
 
     def is_up(self):
         return self.up
 
     def prepare(self, now):
         self.recovers += 1
+        self.up = self.recover_ok        # bringing the interface up works, or it stays down
         return self.recover_ok
 
     def reopen(self):
-        self.up = True
+        self.reopens += 1
         return True
 
 
@@ -371,3 +373,31 @@ def test_run_inline_executor_turns_worker_errors_into_failure():
     assert got == [False]
     run_inline(lambda: True, got.append)
     assert got == [False, True]
+
+
+def test_no_recovery_is_reported_while_the_link_stays_down(caplog):
+    caplog.set_level("INFO")
+    sup = FakeSupervisor()
+    rig = Rig(supervisor=sup)
+    rig.run(3.0)
+    sup.up = False
+    sup.recover_ok = True               # ``ip`` succeeds, yet the interface stays down
+    sup.prepare = lambda now: (setattr(sup, "recovers", sup.recovers + 1) or True)
+    rig.run(30.0)                       # six recovery attempts
+    assert sup.recovers >= 5
+    assert sup.reopens == 0 and rig.reopened == 0 and not rig.driver.link_ok
+    assert "CAN link recovered" not in caplog.text
+    assert caplog.text.count("CAN link lost") == 1      # reported once, no flapping
+    sup.up = True                                        # the interface comes back
+    rig.run(6.0)
+    assert rig.driver.link_ok and sup.reopens == 1 and rig.reopened == 1
+    assert caplog.text.count("CAN link recovered") == 1
+
+
+def test_startup_recover_needs_the_link_up():
+    sup = FakeSupervisor()
+    sup.up = False
+    sup.prepare = lambda now: True
+    assert LinkSupervisor.recover(sup, 0.0) is False and sup.reopens == 0
+    sup.up = True
+    assert LinkSupervisor.recover(sup, 0.0) is True

@@ -63,8 +63,8 @@ class LinkSupervisor:
         raise NotImplementedError
 
     def recover(self, now: float) -> bool:
-        """Synchronous recovery (startup): prepare, then reopen."""
-        return bool(self.prepare(now)) and self.reopen()
+        """Synchronous recovery (startup): prepare, then reopen if the link is up."""
+        return bool(self.prepare(now)) and self.is_up() and self.reopen()
 
 
 class SocketCanSupervisor(LinkSupervisor):
@@ -140,21 +140,13 @@ class Driver:
                     self._errors.error("on_link_down", "link-down handler failed")
         self.link_ok = False
 
-    def _send_one(self, frame) -> bool:
-        """Send one frame; False if it was not sent (shelf retries it later)."""
+    def _send(self, frame) -> bool:
+        """Send one frame; False if it was not sent (the shelf retries it later)."""
         try:
             return bool(self.transport.send(frame))
         except TransportError as exc:
             self._fail(exc)
             return False
-
-    def _send(self, frames) -> None:
-        for frame in frames:
-            try:
-                self.transport.send(frame)
-            except TransportError as exc:
-                self._fail(exc)
-                return
 
     def on_readable(self, now: float) -> bool:
         """Drain the transport. Returns False if the link is down (drop the watch)."""
@@ -166,7 +158,9 @@ class Driver:
             self._fail(exc)
             return False
         for frame in frames:
-            self._send(self.shelf.on_frame(frame, now))
+            for reply in self.shelf.on_frame(frame, now):
+                if not self._send(reply):
+                    break
         return self.link_ok
 
     # -- window inputs (called by the D-Bus side) ------------------------------
@@ -197,7 +191,7 @@ class Driver:
         self.shelf.set_output(self.decision.voltage_v, self.decision.current_a)
         self.shelf.set_parked(self.decision.park)
         if self.link_ok:
-            self.shelf.tick(now, self._send_one)
+            self.shelf.tick(now, self._send)
 
         if self._last_publish is None or now - self._last_publish >= PUBLISH_INTERVAL_S:
             self._last_publish = now
@@ -222,10 +216,12 @@ class Driver:
         self._recovering = False
         if not prepared or self.link_ok:
             return
-        if self.supervisor.reopen():                   # type: ignore[union-attr]
+        supervisor = self.supervisor
+        # Only reopen once the interface really is up: while it stays down there
+        # is nothing to recover, and reopening (then failing the poll again)
+        # would flap and log "recovered" every attempt.
+        if supervisor.is_up() and supervisor.reopen():  # type: ignore[union-attr]
             log.info("CAN link recovered")
             self.link_ok = True
             if self.on_reopen is not None:
                 self.on_reopen()
-
-    # -- charge window -----------------------------------------------------------
