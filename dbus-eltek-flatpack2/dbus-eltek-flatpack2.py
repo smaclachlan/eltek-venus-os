@@ -141,6 +141,22 @@ def make_signal_handler(mainloop, flush, name="signal"):
     return handler
 
 
+def make_store(simulate):
+    """The unit store: in memory when simulating, so a simulation never touches
+    (or counts EEPROM writes into) the real /data file."""
+    return UnitStore() if simulate else UnitStore(DEFAULT_STORE_PATH)
+
+
+def shutdown(flush, close):
+    """Final cleanup: flush settings, close the transport. Never raises, so a
+    localsettings that has gone away cannot turn a clean stop into a traceback."""
+    for what, step in (("flushing settings", flush), ("closing the transport", close)):
+        try:
+            step()
+        except Exception:
+            log.exception("%s failed", what)
+
+
 def fail_slowly(sleep=None):
     """Exit status 2 after ERROR_SLEEP_S, for errors only an edit can fix."""
     (sleep or time.sleep)(ERROR_SLEEP_S)
@@ -211,7 +227,7 @@ def main(argv=None, sleep=None):
         cfg = config_mod.replace_interface(cfg, "sim")
     else:
         try:
-            ifname = resolve_interface(cfg.can.interface)
+            ifname = resolve_interface(cfg.interface)
         except (TransportError, ValueError, OSError) as exc:
             log.error("cannot resolve CAN interface: %s", exc)
             return fail_slowly(sleep)
@@ -223,16 +239,10 @@ def main(argv=None, sleep=None):
 
     policy = ControlPolicy(cfg.limits)
 
-    settings = None
-    if args.simulate:
-        # same bus selection as VeDbusService
-        bus = dbus.SessionBus() if "DBUS_SESSION_BUS_ADDRESS" in os.environ \
-            else dbus.SystemBus()
-        if "com.victronenergy.settings" not in bus.list_names():
-            log.warning("no localsettings service: using in-memory settings (simulate)")
-            settings = MemorySettings(settings_table(cfg))
+    # A simulation keeps its settings in memory too, never in localsettings.
+    settings = MemorySettings(settings_table(cfg)) if args.simulate else None
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
-    shelf = ShelfManager(cfg.shelf, UnitStore(DEFAULT_STORE_PATH))
+    shelf = ShelfManager(cfg.shelf, make_store(args.simulate))
 
     def on_readable():
         return exit_on_error(driver.on_readable, clock())
@@ -287,8 +297,7 @@ def main(argv=None, sleep=None):
     try:
         mainloop.run()
     finally:
-        service.flush_settings()
-        transport.close()
+        shutdown(service.flush_settings, transport.close)
     log.info("stopped")
     return 0
 

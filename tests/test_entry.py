@@ -185,3 +185,27 @@ def test_thread_executor_really_uses_another_thread(entry):
     ex(work, lambda r: None)
     assert done_evt.wait(5)
     assert seen["thread"] == "link-recovery" != threading.current_thread().name
+
+
+def test_simulation_uses_an_in_memory_store(entry, tmp_path, monkeypatch):
+    monkeypatch.setattr(entry, "DEFAULT_STORE_PATH", str(tmp_path / "units.json"))
+    assert entry.make_store(True).path is None
+    assert not (tmp_path / "units.json").exists()
+    assert entry.make_store(False).path == str(tmp_path / "units.json")
+
+
+def test_shutdown_survives_failing_steps(entry, caplog):
+    closed = []
+
+    def flush():
+        raise RuntimeError("localsettings has gone")
+
+    entry.shutdown(flush, lambda: closed.append(1))     # must not raise
+    assert closed == [1]                                # and still closes the transport
+    assert "flushing settings failed" in caplog.text
+
+    def close():
+        raise OSError("already closed")
+
+    entry.shutdown(lambda: None, close)
+    assert "closing the transport failed" in caplog.text
