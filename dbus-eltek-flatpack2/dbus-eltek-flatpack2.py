@@ -27,12 +27,11 @@ from flatpack2.dbusservice import (  # noqa: E402
     FlatpackDbusService,
     MemorySettings,
     parse_sim_schedule,
-    with_resolved_interface,
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
 from flatpack2.shelf import ShelfManager  # noqa: E402
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units  # noqa: E402
-from flatpack2.store import UnitStore  # noqa: E402
+from flatpack2.store import DEFAULT_STORE_PATH, UnitStore  # noqa: E402
 from flatpack2.transport import (  # noqa: E402
     LinkConfigurator,
     LoopbackPair,
@@ -208,19 +207,18 @@ def main(argv=None, sleep=None):
         transport.open()
         pair.simulator.open()
         sim = SimulatedShelf(pair.simulator, make_units(args.simulate), BatteryModel())
-        cfg = with_resolved_interface(cfg, "sim")
+        cfg = config_mod.replace_interface(cfg, "sim")
     else:
         try:
             ifname = resolve_interface(cfg.can.interface)
         except (TransportError, ValueError, OSError) as exc:
             log.error("cannot resolve CAN interface: %s", exc)
             return fail_slowly(sleep)
-        cfg = with_resolved_interface(cfg, ifname)
+        cfg = config_mod.replace_interface(cfg, ifname)
         # Link configuration is done by the supervisor (rate-limited, re-done on link loss).
-        transport = SocketCanTransport(ifname, bitrate=cfg.can.bitrate, configure_link=False)
-        configurator = LinkConfigurator(force_reconfigure=cfg.can.force_reconfigure)
-        supervisor = SocketCanSupervisor(transport, configurator, cfg.can.bitrate,
-                                         cfg.can.restart_ms, cfg.can.configure_link)
+        transport = SocketCanTransport(ifname, bitrate=config_mod.BITRATE, configure_link=False)
+        supervisor = SocketCanSupervisor(transport, LinkConfigurator(), config_mod.BITRATE,
+                                         config_mod.RESTART_MS)
 
     policy = ControlPolicy(cfg.limits)
 
@@ -233,7 +231,7 @@ def main(argv=None, sleep=None):
             log.warning("no localsettings service: using in-memory settings (simulate)")
             settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
-    shelf = ShelfManager(cfg.shelf, UnitStore(cfg.units_file))
+    shelf = ShelfManager(cfg.shelf, UnitStore(DEFAULT_STORE_PATH))
 
     def on_readable():
         return exit_on_error(driver.on_readable, clock())
@@ -284,7 +282,7 @@ def main(argv=None, sleep=None):
             return True
         GLib.timeout_add(SIM_TICK_MS, sim_tick)
 
-    log.info("started (%s)", "simulation" if sim else cfg.can.interface)
+    log.info("started (%s)", "simulation" if sim else cfg.interface)
     try:
         mainloop.run()
     finally:

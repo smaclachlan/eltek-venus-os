@@ -471,7 +471,7 @@ def test_supervisor_does_not_open_refused_interface():
         def open(self):
             opened.append(1)
 
-    sup = SocketCanSupervisor(FakeTransport(), cfg, 125000, 100, True)
+    sup = SocketCanSupervisor(FakeTransport(), cfg, 125000, 100)
     assert sup.recover(0.0) is False
     assert opened == []
 

@@ -186,13 +186,14 @@ def test_override_off_and_no_schedule_default_park_inside_open_hours():
     rig.pair.close()
 
 
-def test_startup_with_no_dvcc_parks_then_dvcc_unparks():
+def test_no_dvcc_parks_until_the_link_comes_up():
     rig = DayRig(start=IN_WINDOW_START, dvcc=None)      # window open, DVCC silent
     rig.run_until(IN_WINDOW_START + timedelta(seconds=40))
-    assert rig.driver.decision.source == "zero_current" and rig.driver.decision.park
+    assert rig.driver.decision.source == "startup" and rig.driver.decision.park
     assert all(u.parked for u in rig.units)
     assert not _charging(rig)
-    assert "startup" in rig.sources                      # the first 10 s were the grace
+    rig.run_until(IN_WINDOW_START + timedelta(seconds=70))    # grace over: the fault shows
+    assert rig.driver.decision.source == "dvcc_lost" and rig.driver.decision.error_code != 0
     rig.dvcc = (53.0, 30.0)                              # the BMS link comes up
     rig.run_until(rig.wall + timedelta(seconds=20))
     assert rig.driver.decision.source == "dvcc" and _charging(rig)

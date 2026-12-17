@@ -7,7 +7,6 @@ from datetime import datetime
 
 import pytest
 from flatpack2 import config
-from flatpack2.config import FailsafeConfig
 from flatpack2.control import Decision
 from flatpack2.dbusservice import (
     NETWORK_SLAVE,
@@ -90,11 +89,11 @@ def test_three_units_under_dvcc():
     assert p["/Serial"] == "1A2B3C4D0001"
 
 
-def test_fallback_state_and_error():
-    p = bp(snap([uv(1)]), Decision(52.0, 10.0, "fallback", 2, 67))
+def test_dvcc_lost_state_and_error():
+    p = bp(snap([uv(1)]), Decision(43.7, 0.0, "dvcc_lost", 2, 67, park=True))
     assert p["/State"] == 2 and p["/ErrorCode"] == 67
     assert p["/Link/NetworkStatus"] == NETWORK_STANDALONE and p["/Settings/BmsPresent"] == 0
-    assert p["/Control/Source"] == "fallback"
+    assert p["/Control/Source"] == "dvcc_lost"
 
 
 @pytest.mark.parametrize("bit, path", [(5, "/Alarms/HighTemperature"),
@@ -148,15 +147,10 @@ def test_window_paths_open_and_closed():
     assert p["/Control/EepromBudgetExceeded"] == 0
 
 
-def test_failsafe_paths_off_and_charge():
-    p = bp(snap([uv(1)]), DVCC)
-    assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.7
-    charge = replace(CFG, failsafe=FailsafeConfig("charge", 52.0))
-    p = bp(snap([uv(1)]), DVCC, charge)
-    assert p["/Control/FailsafeMode"] == 1 and p["/Control/FailsafeVoltage"] == 52.0
-    unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
-    p = bp(snap([uv(1)]), DVCC, unmanaged)
-    assert p["/Control/FailsafeMode"] is None and p["/Control/FailsafeVoltage"] is None
+def test_failsafe_voltage_path():
+    assert bp(snap([uv(1)]), DVCC)["/Control/FailsafeVoltage"] == 43.7
+    charge = replace(CFG, failsafe_v=52.0)
+    assert bp(snap([uv(1)]), DVCC, charge)["/Control/FailsafeVoltage"] == 52.0
 
 
 def test_product_id_is_the_generic_alternator_id():
@@ -200,10 +194,7 @@ def test_parked_paths_and_state_zero():
     assert p["/Units/0/Parked"] == 1
     assert p["/Units/1/Parked"] == 1
     assert p["/Units/2/Parked"] is None
-    # units still parked after the decision turned to dvcc (release in progress): still 0
-    p = bp(s, DVCC, CFG, WindowState(True, "schedule_open"))
-    assert p["/State"] == 0
-    # one unit carrying: state follows the decision
+    # state follows the decision
     p = bp(snap([uv(1, parked=True), uv(2)]), DVCC)
     assert p["/State"] == 252
     p = bp(snap([uv(1)]), DVCC)
@@ -354,7 +345,6 @@ def get(path):
 res = {}
 res["mode_bad"] = call("/Mode", 3)
 res["mode_ok"] = call("/Mode", 4)
-res["fs_ro"] = call("/Control/FailsafeMode", 1)
 res["fsv_ro"] = call("/Control/FailsafeVoltage", 50.0)
 res["v"] = call("/Link/ChargeVoltage", 53.0)
 res["i"] = call("/Link/ChargeCurrent", 30.0)
@@ -410,7 +400,7 @@ assert svc._service["/Control/Override"] == 0
 assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
 assert svc._service["/ProductId"] == 0xB091
 assert svc._service["/Control/StoreHealthy"] == 1
-assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.7
+assert svc._service["/Control/FailsafeVoltage"] == 43.7
 # The lifetime EEPROM write count is mirrored to localsettings, and only ever grows
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), lifetime_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0, W)
@@ -436,7 +426,7 @@ GLib.timeout_add(20000, loop.quit)
 loop.run()
 res = json.loads(proc.stdout.read())
 assert res["mode_bad"] != 0 and res["mode_ok"] == 0, res
-assert res["fs_ro"] != 0 and res["fsv_ro"] != 0, res      # fail-safe paths are read-only
+assert res["fsv_ro"] != 0, res      # the fail-safe path is read-only
 assert res["v"] == 0 and res["i"] == 0 and res["i_again"] == 0, res
 assert res["lim_bad"] != 0, res
 assert res["name_boom"] != 0 and res["after_boom"] == 0, res

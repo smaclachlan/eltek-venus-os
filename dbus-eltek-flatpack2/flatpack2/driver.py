@@ -69,24 +69,21 @@ class LinkSupervisor:
 
 class SocketCanSupervisor(LinkSupervisor):
     def __init__(self, transport: SocketCanTransport, configurator: LinkConfigurator,
-                 bitrate: int, restart_ms: int, configure_link: bool) -> None:
+                 bitrate: int, restart_ms: int) -> None:
         self._t = transport
         self._cfg = configurator
         self._bitrate = bitrate
         self._restart_ms = restart_ms
-        self._configure = configure_link
 
     def is_up(self) -> bool:
         return self._t.is_link_up()
 
     def prepare(self, now: float) -> bool:
-        if self._configure:
-            # Rate-limited (30 s) inside; failures are logged, not raised. Runs
-            # ``ip`` with short timeouts; never touches the transport.
-            self._cfg.ensure(self._t.ifname, self._bitrate, self._restart_ms, now)
-            if self._cfg.is_refused(self._t.ifname):
-                return False      # never open (and transmit on) a bus we refused to set up
-        return True
+        # Rate-limited (30 s) inside; failures are logged, not raised. Runs ``ip``
+        # with short timeouts; never touches the transport.
+        self._cfg.ensure(self._t.ifname, self._bitrate, self._restart_ms, now)
+        # Never open (and transmit on) a bus we refused to set up.
+        return not self._cfg.is_refused(self._t.ifname)
 
     def reopen(self) -> bool:
         self._t.close()
@@ -195,7 +192,7 @@ class Driver:
         self.window.set_mode_on(self.mode_on())
         state = self.window.evaluate(self.wall_clock())
         self.window_state = state
-        self.decision = self.policy.decide(now, self.mode_on(), self.user_limit(),
+        self.decision = self.policy.decide(now, self.user_limit(),
                                            window=state)
         self.shelf.set_output(self.decision.voltage_v, self.decision.current_a)
         self.shelf.set_parked(self.decision.park)

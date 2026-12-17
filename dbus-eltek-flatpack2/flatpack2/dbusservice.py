@@ -23,13 +23,12 @@ import logging
 import math
 import re
 import time
-from dataclasses import replace
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
 from . import protocol
-from .config import Config
-from .control import ControlPolicy, Decision
+from .config import BITRATE, MAX_UNITS, Config
+from .control import MIN_VOLTAGE_V, ControlPolicy, Decision
 from .guard import RateLimitedLog, guarded
 from .shelf import ShelfSnapshot
 from .window import (
@@ -139,7 +138,7 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     first = units[0] if units else None
     p = {}  # type: Dict[str, Any]
 
-    p["/Mgmt/Connection"] = f"CAN {cfg.can.interface} {cfg.can.bitrate // 1000}k"
+    p["/Mgmt/Connection"] = f"CAN {cfg.interface} {BITRATE // 1000}k"
     p["/ProductId"] = PRODUCT_ID
     p["/ProductName"] = PRODUCT_NAME
     p["/FirmwareVersion"] = 1
@@ -152,9 +151,7 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Dc/0/Power"] = _r(snapshot.total_power_w, 0)
     p["/Dc/0/Temperature"] = snapshot.max_exhaust_c
     # No unit online -> nothing is charging: report Off rather than a stale state.
-    # Parked (window closed, or every unit commanded parked) is Off too.
-    parked = decision.park or (bool(units) and all(u.parked for u in units))
-    p["/State"] = decision.state if snapshot.online_count >= 1 and not parked else 0
+    p["/State"] = decision.state if snapshot.online_count >= 1 else 0
     p["/ErrorCode"] = decision.error_code
 
     # DVCC active: we are controlled by another device -> Slave. Otherwise
@@ -176,9 +173,7 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/EepromWrites"] = snapshot.lifetime_writes
     p["/Control/EepromBudgetExceeded"] = int(snapshot.write_blocked)
     # Comms-failure fail-safe (EEPROM default), read-only, from config.
-    fs = cfg.failsafe
-    p["/Control/FailsafeMode"] = (1 if fs.mode == "charge" else 0) if fs.managed else None
-    p["/Control/FailsafeVoltage"] = _r(fs.voltage_v, 2)
+    p["/Control/FailsafeVoltage"] = _r(cfg.failsafe_v, 2)
     p["/Control/StoreHealthy"] = int(snapshot.store_healthy)
 
     p["/Units/Count"] = snapshot.known_count
@@ -351,8 +346,8 @@ class FlatpackDbusService:
         self._clock = clock
         self._time = time_fn
         self._driver = None  # type: Any
-        self.ifname = sanitize_ifname(cfg.can.interface)
-        self.max_units = cfg.max_units
+        self.ifname = sanitize_ifname(cfg.interface)
+        self.max_units = MAX_UNITS
         self.name = "com.victronenergy.alternator.eltek_" + self.ifname
 
         class AlwaysNotifyItem(VeDbusItemExport):
@@ -376,7 +371,7 @@ class FlatpackDbusService:
         svc.add_path("/DeviceInstance", instance)
 
         initial = build_paths(empty_snapshot(), Decision(
-            cfg.limits.fallback_voltage_v, 0.0, "startup", 0), cfg, self.max_units,
+            MIN_VOLTAGE_V, 0.0, "startup", 0), cfg, self.max_units,
             WindowState(False, REASON_SCHEDULE_UNAVAILABLE), False)
         for path, value in initial.items():
             svc.add_path(path, value, gettextcallback=self._text_for(path))
@@ -575,12 +570,7 @@ class FlatpackDbusService:
         return lambda p, v: fmt.format(v) if v is not None else "---"
 
 
-def with_resolved_interface(cfg: Config, ifname: str) -> Config:
-    """cfg with can.interface replaced by the resolved netdev name."""
-    return replace(cfg, can=replace(cfg.can, interface=ifname))
-
-
 __all__: List[str] = ["EssScheduleMonitor", "FlatpackDbusService", "MemorySettings",
                       "build_paths", "empty_snapshot", "expiry_to_datetime", "override_expiry",
                       "parse_instance", "parse_sim_schedule", "sanitize_ifname",
-                      "slots_from_values", "with_resolved_interface"]
+                      "slots_from_values"]
