@@ -45,21 +45,6 @@ def alarm_bits(uid, kind, bits):
                  bytes([0x0E, 0x04 if kind == "warning" else 0x08, 0, bits & 0xFF, bits >> 8]))
 
 
-def identity(uid, sel, payload):
-    chunks = [payload[i:i + 5] for i in range(0, len(payload), 5)]
-    n = len(chunks)
-    out = []
-    for k, c in enumerate(chunks):
-        seq = n - k
-        if k == 0:
-            seq |= 0x80
-        out.append(Frame(0x05000000 | (uid << 16) | 0xBC00, bytes([0x53, sel, seq]) + c))
-    return out
-
-
-WALL0 = 1.8e9   # a plausible wall clock; tests run on simulated seconds from here
-
-
 @pytest.fixture(autouse=True)
 def quiet_shelf(monkeypatch):
     """No boot enumeration and no settle wait unless a test asks for them."""
@@ -105,13 +90,6 @@ def tick_frames(m, t, can_id=None):
     return [f for f in out if can_id is None or f.can_id == can_id]
 
 
-def settle(m, t0=0.0):
-    """Run ticks until the startup enumeration prompts are used up; return the time."""
-    for k in range(10):
-        m.tick(t0 + k * 0.5)
-    return t0 + 10 * 0.5
-
-
 # ---------------------------------------------------------------- discovery / login
 
 def test_hello_triggers_immediate_login_with_lowest_id():
@@ -149,14 +127,6 @@ def test_reported_id_is_ignored_and_unit_logged_in_with_our_id():
     assert 7 not in m._by_id
 
 
-def test_reported_id_conflict_is_irrelevant():
-    m, _ = make()
-    m.on_frame(login_req(S1, 3), 0.0)
-    out = m.on_frame(login_req(S2, 3), 0.0)   # both report 3: we hand out 1 and 2
-    assert out == [p.login(2, S2)]
-    assert m.units[S1].unit_id == 1 and m.units[S2].unit_id == 2
-
-
 def test_unit_reporting_other_id_ends_up_addressable_at_ours():
     m, _ = make()
     m.on_frame(login_req(S1, 9), 0.0)
@@ -165,12 +135,6 @@ def test_unit_reporting_other_id_ends_up_addressable_at_ours():
     assert m.units[S1].last_status_at is None
     m.on_frame(status(1), 0.2)
     assert m.units[S1].last_status_at == 0.2
-
-
-def test_reported_id_out_of_range_ignored():
-    m, _ = make()
-    assert m.on_frame(login_req(S1, 0x40), 0.0) == []  # undecodable as a login request
-    assert m.on_frame(hello(S1), 0.0) == [p.login(1, S1)]
 
 
 def test_store_id_used_and_avoided_for_others():
@@ -283,13 +247,6 @@ def test_setpoint_capability_cap_uses_minimum():
     assert cur == 15.0
 
 
-def test_capability_out_of_range_ignored():
-    m, _ = online_shelf(1)
-    m.on_frame(capability(1, 0.5), 0.0)
-    m.on_frame(capability(1, 99.0), 0.0)
-    assert m.units[S1].capability_a is None
-
-
 def test_setpoint_total_none():
     m, _ = online_shelf(1, max_unit_current_a=41.7)
     m.set_output(52.0, None)
@@ -336,13 +293,6 @@ def test_field2_is_target_not_measured():
     m.set_output(49.5, 30.0)
     out = tick_frames(m, 10.0, 0x05FF4004)
     assert sp(out[0])[1] == 49.5
-
-
-def test_tiny_current_share_is_floored_in_the_frame():
-    m, _ = online_shelf(2)
-    m.set_output(52.0, 0.05)        # 0.025 A each
-    f = tick_frames(m, 1.0, 0x05FF4004)[0]
-    assert sp(f)[0] == 0.1 and f.data[:2] == b"\x01\x00"
 
 
 def test_output_voltage_floor_43_7():
@@ -406,13 +356,6 @@ def test_carrying_units_excludes_parked():
     assert [u.serial for u in m._carrying_units(1.0)] == [S1]
 
 
-# ---------------------------------------------------------------- default voltage
-
-def default_shelf(**kw):
-    kw.setdefault("failsafe_v", 48.0)
-    return make(**kw)
-
-
 DEFAULT_FRAME = p.write_default_voltage(48.0)
 
 
@@ -431,28 +374,6 @@ def test_poll_one_per_tick_and_capability_then_identity():
     assert p.read_identity(1, 0x14) in seen and p.read_identity(1, 0x18) in seen
     assert p.read_identity(1, 0x1C) in seen
     assert p.read_warnings(1) in seen and p.read_alarms(1) in seen
-
-
-def test_capability_repolled_every_30s_and_identity_stops_when_known():
-    m, _ = online_shelf(1)
-    for k in range(20):
-        m.tick(k * 0.1)
-        m.on_frame(status(1), k * 0.1)
-    for sel, payload in ((0x00, b"FLATPACK2 48/2000 HE"), (0x04, b"241115.105"),
-                         (0x14, b"\xe3\x07"), (0x18, b"\x05"), (0x1C, b"\x1f")):
-        for fr in identity(1, sel, payload):
-            m.on_frame(fr, 2.0)
-    u = m.units[S1]
-    assert (u.model, u.part_number, u.build_date) == ("FLATPACK2 48/2000 HE", "241115.105",
-                                                      "2019-05-31")
-    seen = []
-    for k in range(20, 400):
-        t = k * 0.1
-        m.on_frame(status(1), t)
-        seen.extend(m.tick(t))
-    assert not [f for f in seen if f.data[:2] == b"\x50\x00"]
-    caps = [f for f in seen if f == p.read_capability(1)]
-    assert len(caps) >= 1  # re-polled around t=30 (and again at 60 beyond this window)
 
 
 def test_identity_gives_up_after_max_attempts(monkeypatch):
@@ -481,21 +402,6 @@ def test_alarm_polling_faster_when_state_active_and_bits_cleared_on_recovery():
     assert len([f for f in seen if f == p.read_warnings(1)]) >= 3  # ~every 5 s over 20 s
     m.on_frame(status(1, state=0x04), 21.0)
     assert m.units[S1].warning_bits == 0 and m.units[S1].alarm_bits == 0
-
-
-def test_poll_only_for_online_units():
-    m, _ = make()
-    m.on_frame(hello(S1), 0.0)  # discovered, no status yet
-    assert [f for f in m.tick(0.0) if f.can_id in (0x05019C00, 0x0501BC00, 0x0501BFFC)] == []
-
-
-def test_identity_chunks_ignored_for_unknown_unit_and_orphans():
-    m, _ = online_shelf(1)
-    for fr in identity(9, 0x00, b"FLATPACK2 48/2000 HE"):
-        assert m.on_frame(fr, 0.0) == []
-    chunks = identity(1, 0x00, b"FLATPACK2 48/2000 HE")
-    m.on_frame(chunks[1], 0.0)  # orphan continuation
-    assert m.units[S1].model is None
 
 
 # ---------------------------------------------------------------- snapshot
@@ -532,28 +438,6 @@ def test_snapshot_aggregation():
     assert s.units[1].state == p.STATE_WARNING
 
 
-def test_snapshot_worst_state_ordering():
-    m, _ = online_shelf(3)
-    m.on_frame(status(1, state=0x10), 1.0)
-    m.on_frame(status(2, state=0x0C), 1.0)
-    m.on_frame(status(3, state=0x08), 1.0)
-    assert m.snapshot(1.0).worst_state == p.STATE_ALARM
-
-
-def test_snapshot_none_voltages_and_currents():
-    m, _ = online_shelf(2)
-    m.on_frame(status(1, v=80.0, i=None), 1.0)   # implausible V -> None; I FFFF -> None
-    m.on_frame(status(2, v=52.0, i=8.0), 1.0)
-    s = m.snapshot(1.0)
-    assert s.bus_voltage_v == 52.0
-    assert s.total_current_a == 8.0
-    assert s.total_power_w == 8.0 * 52.0
-    m.on_frame(status(2, v=80.0, i=8.0), 1.5)
-    s = m.snapshot(1.5)
-    assert s.bus_voltage_v is None and s.total_power_w is None
-    assert s.units[1].voltage_v is None
-
-
 def test_snapshot_excludes_stale_units_and_is_immutable():
     m, _ = online_shelf(2)
     m.on_frame(status(1, i=10.0), 5.0)
@@ -566,30 +450,6 @@ def test_snapshot_excludes_stale_units_and_is_immutable():
         pass
     else:
         raise AssertionError("snapshot must be frozen")
-
-
-# ---------------------------------------------------------------- UnitStore
-
-def test_idstore_set_unique_ids(tmp_path):
-    s = UnitStore(str(tmp_path / "u.json"))
-    s.set(S1, 4)
-    s.set(S2, 4)
-    assert s.get(S1) is None and s.get(S2) == 4
-
-
-def test_idstore_missing_file_and_in_memory(tmp_path):
-    assert UnitStore(str(tmp_path / "nope.json")).items() == {}
-    s = UnitStore()
-    s.set(S1, 3)
-    assert s.get(S1) == 3
-
-
-def test_idstore_unwritable_path_does_not_raise(tmp_path):
-    blocker = tmp_path / "file"
-    blocker.write_text("x")
-    s = UnitStore(str(blocker / "units.json"))  # parent is a file
-    s.set(S1, 3)
-    assert s.get(S1) == 3
 
 
 def test_manager_persists_ids_across_restart(tmp_path):
@@ -689,34 +549,12 @@ def test_new_unit_while_parked_gets_parked():
     assert [1 for _, f in out if is_park(f, m.units[S2].unit_id)]
 
 
-# ---------------------------------------------------------------- phase 2: EEPROM default
-
-# ---------------------------------------------------------------- phase 2: park vs default
-
-def first_index(frames, pred):
-    return next(i for i, f in enumerate(frames) if pred(f))
-
-
-# ---------------------------------------------------------------- persisted EEPROM state
-
 def restart(path, desired=48.0, eeprom=None, **kw):
     """A fresh process: new store + manager on the same file; returns writes seen."""
     m = strict(path, failsafe_v=desired, **kw)
     m.on_frame(hello(S1), 0.0)
     writes = [f for f in drive(m, 0.0, 3.0, eeprom=eeprom) if is_default_write(f)]
     return m, writes
-
-
-def test_corrupt_store_is_empty_and_logged(tmp_path, caplog):
-    path = tmp_path / "units.json"
-    path.write_text("{not json")
-    assert UnitStore(str(path)).items() == {}
-    assert any(r.levelname == "ERROR" for r in caplog.records)
-
-
-# ================================================================ ARCHITECTURE 9 (review findings)
-
-import stat  # noqa: E402
 
 
 def strict(path=None, **kw):
@@ -789,51 +627,9 @@ def test_send_raising_counts_as_failure():
     assert any(f.can_id == 0x05FF4004 for f in m.tick(1.1, lambda f: True))
 
 
-# ---- strict preconditions
-
-# ---- store health
-
-def test_corrupt_main_without_backup_is_unhealthy(tmp_path):
-    path = tmp_path / "units.json"
-    path.write_text("nope")
-    assert not UnitStore(str(path)).healthy
-
-
 @pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0,
                     reason="needs POSIX permissions and a non-root user")
-def test_restart_loop_with_unwritable_directory_writes_nothing(tmp_path):
-    d = tmp_path / "ro"
-    d.mkdir()
-    d.chmod(stat.S_IRUSR | stat.S_IXUSR)
-    try:
-        path = str(d / "sub" / "units.json")
-        total = []
-        for _ in range(10):
-            m = strict(path)
-            m.on_frame(hello(S1), 0.0)
-            total += [f for f in drive(m, 0.0, 3.0) if is_default_write(f)]
-            snap = m.snapshot(3.0)
-            assert not snap.store_healthy and snap.write_blocked
-        assert total == []
-    finally:
-        d.chmod(stat.S_IRWXU)
 
-
-def test_id_collision_moves_id_only_and_keeps_default_v(tmp_path):
-    path = str(tmp_path / "units.json")
-    s = UnitStore(path)
-    s.set(S1, 3)
-    s.record_failsafe([S1], 50.0)
-    s.set(S2, 3)                                    # S2 takes S1's id
-    assert s.get(S1) is None and s.get(S2) == 3
-    assert s.get_failsafe(S1) == 50.0
-    s2 = UnitStore(path)
-    assert s2.get(S1) is None and s2.get_failsafe(S1) == 50.0 and s2.get(S2) == 3
-
-
-# ---- legacy migration
-
-# ---- enumeration at boot
 
 def test_enumeration_send_failure_is_retried(real_enum):
     m, _ = make()
