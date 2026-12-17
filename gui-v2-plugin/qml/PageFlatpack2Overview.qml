@@ -23,6 +23,7 @@ PluginDevicePage {
 	readonly property PluginDataItem nextChange: PluginDataItem { uid: root.serviceUid + "/Control/NextChange" }
 	readonly property PluginDataItem overrideMode: PluginDataItem { uid: root.serviceUid + "/Control/Override" }
 	readonly property PluginDataItem overrideExpires: PluginDataItem { uid: root.serviceUid + "/Control/OverrideExpires" }
+	readonly property PluginDataItem controlSource: PluginDataItem { uid: root.serviceUid + "/Control/Source" }
 	readonly property PluginDataItem failsafeMode: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeMode" }
 	readonly property PluginDataItem failsafeVoltage: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVoltage" }
 	readonly property PluginDataItem eepromExceeded: PluginDataItem { uid: root.serviceUid + "/Control/EepromBudgetExceeded" }
@@ -36,10 +37,23 @@ PluginDevicePage {
 		case "schedule_open": return "ESS schedule: open"
 		case "schedule_closed": return "ESS schedule: closed"
 		case "no_schedule": return "No ESS schedule set"
-		case "schedule_unknown": return "ESS schedule unreadable"
-		case "zero_current": return "Zero current requested"
+		case "schedule_unavailable": return "ESS schedule unreadable (parked)"
+		case "zero_current": return "Zero current requested (parked)"
+		case "dvcc_no_voltage": return "DVCC sent no voltage: fallback voltage"
 		case "clock_invalid": return "System clock not set"
 		default: return reason ? String(reason) : "--"
+		}
+	}
+
+	// /Control/Source is a DVCC/standalone/fallback source or a window reason.
+	function sourceText(source) {
+		switch (source) {
+		case "dvcc": return "DVCC (BMS limits)"
+		case "standalone": return "Standalone"
+		case "startup": return "Starting up"
+		case "fallback": return "Fallback (DVCC link lost)"
+		case "off": return "Off"
+		default: return root.reasonText(source)
 		}
 	}
 
@@ -69,7 +83,7 @@ PluginDevicePage {
 		PluginListText {
 			preferredVisible: root.ours
 			text: "Control source"
-			dataItem.uid: root.serviceUid + "/Control/Source"
+			secondaryText: root.sourceText(root.controlSource.valid ? root.controlSource.value : "")
 		}
 
 		PluginListText {
