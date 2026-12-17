@@ -4,19 +4,21 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
+        # 3.8 is the oldest Python we support on Venus OS. setup-python no longer
+        # provides it on current runner images, so uv installs the interpreters.
         python: ["3.8", "3.12"]
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-      - run: pip install pytest hypothesis ruff
+      - uses: astral-sh/setup-uv@v6
       - name: Load vcan (best effort)
         run: |
           sudo apt-get install -y linux-modules-extra-$(uname -r) || true
           sudo modprobe vcan && sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0 || echo "vcan unavailable"
-      - run: ruff check .
-      - run: pytest -q
+      - name: Lint
+        run: uvx ruff check .
+      - name: Test
+        run: uv run --no-project --python ${{ matrix.python }} --with pytest --with hypothesis pytest -q
