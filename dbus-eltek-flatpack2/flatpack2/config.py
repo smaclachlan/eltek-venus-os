@@ -27,9 +27,17 @@ class ConfigError(ValueError):
     """Invalid or unsafe configuration."""
 
 
+class InterfaceNotSetError(ConfigError):
+    """``[can] interface`` is empty: the owner has not chosen a CAN port yet.
+
+    Deliberately not defaulted: the wrong port on a Cerbo GX can be the BMS-Can
+    port, and the driver would reconfigure it.
+    """
+
+
 @dataclass(frozen=True)
 class CanConfig:
-    interface: str = "can1"
+    interface: str = ""               # must be chosen by the owner (no default port)
     bitrate: int = 125000
     configure_link: bool = True
     restart_ms: int = 100
@@ -171,8 +179,12 @@ def _failsafe(data: Dict[str, object], legacy: Optional[str],
     return FailsafeConfig(mode, volts, managed)
 
 
-def parse(parser: configparser.ConfigParser) -> Config:
-    """Turn a populated parser into a validated Config."""
+def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> Config:
+    """Turn a populated parser into a validated Config.
+
+    ``require_interface=False`` skips the empty ``[can] interface`` check, for
+    callers that supply the interface another way (``--interface``, simulation).
+    """
     data = _typed(parser)
     can_d = data.get("can", {})
     shelf_d = data.get("shelf", {})
@@ -182,8 +194,12 @@ def parse(parser: configparser.ConfigParser) -> Config:
     failsafe_d = data.get("failsafe", {})
 
     can = CanConfig(**can_d)  # type: ignore[arg-type]
-    if not can.interface:
-        raise ConfigError("[can] interface must not be empty")
+    if require_interface and not can.interface:
+        raise InterfaceNotSetError(
+            "[can] interface is not set. Choose the CAN port the Flatpack2 bus is "
+            "connected to and set it in config.ini (see docs/INSTALL.md). Find ports with "
+            "'cat /etc/venus/canbus_ports' and 'ip -details link show type can'. "
+            "Never use the BMS-Can (Pylontech) port.")
     if can.bitrate <= 0 or can.restart_ms < 0:
         raise ConfigError("[can] bitrate must be > 0 and restart_ms >= 0")
 
@@ -242,7 +258,8 @@ def parse(parser: configparser.ConfigParser) -> Config:
                   units_file=units_file, window=window, failsafe=failsafe)
 
 
-def load(path: Optional[str] = None, base_dir: Optional[str] = None) -> Config:
+def load(path: Optional[str] = None, base_dir: Optional[str] = None,
+         require_interface: bool = True) -> Config:
     """Load defaults, then merge ``path`` (or ``config.ini`` in ``base_dir``) over them.
 
     ``base_dir`` defaults to the directory above this package, where
@@ -258,7 +275,7 @@ def load(path: Optional[str] = None, base_dir: Optional[str] = None) -> Config:
         user = os.path.join(base, USER_FILE)
         if os.path.isfile(user):
             files.append(user)
-    return parse(_read(files))
+    return parse(_read(files), require_interface)
 
 
 def replace_interface(cfg: Config, interface: str) -> Config:

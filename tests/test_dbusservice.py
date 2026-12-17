@@ -26,7 +26,7 @@ from flatpack2.shelf import ShelfSnapshot, UnitView
 from flatpack2.window import ScheduleSlot, WindowState
 
 BASE = os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2")
-CFG = config.load(base_dir=BASE)
+CFG = config.replace_interface(config.load(base_dir=BASE, require_interface=False), "can1")
 
 
 def uv(i, **kw):
@@ -312,7 +312,7 @@ res["ov_value"] = int(get("/Control/Override"))
 print(json.dumps(res))
 '''
 
-cfg = config.load(base_dir=%(base)r)
+cfg = config.replace_interface(config.load(base_dir=%(base)r, require_interface=False), "can1")
 policy = ControlPolicy(cfg.limits)
 calls = []
 real = policy.update_link

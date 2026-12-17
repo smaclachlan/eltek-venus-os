@@ -41,8 +41,18 @@ from flatpack2.window import WindowController  # noqa: E402
 
 log = logging.getLogger("dbus-eltek-flatpack2")
 
+#: Seconds to wait before exiting on a configuration error, so daemontools
+#: (which restarts a dead service after ~1 s) does not spin a tight restart loop.
+ERROR_SLEEP_S = 60
+
 TICK_MS = 100
 SIM_TICK_MS = 10
+
+
+def fail_slowly(sleep=None):
+    """Exit status 2 after ERROR_SLEEP_S, for errors only an edit can fix."""
+    (sleep or time.sleep)(ERROR_SLEEP_S)
+    return 2
 
 
 def parse_args(argv=None):
@@ -58,7 +68,7 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def main(argv=None):
+def main(argv=None, sleep=None):
     args = parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.debug else logging.INFO,
                         format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -73,12 +83,21 @@ def main(argv=None):
             log.error("--sim-schedule: %s", exc)
             return 2
     try:
-        cfg = config_mod.load(args.config)
+        # --interface / --simulate supply the interface themselves.
+        cfg = config_mod.load(args.config,
+                              require_interface=not (args.interface or args.simulate))
         if args.interface:
             cfg = config_mod.replace_interface(cfg, args.interface)
+    except config_mod.InterfaceNotSetError as exc:
+        # Not an error to retry: waiting for the owner to choose a CAN port.
+        log.error("%s", exc)
+        log.error("Not starting. Waiting %d s before exiting so the service does not "
+                  "restart in a loop; set [can] interface, then run restart.sh.",
+                  ERROR_SLEEP_S)
+        return fail_slowly(sleep)
     except config_mod.ConfigError as exc:
         log.error("configuration error: %s", exc)
-        return 2
+        return fail_slowly(sleep)
 
     import dbus
     import dbus.mainloop.glib
@@ -103,7 +122,7 @@ def main(argv=None):
             ifname = resolve_interface(cfg.can.interface)
         except (TransportError, ValueError, OSError) as exc:
             log.error("cannot resolve CAN interface: %s", exc)
-            return 2
+            return fail_slowly(sleep)
         cfg = with_resolved_interface(cfg, ifname)
         # Link configuration is done by the supervisor (rate-limited, re-done on link loss).
         transport = SocketCanTransport(ifname, bitrate=cfg.can.bitrate, configure_link=False)

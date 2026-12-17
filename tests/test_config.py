@@ -7,15 +7,19 @@ from flatpack2.control import Limits
 BASE = os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2")
 
 
-def load_with(tmp_path, text):
+def load_with(tmp_path, text, require_interface=False):
     p = tmp_path / "config.ini"
     p.write_text(text)
-    return config.load(str(p), base_dir=BASE)
+    return config.load(str(p), base_dir=BASE, require_interface=require_interface)
+
+
+def load_defaults():
+    return config.load(base_dir=BASE, require_interface=False)
 
 
 def test_defaults_load_and_validate():
-    cfg = config.load(base_dir=BASE)
-    assert cfg.can.interface == "can1" and cfg.can.bitrate == 125000
+    cfg = load_defaults()
+    assert cfg.can.interface == "" and cfg.can.bitrate == 125000
     assert cfg.can.configure_link is True and cfg.can.restart_ms == 100
     assert cfg.max_units == 4
     assert cfg.shelf.default_voltage_v == 43.5     # fail-safe off
@@ -24,8 +28,27 @@ def test_defaults_load_and_validate():
     assert cfg.shelf.ovp_voltage_v == cfg.limits.ovp_voltage_v
 
 
+def test_empty_interface_is_a_specific_error():
+    with pytest.raises(config.InterfaceNotSetError, match=r"\[can\] interface is not set"):
+        config.load(base_dir=BASE)
+    # The message points at the discovery commands and the BMS warning.
+    with pytest.raises(config.ConfigError, match="canbus_ports.*BMS-Can"):
+        config.load(base_dir=BASE)
+
+
+def test_interface_set_in_config_ini_loads(tmp_path):
+    cfg = load_with(tmp_path, "[can]\ninterface = can2\n", require_interface=True)
+    assert cfg.can.interface == "can2"
+
+
+def test_other_errors_are_not_interface_not_set(tmp_path):
+    with pytest.raises(config.ConfigError) as ei:
+        load_with(tmp_path, "[can]\ninterface = can1\nbitrate = 0\n", require_interface=True)
+    assert not isinstance(ei.value, config.InterfaceNotSetError)
+
+
 def test_window_defaults():
-    cfg = config.load(base_dir=BASE)
+    cfg = load_defaults()
     w = cfg.window
     assert w.respect_ess_soc_target is True and w.no_schedule_policy == "on"
     assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_default_voltage_v")
@@ -59,7 +82,7 @@ def test_override_merges(tmp_path):
 
 
 def test_failsafe_defaults():
-    cfg = config.load(base_dir=BASE)
+    cfg = load_defaults()
     assert cfg.failsafe == config.FailsafeConfig("off", 52.0, True)
     assert cfg.failsafe_voltage == 43.5 and cfg.shelf.default_voltage_v == 43.5
 
@@ -139,5 +162,5 @@ def test_user_config_next_to_default_is_picked_up(tmp_path):
 
 
 def test_replace_interface():
-    cfg = config.replace_interface(config.load(base_dir=BASE), "vcan0")
+    cfg = config.replace_interface(load_defaults(), "vcan0")
     assert cfg.can.interface == "vcan0"
