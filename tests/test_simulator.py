@@ -421,3 +421,28 @@ def test_battery_model_standalone():
     assert abs(v - 51.5) < 1e-9 and abs(i - 60.0) < 1e-9
     bat.integrate(3600.0)
     assert bat.soc > 0.5
+
+
+def test_experimental_read_default_voltage_replies_when_logged_in():
+    u = SimulatedRectifier(SERIAL, eeprom_default_v=43.5)
+    b = Bench(units=[u])
+    b.send(p.read_default_voltage())
+    b.run(0.05)
+    assert b.take(p.DefaultVoltage) == []    # not logged in: silent
+    b.login(1)
+    b.send(p.read_default_voltage())
+    b.run(0.05)
+    assert b.take(p.DefaultVoltage) == [p.DefaultVoltage(1, 43.5)]
+
+
+def test_park_resumes_about_5s_after_last_keepalive_and_login_follows():
+    u = SimulatedRectifier(SERIAL)
+    b = Bench(units=[u])
+    b.login(1)
+    b.send(p.park(1, 45.6))
+    b.run(4.9)
+    assert u.parked
+    b.run(0.2)
+    assert not u.parked and u.logged_in    # still logged in until 12.8 s
+    b.run(8.0)
+    assert not u.logged_in
