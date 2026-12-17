@@ -34,7 +34,7 @@ def uv(i, **kw):
              logged_in=True, state=4, voltage_v=52.123, current_a=10.04, input_vac=230,
              intake_c=25, exhaust_c=40 + i, capability_a=41.7, model="FLATPACK2 48/2000 HE",
              part_number="241115.111", build_date="2020-01-01", warning_bits=0,
-             alarm_bits=0, parked=False, park_confirmed=False)
+             alarm_bits=0, parked=False)
     d.update(kw)
     return UnitView(**d)
 
@@ -213,12 +213,12 @@ def test_window_paths_without_window_are_invalid():
 
 
 def test_parked_paths_and_state_zero():
-    s = snap([uv(1, parked=True, park_confirmed=True, current_a=0.0), uv(2, parked=True)])
+    s = snap([uv(1, parked=True, current_a=0.0), uv(2, parked=True)])
     p = build_paths(s, CLOSED, CFG, 4, WindowState(False, "schedule_closed"))
     assert p["/State"] == 0
-    assert p["/Units/0/Parked"] == 1 and p["/Units/0/ParkConfirmed"] == 1
-    assert p["/Units/1/Parked"] == 1 and p["/Units/1/ParkConfirmed"] == 0
-    assert p["/Units/2/Parked"] is None and p["/Units/3/ParkConfirmed"] is None
+    assert p["/Units/0/Parked"] == 1
+    assert p["/Units/1/Parked"] == 1
+    assert p["/Units/2/Parked"] is None
     # units still parked after the decision turned to dvcc (release in progress): still 0
     p = build_paths(s, DVCC, CFG, 4, WindowState(True, "schedule_open"))
     assert p["/State"] == 0

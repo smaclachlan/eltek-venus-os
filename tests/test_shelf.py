@@ -765,39 +765,6 @@ def test_parked_units_excluded_from_current_split_but_setpoints_continue():
     assert sp(next(f for _, f in out if f.can_id == 0x05FF4004))[0] == 40.0
 
 
-def test_park_confirmed_by_ack_and_by_current_evidence():
-    m, _ = online_shelf(2)
-    m.set_parked(True)
-    run_shelf(m, 0.0, 1.0, feed=False)
-    assert not m.units[S1].park_confirmed
-    # unit 1: ack
-    m.on_frame(Frame(0x0501AC00, bytes([0x33, 0x05, 0x00, 0x01, 0xC8, 1, 1])), 1.0)
-    assert m.units[S1].park_confirmed and m.units[S1].parked
-    # unit 2: ~0 A, state alternating
-    m.on_frame(status(2, state=0x10, i=0.0), 1.0)
-    assert not m.units[S2].park_confirmed
-    m.on_frame(status(2, state=0x04, i=0.0), 1.1)
-    assert m.units[S2].park_confirmed
-    snap = m.snapshot(1.2)
-    assert all(v.parked and v.park_confirmed for v in snap.units)
-
-
-def test_park_without_ack_or_evidence_is_not_a_failure_and_not_confirmed():
-    m, _ = online_shelf(1)
-    m.set_parked(True)
-    m.on_frame(status(1, state=0x04, i=12.5), 0.5)   # still carrying
-    run_shelf(m, 0.0, 5.0, feed=False)
-    u = m.units[S1]
-    assert u.parked and not u.park_confirmed
-
-
-def test_zero_volt_ack_does_not_confirm():
-    m, _ = online_shelf(1)
-    m.set_parked(True)
-    m.on_frame(Frame(0x0501AC00, bytes([0x33, 0x05, 0x00, 0x00, 0x00, 1, 1])), 1.0)
-    assert not m.units[S1].park_confirmed
-
-
 def test_new_unit_while_parked_gets_parked():
     m, _ = online_shelf(1)
     m.set_parked(True)

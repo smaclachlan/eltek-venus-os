@@ -14,7 +14,6 @@ PluginPage {
 
 	readonly property PluginDataItem online: PluginDataItem { uid: root.base + "/Online" }
 	readonly property PluginDataItem parked: PluginDataItem { uid: root.base + "/Parked" }
-	readonly property PluginDataItem parkConfirmed: PluginDataItem { uid: root.base + "/ParkConfirmed" }
 	readonly property PluginDataItem alarmText: PluginDataItem { uid: root.base + "/AlarmText" }
 
 	function yesNo(item) {
@@ -52,11 +51,6 @@ PluginPage {
 		PluginListText {
 			text: "Parked"
 			secondaryText: root.yesNo(root.parked)
-		}
-
-		PluginListText {
-			text: "Park confirmed"
-			secondaryText: root.yesNo(root.parkConfirmed)
 		}
 
 		PluginListQuantity {

@@ -78,7 +78,7 @@ ENERGY_PERSIST_S = 15 * 60
 
 UNIT_FIELDS = ("Serial", "Id", "Online", "Voltage", "Current", "AcVoltage", "TempIntake",
                "TempExhaust", "State", "Warnings", "Alarms", "AlarmText", "MaxCurrent",
-               "Model", "PartNumber", "Parked", "ParkConfirmed")
+               "Model", "PartNumber", "Parked")
 
 _TEXT = {
     "/Dc/0/Voltage": "{:.2f}V",
@@ -225,7 +225,6 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
         p[base + "Model"] = u.model
         p[base + "PartNumber"] = u.part_number
         p[base + "Parked"] = int(u.parked)
-        p[base + "ParkConfirmed"] = int(u.park_confirmed)
     return p
 
 

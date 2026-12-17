@@ -77,18 +77,9 @@ def test_park_gives_zero_current_and_no_eeprom_write_for_parking(rig):
     snap = rig.snap()
     assert all(u.parked for u in rig.units)
     assert snap.total_current_a == pytest.approx(0.0, abs=0.2)
-    assert all(v.parked and v.park_confirmed for v in snap.units)
+    assert all(v.parked for v in snap.units)
     assert all(u.eeprom_default_v == pytest.approx(FAILSAFE_V) for u in rig.units)
     assert snap.eeprom_writes == writes
-
-
-def test_park_without_ack_still_confirmed_by_current_evidence():
-    r = Rig(n_units=1, ack_park=False)
-    r.run(12.0)
-    r.close()
-    r.run(6.0)
-    assert r.units[0].parked
-    assert r.snap().units[0].park_confirmed
 
 
 def test_open_releases_units_without_touching_the_default(rig):

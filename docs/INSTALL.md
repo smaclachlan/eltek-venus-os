@@ -209,7 +209,7 @@ Use `dbus-spy` (SSH in, run `dbus-spy`) and look for
 - `/Mgmt/ProcessName` = `dbus-eltek-flatpack2` and `/ProductId` = `0xB091`;
 - `/Control/EepromWrites` (writes so far; expect 1 per unit after commissioning)
   and `/Control/EepromBudgetExceeded` (1 means the lifetime cap or an unhealthy store stopped a write);
-- `/Units/<n>/Parked` and `/Units/<n>/ParkConfirmed`.
+- `/Units/<n>/Parked`.
 
 ## Behaviour worth knowing (ARCHITECTURE.md section 9)
 

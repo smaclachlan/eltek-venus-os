@@ -99,8 +99,6 @@ class ShelfConfig:
     release_repeats: int = 3
     release_spacing_s: float = 1.0
     eeprom_lifetime_cap: int = 100
-    park_evidence_current_a: float = 0.3   # "~0 A" for ack-less park detection
-    park_evidence_window_s: float = 1.0
 
 
 #: Tolerance when comparing an EEPROM default (stored or read back) with the
@@ -145,12 +143,9 @@ class Unit:
     warning_bits: int = 0
     alarm_bits: int = 0
     parked: bool = False          # *commanded* state (phase 2)
-    park_confirmed: bool = False  # ack or ~0 A / 0x10-0x04 evidence seen
     park_sent_at: Optional[float] = None
-    park_ack_at: Optional[float] = None
     release_left: int = 0
     release_sent_at: Optional[float] = None
-    park_state_seen: Dict[int, float] = field(default_factory=dict)
     # login session (ARCHITECTURE 9): a run of logins without a lapse
     session_start: Optional[float] = None
     session_refreshes: int = 0
@@ -193,7 +188,6 @@ class UnitView:
     warning_bits: int
     alarm_bits: int
     parked: bool
-    park_confirmed: bool = False
     # None until a read-back answers; True when it matched what we wrote.
     failsafe_verified: Optional[bool] = None
 
@@ -289,8 +283,8 @@ class ShelfManager:
 
         Parked units get a keepalive park frame every ``park_keepalive_s``;
         released units get ``release_repeats`` release frames, spaced
-        ``release_spacing_s``. ``Unit.parked`` is the commanded state;
-        ``Unit.park_confirmed`` is what the bus showed.
+        ``release_spacing_s``. ``Unit.parked`` is the commanded state; the
+        shelf does not try to confirm it from the bus.
         """
         parked = bool(parked)
         self._parked_cmd = parked
@@ -300,7 +294,6 @@ class ShelfManager:
                     self._start_park(u)
             elif u.parked:
                 u.parked = False
-                u.park_confirmed = False
                 u.park_sent_at = None
                 u.release_left = max(1, self.cfg.release_repeats)
                 u.release_sent_at = None
@@ -341,10 +334,6 @@ class ShelfManager:
                 unit.capability_a = msg.max_current_a
         elif isinstance(msg, protocol.IdentityChunk):
             self._on_identity(unit, msg)
-        elif isinstance(msg, protocol.ParkAck):
-            if unit.parked and msg.voltage_v > 0:
-                unit.park_ack_at = now
-                unit.park_confirmed = True
         elif isinstance(msg, protocol.DefaultVoltage):
             self._on_default_voltage(unit, msg)
         elif isinstance(msg, protocol.AlarmBits):
@@ -419,7 +408,7 @@ class ShelfManager:
             exhaust_c=u.exhaust_c, capability_a=u.capability_a, model=u.model,
             part_number=u.part_number, build_date=u.build_date,
             warning_bits=u.warning_bits, alarm_bits=u.alarm_bits, parked=u.parked,
-            park_confirmed=u.park_confirmed, failsafe_verified=u.failsafe_verified)
+            failsafe_verified=u.failsafe_verified)
             for u in units)
         online = [u for u in units if u.online]
         volts = [u.voltage_v for u in online if u.voltage_v is not None]
@@ -459,12 +448,9 @@ class ShelfManager:
 
     def _start_park(self, u: Unit) -> None:
         u.parked = True
-        u.park_confirmed = False
         u.park_sent_at = None
-        u.park_ack_at = None
         u.release_left = 0
         u.release_sent_at = None
-        u.park_state_seen.clear()
 
     def _carrying_units(self, now: float) -> List[Unit]:
         """Units that share the output current: every logged-in, unparked
@@ -595,8 +581,6 @@ class ShelfManager:
         unit.current_a = msg.current_a
         unit.voltage_v = msg.voltage_v
         unit.input_vac = msg.input_vac
-        if unit.parked:
-            self._park_evidence(unit, msg, now)
         if (msg.state == protocol.STATE_NORMAL
                 and prev in (protocol.STATE_WARNING, protocol.STATE_ALARM)):
             # Recovered: drop stale bits and re-read soon (reference YAML clears on 04).
@@ -604,26 +588,6 @@ class ShelfManager:
             unit.alarm_bits = 0
             unit.polled.pop(("bits", 0x04), None)
             unit.polled.pop(("bits", 0x08), None)
-
-    def _park_evidence(self, unit: Unit, msg: protocol.Status, now: float) -> None:
-        """Ack-less park detection: ~0 A with state alternating 0x10 / 0x04."""
-        cfg = self.cfg
-        cur = msg.current_a
-        if cur is not None and cur >= 1.0:
-            # Still sourcing. Tolerate the moment before the first status
-            # after an ack, but not a stale confirmation.
-            if unit.park_ack_at is None or now - unit.park_ack_at > cfg.park_evidence_window_s:
-                unit.park_confirmed = False
-            unit.park_state_seen.clear()
-            return
-        if cur is None or cur > cfg.park_evidence_current_a:
-            return
-        if msg.state in (protocol.STATE_NORMAL, protocol.STATE_WALKIN):
-            unit.park_state_seen[msg.state] = now
-        seen = unit.park_state_seen
-        if all(now - seen.get(s, -math.inf) <= cfg.park_evidence_window_s
-               for s in (protocol.STATE_NORMAL, protocol.STATE_WALKIN)):
-            unit.park_confirmed = True
 
     def _on_identity(self, unit: Unit, chunk: protocol.IdentityChunk) -> None:
         raw = self._assembler.feed(chunk)

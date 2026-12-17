@@ -262,7 +262,7 @@ so the documentation can be corrected.
 | 4 | `/Units/*` telemetry matches PowerSuite / front panel | compare V, I, temperatures, AC input | | |
 | 5 | Units settle at the fail-safe voltage within ~15 s of the driver stopping | stop service, measure | | |
 | 6 | EEPROM default written (by the driver, or the CLI) persists across a power cycle | check `/Control/EepromWrites`, power cycle, measure | | |
-| 7 | Parking: does the unit ack, are the LEDs dark, is the current 0 A | `/Units/<n>/Parked`, `/Units/<n>/ParkConfirmed`, front panel, meter | | |
+| 7 | Parking: are the LEDs dark, is the current 0 A | `/Units/<n>/Parked`, front panel, meter | | |
 | 8 | Experimental default-voltage readback (`read-default-voltage`, `0x28 0x15`) returns what was written | CLI `read-default-voltage` after a write | | |
 | 9 | What charge current the Quattro is allowed while the Flatpack is parked (is it still given its full share, or does DVCC hold back current for the parked shelf?) | `dbus-spy` `/Link/ChargeCurrent` and the Quattro's charge current limit inside and outside the window | | |
 | 10 | Alarm bitfield byte order (which alarm each bit means) | provoke a known alarm (for example pull AC from one unit); compare `/Units/<n>` alarms with the front panel | | |
