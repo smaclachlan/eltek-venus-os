@@ -1,0 +1,154 @@
+"""Control policy: DVCC / standalone / fallback / off -> (voltage, current).
+
+Pure: no IO, no clock (time is injected), no dbus. See docs/ARCHITECTURE.md
+section 3.4 and the safety invariants in section 4.
+
+Invariants enforced by ``ControlPolicy.decide`` for *any* input (including
+NaN, inf, None and negative numbers):
+
+* output voltage is within ``[MIN_VOLTAGE_V, limits.max_voltage_v]``
+* output current is within ``[0, limits.max_current_a]``
+* no NaN/inf is ever returned
+"""
+import math
+from dataclasses import dataclass
+from typing import Optional
+
+#: Lowest voltage the driver ever commands (below any LFP/Li bank's resting
+#: voltage, so the rectifiers source ~0 A). Matches protocol.DEFAULT_VOLTAGE_MIN.
+MIN_VOLTAGE_V = 43.5
+
+SOURCE_DVCC = "dvcc"
+SOURCE_STANDALONE = "standalone"
+SOURCE_FALLBACK = "fallback"
+SOURCE_OFF = "off"
+
+# /State values published for each source (Victron charger state numbering).
+STATE_OFF = 0
+STATE_FAULT = 2
+STATE_BULK = 3
+STATE_EXTERNAL_CONTROL = 252
+
+#: ErrorCode published while in fallback (DVCC link lost). There is no
+#: "remote control link lost" code in the Venus dbus wiki ErrorCode lists
+#: (https://github.com/victronenergy/venus/wiki/dbus, solar charger and
+#: com.victronenergy.charger sections); 67 "BMS connection lost" (charger list)
+#: is the closest documented meaning: the BMS-driven DVCC link is gone.
+ERROR_LINK_LOST = 67
+ERROR_NONE = 0
+
+
+@dataclass(frozen=True)
+class Limits:
+    max_voltage_v: float = 53.5
+    ovp_voltage_v: float = 55.5
+    max_current_a: float = 100.0
+    off_voltage_v: float = 43.5
+    off_current_a: float = 0.0
+    fallback_voltage_v: float = 52.0
+    fallback_current_a: float = 10.0
+    standalone_allowed: bool = False
+    standalone_voltage_v: float = 52.0
+    standalone_current_a: float = 10.0
+    link_timeout_s: float = 90.0
+
+    def validate(self) -> None:
+        """Raise ValueError if the limits are unsafe or inconsistent."""
+        for name in ("max_voltage_v", "ovp_voltage_v", "max_current_a", "off_voltage_v",
+                     "off_current_a", "fallback_voltage_v", "fallback_current_a",
+                     "standalone_voltage_v", "standalone_current_a", "link_timeout_s"):
+            if not _finite(getattr(self, name)):
+                raise ValueError(f"{name} must be a finite number")
+        if self.max_voltage_v < MIN_VOLTAGE_V:
+            raise ValueError(f"max_voltage_v must be >= {MIN_VOLTAGE_V}")
+        if self.ovp_voltage_v < self.max_voltage_v + 1.0:
+            raise ValueError("ovp_voltage_v must be >= max_voltage_v + 1.0")
+        for name in ("off_voltage_v", "fallback_voltage_v", "standalone_voltage_v"):
+            v = getattr(self, name)
+            if v < MIN_VOLTAGE_V or v > self.max_voltage_v:
+                raise ValueError(f"{name} must be within {MIN_VOLTAGE_V}..max_voltage_v")
+        for name in ("max_current_a", "off_current_a", "fallback_current_a",
+                     "standalone_current_a"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0")
+        if self.link_timeout_s <= 0:
+            raise ValueError("link_timeout_s must be > 0")
+
+
+@dataclass(frozen=True)
+class Decision:
+    voltage_v: float
+    current_a: float
+    source: str   # 'dvcc' | 'standalone' | 'fallback' | 'off'
+    state: int
+    error_code: int = ERROR_NONE
+
+
+def _finite(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def _clamp(value: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, value))
+
+
+class ControlPolicy:
+    def __init__(self, limits: Limits) -> None:
+        limits.validate()
+        self.limits = limits
+        self._link_voltage = None  # type: Optional[float]
+        self._link_current = None  # type: Optional[float]
+        self._link_seen_at = None  # type: Optional[float]
+
+    def update_link(self, charge_voltage: Optional[float], charge_current: Optional[float],
+                    now: float) -> None:
+        """Record a DVCC write. Every write with at least one valid value
+        refreshes the link timestamp, even if the value is unchanged. Invalid
+        (None/NaN/inf) components are ignored; the last valid one is retained."""
+        if not _finite(now):
+            return
+        seen = False
+        if _finite(charge_voltage):
+            self._link_voltage = float(charge_voltage)  # type: ignore[arg-type]
+            seen = True
+        if _finite(charge_current):
+            self._link_current = max(0.0, float(charge_current))  # type: ignore[arg-type]
+            seen = True
+        if seen:
+            self._link_seen_at = now
+
+    def _volts(self, v: float) -> float:
+        return _clamp(v, MIN_VOLTAGE_V, self.limits.max_voltage_v)
+
+    def _amps(self, a: float) -> float:
+        return _clamp(a, 0.0, self.limits.max_current_a)
+
+    def decide(self, now: float, mode_on: bool, user_current_limit: float) -> Decision:
+        lim = self.limits
+        if not mode_on:
+            return Decision(self._volts(lim.off_voltage_v), self._amps(lim.off_current_a),
+                            SOURCE_OFF, STATE_OFF)
+
+        user = float(user_current_limit) if _finite(user_current_limit) else lim.max_current_a
+        user = max(0.0, user)
+
+        if self._link_seen_at is not None:
+            age = now - self._link_seen_at if _finite(now) else math.nan
+            if age <= lim.link_timeout_s:  # NaN compares False -> stale
+                volts = (self._link_voltage if self._link_voltage is not None
+                         else lim.fallback_voltage_v)
+                amps = (self._link_current if self._link_current is not None
+                        else lim.fallback_current_a)
+                return Decision(self._volts(volts),
+                                self._amps(min(amps, user, lim.max_current_a)),
+                                SOURCE_DVCC, STATE_EXTERNAL_CONTROL)
+        elif lim.standalone_allowed:
+            return Decision(self._volts(lim.standalone_voltage_v),
+                            self._amps(min(lim.standalone_current_a, user)),
+                            SOURCE_STANDALONE, STATE_BULK)
+
+        return Decision(self._volts(lim.fallback_voltage_v),
+                        self._amps(min(lim.fallback_current_a, user)),
+                        SOURCE_FALLBACK, STATE_FAULT, ERROR_LINK_LOST)
