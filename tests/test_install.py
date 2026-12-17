@@ -133,6 +133,40 @@ def test_install_preserves_existing_rc_local(env):
     assert os.access(env.rc, os.X_OK)
 
 
+@pytest.mark.parametrize("tail", ["exit 0\n", "exit\n", "exit 0\n\n", "  exit 1"])
+def test_install_inserts_block_before_trailing_exit(env, tail):
+    env.rc.parent.mkdir(parents=True, exist_ok=True)
+    env.rc.write_text("#!/bin/sh\necho mine\n" + tail)
+    assert env.run("install.sh").returncode == 0
+    lines = env.rc.read_text().splitlines()
+    assert lines[:2] == ["#!/bin/sh", "echo mine"]
+    begin = lines.index(BEGIN)
+    end = lines.index("# <<< dbus-eltek-flatpack2 <<<")
+    assert begin == 2 and end == 4
+    assert lines[end + 1].strip().startswith("exit")
+    assert [x for x in lines[end + 1:] if x.strip()] == [lines[end + 1]]
+    before = env.rc.read_text()
+    assert env.run("install.sh").returncode == 0     # idempotent
+    assert env.rc.read_text() == before
+
+
+def test_install_appends_when_exit_is_not_last(env):
+    env.rc.parent.mkdir(parents=True, exist_ok=True)
+    env.rc.write_text("#!/bin/sh\nif true; then\n  exit 0\nfi\necho last\n")
+    assert env.run("install.sh").returncode == 0
+    lines = env.rc.read_text().splitlines()
+    assert lines[:5] == ["#!/bin/sh", "if true; then", "  exit 0", "fi", "echo last"]
+    assert lines[5] == BEGIN
+
+
+def test_uninstall_after_exit_insertion_restores_file(env):
+    env.rc.parent.mkdir(parents=True, exist_ok=True)
+    env.rc.write_text("#!/bin/sh\necho mine\nexit 0\n")
+    env.run("install.sh")
+    assert env.run("uninstall.sh").returncode == 0
+    assert env.rc.read_text() == "#!/bin/sh\necho mine\nexit 0\n"
+
+
 def test_install_refuses_outside_data_etc(env, tmp_path):
     other = tmp_path / "elsewhere"
     shutil.copytree(env.inst, other)
@@ -155,6 +189,9 @@ def test_uninstall_cleans_up_but_keeps_data(env):
     env.run("install.sh")
     env.rc.write_text("#!/bin/sh\necho before\n" + env.rc.read_text() + "echo after\n")
     (env.inst / "units.json").write_text("{}")
+    store = env.root / "data" / "conf" / "dbus-eltek-flatpack2"
+    store.mkdir(parents=True)
+    (store / "units.json").write_text("{}")
     res = env.run("uninstall.sh")
     assert res.returncode == 0, res.stdout
     assert not env.link.exists() and not env.link.is_symlink()
@@ -163,6 +200,7 @@ def test_uninstall_cleans_up_but_keeps_data(env):
     assert "echo before" in rc and "echo after" in rc
     assert os.access(env.rc, os.X_OK)
     assert (env.inst / "config.ini").exists() and (env.inst / "units.json").exists()
+    assert (store / "units.json").exists()
     calls = env.calls.read_text()
     assert "svc -dx " + str(env.link) in calls
     assert env.run("uninstall.sh").returncode == 0     # idempotent
@@ -171,7 +209,12 @@ def test_uninstall_cleans_up_but_keeps_data(env):
 def test_uninstall_purge(env):
     env.run("install.sh")
     (env.inst / "units.json").write_text("{}")
+    store = env.root / "data" / "conf" / "dbus-eltek-flatpack2"
+    store.mkdir(parents=True)
+    (store / "units.json").write_text("{}")
+    (store / "units.json.bak").write_text("{}")
     assert env.run("uninstall.sh", "--purge").returncode == 0
+    assert not (store / "units.json").exists() and not (store / "units.json.bak").exists()
     assert not (env.inst / "config.ini").exists()
     assert not (env.inst / "units.json").exists()
     assert (env.inst / "config.default.ini").exists()
@@ -194,7 +237,7 @@ def test_service_scripts_are_posix_sh():
         assert os.stat(path).st_mode & stat.S_IXUSR, rel
         assert subprocess.run(["sh", "-n", path]).returncode == 0
     with open(os.path.join(SRC, "service", "log", "run")) as fh:
-        assert "multilog t s25000 n4 /var/log/dbus-eltek-flatpack2" in fh.read()
+        assert "multilog t s250000 n10 /var/log/dbus-eltek-flatpack2" in fh.read()
 
 
 def test_shellcheck_if_available():
