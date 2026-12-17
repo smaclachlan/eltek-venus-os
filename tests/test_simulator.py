@@ -446,3 +446,48 @@ def test_park_resumes_about_5s_after_last_keepalive_and_login_follows():
     assert not u.parked and u.logged_in    # still logged in until 12.8 s
     b.run(8.0)
     assert not u.logged_in
+
+
+def test_zero_current_limit_is_floored_to_0_1_a():
+    # Upstream never sends 0 A; the simulator models 0 as the 0.1 A floor, so
+    # "no output" means about 0.1 A, not an explicit shutdown.
+    from flatpack2.protocol import Frame
+    u = SimulatedRectifier(SERIAL)
+    b = Bench(units=[u], battery=BatteryModel(ocv=51.0, r_int=0.01))
+    b.login(1)
+    raw0 = Frame(0x05FF4004, bytes([0, 0]) + (5300).to_bytes(2, "little") * 2
+                 + (5950).to_bytes(2, "little"))      # a raw 0.0 A limit
+    b.run(7.0, raw0)
+    b.clear()
+    b.run(0.3, raw0)
+    assert u.limit_a == 0.1
+    s = b.take(p.Status)[-1]
+    assert 0.0 < s.current_a <= 0.11
+    b.run(0.3, p.setpoint(0.0, 53.0, 53.0, 59.5))     # the encoder floors it too
+    assert u.limit_a == 0.1
+
+
+def test_login_with_our_id_reassigns_a_unit_that_reported_another():
+    u = SimulatedRectifier(SERIAL, unit_id=9)          # remembers address 9
+    b = Bench(units=[u])
+    b.run(0.05)
+    assert [r.unit_id for r in b.take(p.LoginRequest)] == [9]
+    b.login(2)                                         # controller logs it in at 2
+    assert u.logged_in and u.unit_id == 2
+    b.clear()
+    b.run(0.5, SP)
+    st = b.take(p.Status)
+    assert st and all(s.unit_id == 2 for s in st)
+    b.send(p.read_capability(2))
+    b.run(0.05)
+    assert len(b.take(p.Capability)) == 1
+
+
+def test_default_voltage_write_then_readback_matches():
+    u = SimulatedRectifier(SERIAL, eeprom_default_v=53.5)
+    b = Bench(units=[u])
+    b.login(1)
+    b.send(p.write_default_voltage(48.0))
+    b.send(p.read_default_voltage())
+    b.run(0.05)
+    assert b.take(p.DefaultVoltage) == [p.DefaultVoltage(1, 48.0)]

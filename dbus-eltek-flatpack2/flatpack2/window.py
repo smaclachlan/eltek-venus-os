@@ -31,8 +31,8 @@ REASON_OVERRIDE_ON = "override_on"
 REASON_OVERRIDE_OFF = "override_off"
 REASON_SCHEDULE_OPEN = "schedule_open"
 REASON_SCHEDULE_CLOSED = "schedule_closed"
-REASON_SOC_TARGET = "soc_target"
 REASON_NO_SCHEDULE = "no_schedule"
+REASON_SCHEDULE_UNAVAILABLE = "schedule_unavailable"
 
 _warned_days = set()  # type: set
 
@@ -46,8 +46,9 @@ class ScheduleSlot:
 
 @dataclass(frozen=True)
 class WindowConfig:
-    respect_ess_soc_target: bool = True
-    no_schedule_policy: str = "on"   # 'on' | 'off'
+    #: With no enabled slot: 'off' parks (default, reason ``no_schedule``),
+    #: 'on' charges. An unreadable schedule always parks (never uses this).
+    no_schedule_policy: str = "off"   # 'on' | 'off'
 
     def __post_init__(self) -> None:
         if self.no_schedule_policy not in ("on", "off"):
@@ -85,7 +86,12 @@ def _day_matches(day: int, vday: int) -> bool:
 def _valid(slot: ScheduleSlot) -> bool:
     return (isinstance(slot.day, int) and isinstance(slot.start_s, int)
             and isinstance(slot.duration_s, int)
-            and slot.day >= 0 and slot.duration_s > 0 and 0 <= slot.start_s < DAY_SECONDS)
+            and slot.day >= 0 and slot.duration_s > 0)
+
+
+def _start_s(slot: ScheduleSlot) -> int:
+    """Victron's schedule.py takes Start modulo 24 h."""
+    return slot.start_s % DAY_SECONDS
 
 
 def slot_enabled(slot: ScheduleSlot) -> bool:
@@ -103,7 +109,7 @@ def slot_is_open(slot: ScheduleSlot, now: datetime) -> bool:
         d = now.date() - timedelta(days=back)
         if not _day_matches(slot.day, (d.weekday() + 1) % 7):
             continue
-        start = datetime(d.year, d.month, d.day) + timedelta(seconds=slot.start_s)
+        start = datetime(d.year, d.month, d.day) + timedelta(seconds=_start_s(slot))
         if start <= now < start + dur:
             return True
     return False
@@ -124,7 +130,7 @@ def next_change(slots: List[ScheduleSlot], now: datetime) -> Optional[datetime]:
         d = base + timedelta(days=off)
         midnight = datetime(d.year, d.month, d.day)
         for s in live:
-            start = midnight + timedelta(seconds=s.start_s)
+            start = midnight + timedelta(seconds=_start_s(s))
             end = start + timedelta(seconds=min(s.duration_s, DAY_SECONDS))
             for t in (start, end):
                 if now < t <= now + HORIZON:
@@ -139,14 +145,16 @@ def next_change(slots: List[ScheduleSlot], now: datetime) -> Optional[datetime]:
 class WindowController:
     def __init__(self, cfg: Optional[WindowConfig] = None) -> None:
         self.cfg = cfg or WindowConfig()
-        self._slots = []  # type: List[ScheduleSlot]
+        #: None = unknown/unreadable (parks); a list = the slots read (may be empty).
+        self._slots = None  # type: Optional[List[ScheduleSlot]]
         self._override = OVERRIDE_AUTO
         self._expires = None  # type: Optional[datetime]
         self._mode_on = True
-        self._scheduled_charge = None  # type: Optional[int]
 
-    def set_schedule(self, slots: List[ScheduleSlot]) -> None:
-        self._slots = list(slots)
+    def set_schedule(self, slots: Optional[List[ScheduleSlot]]) -> None:
+        """``None`` = the schedule is unknown (settings missing/unreadable, a
+        restart): the window parks. A list (possibly empty) is the schedule."""
+        self._slots = None if slots is None else list(slots)
 
     def set_override(self, mode: int, expires_at: Optional[datetime] = None) -> None:
         if isinstance(mode, bool) or mode not in (OVERRIDE_AUTO, OVERRIDE_ON, OVERRIDE_OFF):
@@ -156,9 +164,6 @@ class WindowController:
 
     def set_mode_on(self, on: bool) -> None:
         self._mode_on = bool(on)
-
-    def set_scheduled_charge(self, value: Optional[int]) -> None:
-        self._scheduled_charge = value
 
     def evaluate(self, now: datetime) -> WindowState:
         reverted = False
@@ -177,6 +182,9 @@ class WindowController:
             return state(True, REASON_OVERRIDE_ON, exp)
         if ov == OVERRIDE_OFF:
             return state(False, REASON_OVERRIDE_OFF, exp)
+        if self._slots is None:
+            # Never fall back to "no schedule": an unknown schedule parks.
+            return state(False, REASON_SCHEDULE_UNAVAILABLE, None)
         live = [s for s in self._slots if slot_enabled(s)]
         if not live:
             on = self.cfg.no_schedule_policy == "on"
@@ -184,6 +192,4 @@ class WindowController:
         nxt = next_change(live, now)
         if not _any_open(live, now):
             return state(False, REASON_SCHEDULE_CLOSED, nxt)
-        if self.cfg.respect_ess_soc_target and self._scheduled_charge == 0:
-            return state(False, REASON_SOC_TARGET, nxt)
         return state(True, REASON_SCHEDULE_OPEN, nxt)

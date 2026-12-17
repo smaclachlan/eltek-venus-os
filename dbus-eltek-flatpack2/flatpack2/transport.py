@@ -84,6 +84,10 @@ class TransportError(Exception):
     """Unrecoverable transport problem (link down, bad config, command failure)."""
 
 
+class LinkRefused(TransportError):
+    """Refused to reconfigure an interface that is already UP at another bitrate."""
+
+
 # --- pure helpers ----------------------------------------------------------
 
 def pack_frame(frame: Frame) -> bytes:
@@ -202,11 +206,17 @@ class CommandResult(NamedTuple):
 Runner = Callable[[Sequence[str]], CommandResult]
 
 
-def default_runner(args: Sequence[str]) -> CommandResult:
-    """Run a command without a shell. Never raises on non-zero exit."""
+#: Per-command timeout for ``ip``. Link recovery runs in a worker thread (see
+#: driver.py), but a hung command must still end quickly.
+IP_TIMEOUT_S = 2.0
+
+
+def default_runner(args: Sequence[str], timeout: float = IP_TIMEOUT_S) -> CommandResult:
+    """Run a command without a shell. Never raises on non-zero exit; a command
+    that runs longer than ``timeout`` is killed and reported as rc 127."""
     try:
         proc = subprocess.run(list(args), capture_output=True,
-                              text=True, timeout=10, check=False)
+                              text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return CommandResult(127, "", str(exc))
     return CommandResult(proc.returncode, proc.stdout or "", proc.stderr or "")
@@ -277,7 +287,10 @@ class LinkConfigurator:
 
     def __init__(self, runner: Runner | None = None, reader: Reader | None = None,
                  ip_cmd: str = "ip", sysfs_root: str = "/sys/class/net",
-                 min_interval_s: float = RECONFIGURE_INTERVAL_S) -> None:
+                 min_interval_s: float = RECONFIGURE_INTERVAL_S,
+                 force_reconfigure: bool = False) -> None:
+        self._force = force_reconfigure
+        self._refused: set[str] = set()
         self._runner = runner or default_runner
         self._reader = reader or self._read_system
         self._ip = ip_cmd
@@ -325,6 +338,16 @@ class LinkConfigurator:
         if self.is_configured(ifname, bitrate):
             log.debug("%s already up at %d bit/s; not reconfiguring", ifname, bitrate)
             return False
+        state = self.read_state(ifname)
+        if state.up and state.bitrate is not None and state.bitrate != bitrate:
+            if not self._force:
+                raise LinkRefused(
+                    f"{ifname} is UP at {state.bitrate} bit/s (state {state.can_state}), not "
+                    f"{bitrate}; it is probably in use by something else (e.g. the BMS-Can "
+                    f"port). Not reconfiguring. Check [can] interface, or set "
+                    f"[can] force_reconfigure = true if you are sure")
+            log.warning("%s is UP at %d bit/s; reconfiguring to %d (force_reconfigure)",
+                        ifname, state.bitrate, bitrate)
         log.info("Configuring %s: %d bit/s, restart-ms %d", ifname, bitrate, restart_ms)
         ip = self._ip
         self._run([ip, "link", "set", ifname, "down"])
@@ -346,10 +369,21 @@ class LinkConfigurator:
             return False
         self._last_ensure[ifname] = now
         try:
-            return self.configure(ifname, bitrate, restart_ms)
+            changed = self.configure(ifname, bitrate, restart_ms)
+        except LinkRefused as exc:
+            self._refused.add(ifname)
+            log.error("Refusing to configure %s: %s", ifname, exc)
+            return False
         except TransportError as exc:
+            self._refused.discard(ifname)
             log.error("Could not (re)configure %s: %s", ifname, exc)
             return False
+        self._refused.discard(ifname)
+        return changed
+
+    def is_refused(self, ifname: str) -> bool:
+        """True if the last ensure() refused to touch ``ifname``."""
+        return ifname in self._refused
 
 
 # --- interface resolution --------------------------------------------------

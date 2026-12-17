@@ -1,5 +1,8 @@
 """Eltek Flatpack2 CAN protocol codec (pure: no IO, no clock, no logging).
 
+Origin: a Python port of the protocol work and controller behaviour in
+ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
+
 See docs/ARCHITECTURE.md section 3.1 and docs/PROTOCOL.md.
 
 Identifier layout: 0x[CC][UU][FFFF]: CC class (0x05 rectifiers), UU unit id
@@ -61,9 +64,20 @@ SEL_BUILD_YEAR = 0x14
 SEL_BUILD_MONTH = 0x18
 SEL_BUILD_DAY = 0x1C
 
-# Voltage limits for the EEPROM default (ARCHITECTURE 3.1) and park level.
-DEFAULT_VOLTAGE_MIN = 43.5
-DEFAULT_VOLTAGE_MAX = 57.6
+# Voltage limits (ARCHITECTURE 9). VOLTAGE_MIN_V is the single source of truth
+# for the lowest voltage we ever command or write to EEPROM: upstream's
+# ``voltage_min`` (esphome/m5stack-eltek-shelf.yaml), bench-verified there.
+# 43.5 V is NOT used until someone bench-tests it. control.py and config.py
+# import this constant.
+VOLTAGE_MIN_V = 43.7
+VOLTAGE_MAX_V = 57.6
+# Per-unit current floor in the setpoint frame. Upstream never sends 0 A or
+# FF FF; behaviour at 0 is undocumented, so "no output" is expressed as 0.1 A
+# (and, in the driver, by parking).
+CURRENT_MIN_A = 0.1
+# Backward-compatible names (older callers).
+DEFAULT_VOLTAGE_MIN = VOLTAGE_MIN_V
+DEFAULT_VOLTAGE_MAX = VOLTAGE_MAX_V
 PARK_VOLTAGE_MIN = 40.0
 PARK_VOLTAGE_MAX = 57.6
 
@@ -298,12 +312,17 @@ def setpoint(current_a: Optional[float], measured_v: float, target_v: float,
 
     current_a is the *per rectifier* limit in amps; None encodes FF FF
     (no limit). Voltages 0..65.535 V, current 0..6553.4 A (65535 deci-amps
-    is reserved for the FF FF sentinel).
+    is reserved for the FF FF sentinel). The encoded current is floored at
+    ``CURRENT_MIN_A`` (0.1 A): upstream never sends 0 A.
+
+    ``measured_v`` (field 2) must carry the *target* voltage, exactly as the
+    reference YAML does; callers must not pass the units' own output here.
     """
     if current_a is None:
         i10 = 0xFFFF
     else:
         i10 = _scaled(current_a, "current_a", 10, 0.0, 6553.4)
+        i10 = max(i10, int(round(CURRENT_MIN_A * 10)))
     vm = _scaled(measured_v, "measured_v", 100, 0.0, 655.35)
     vt = _scaled(target_v, "target_v", 100, 0.0, 655.35)
     vo = _scaled(ovp_v, "ovp_v", 100, 0.0, 655.35)
@@ -345,9 +364,9 @@ def read_alarms(unit_id: int) -> Frame:
 def write_default_voltage(voltage_v: float) -> Frame:
     """Write the EEPROM default voltage: 0x05009C00, 29 15 00 <V*100 LE>.
 
-    Unit byte is 0, so it reaches every logged-in rectifier. Range 43.5..57.6 V.
+    Unit byte is 0, so it reaches every logged-in rectifier. Range VOLTAGE_MIN_V (43.7)..57.6 V.
     """
-    cv = _scaled(voltage_v, "voltage_v", 100, DEFAULT_VOLTAGE_MIN, DEFAULT_VOLTAGE_MAX)
+    cv = _scaled(voltage_v, "voltage_v", 100, VOLTAGE_MIN_V, VOLTAGE_MAX_V)
     return Frame(0x05009C00, bytes([0x29, 0x15, 0x00, cv & 0xFF, cv >> 8]))
 
 

@@ -10,8 +10,12 @@ PluginDevicePage {
 
 	title: "Flatpack2 units"
 
+	// Other alternators with the same product id (0xB091) get an empty list.
+	readonly property PluginDataItem processName: PluginDataItem { uid: root.serviceUid + "/Mgmt/ProcessName" }
+	readonly property bool ours: processName.valid && processName.value === "dbus-eltek-flatpack2"
+
 	PluginModelListView {
-		model: 16
+		model: root.ours ? 16 : 0
 
 		header: PluginPrimaryListLabel {
 			text: "Rectifier units reported by the driver."

@@ -5,3 +5,4 @@ __pycache__/
 .hypothesis/
 units.json
 config.ini
+dbus-eltek-flatpack2/service/down

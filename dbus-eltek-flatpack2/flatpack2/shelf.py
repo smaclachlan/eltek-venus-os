@@ -1,23 +1,36 @@
 """Shelf state machine: unit registry, login/poll scheduling, setpoints.
 
+Origin: a Python port of the protocol work and controller behaviour in
+ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
+
 Pure: the clock is injected (``now`` arguments, any monotonic float seconds),
 there are no sockets, no sleeping and no dbus. See docs/ARCHITECTURE.md
 section 3.3.
 
 Frame ordering inside ``tick``: setpoint, park keepalives, releases, logins,
-enumeration prompt, default-voltage write, then at most one poll. At most
-``ShelfConfig.max_frames_per_tick`` frames are returned; anything that does
-not fit stays due and is sent on a later tick.
+enumeration prompt, default-voltage write, read-back, then at most one poll.
+At most ``ShelfConfig.max_frames_per_tick`` frames are sent per tick; anything
+that does not fit stays due and is sent on a later tick.
+
+Send contract (ARCHITECTURE 9): ``tick(now, send)`` hands each frame to
+``send(frame) -> bool`` and applies that frame's bookkeeping (next-due times,
+counters, and for the EEPROM write the persisted record) **only if the
+send returned True**; after a failure the rest of the tick is skipped and the
+frame is retried on a later tick. ``tick(now)`` without ``send`` is the legacy
+mode: frames are returned for the caller to send and committed optimistically,
+but EEPROM writes and read-backs are never produced, as nothing could confirm
+them. ``on_frame`` replies (logins) are still returned for the caller to send.
 """
+import errno
 import json
 import logging
 import math
 import os
+import shutil
 import statistics
 import tempfile
-import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import protocol
 from .protocol import Frame
@@ -32,14 +45,37 @@ STATE_SEVERITY = {
 }
 
 
+#: Observed rectifier behaviour these timings must respect (docs/PROTOCOL.md,
+#: upstream bench data). A login lapses ~12.8-15 s after the last addressed
+#: frame; a parked unit resumes ~5 s after the last park keepalive. If either
+#: refresh runs late, the unit silently falls back (to its EEPROM default, or
+#: back to charging). config.py enforces the hard limits below.
+LOGIN_EXPIRY_MIN_S = 12.8
+PARK_RESUME_MIN_S = 5.0
+LOGIN_REFRESH_MAX_S = 8.0        # hard limit: leaves >4 s margin to expiry
+LOGIN_REFRESH_WARN_S = 6.0
+PARK_KEEPALIVE_MAX_S = 4.5       # hard limit: 0.5 s margin to resume
+PARK_KEEPALIVE_WARN_S = 4.0
+
+
 @dataclass
 class ShelfConfig:
+    # Must stay well below LOGIN_EXPIRY_MIN_S (see above); validated in config.py.
     login_refresh_s: float = 5.0
     login_seen_window_s: float = 60.0   # stop logging in units silent for longer
-    login_valid_s: float = 15.0         # a login is assumed to lapse after this
+    # Conservative: below the shortest observed expiry, so we never believe a
+    # unit is logged in after it has actually lapsed.
+    login_valid_s: float = 12.0
+    # Enumeration (upstream): wait ``enum_startup_delay_s`` after start, then
+    # ``enum_startup_count`` prompts ``enum_startup_spacing_s`` apart, then one
+    # every ``enum_interval_s``.
+    enum_startup_delay_s: float = 4.0
     enum_interval_s: float = 30.0
     enum_startup_count: int = 3
-    enum_startup_spacing_s: float = 0.5
+    enum_startup_spacing_s: float = 1.5
+    # A departed unit's ID is not handed to another serial for this long
+    # (upstream ``address_reuse_ms``).
+    address_reuse_s: float = 30.0
     setpoint_interval_s: float = 1.0
     capability_interval_s: float = 30.0
     alarm_poll_s: float = 30.0
@@ -53,16 +89,20 @@ class ShelfConfig:
     max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
     allow_unlimited_current: bool = False  # total None -> FF FF instead of the cap
     default_voltage_v: Optional[float] = None
-    default_write_min_interval_s: float = 10.0
+    # Fail-safe write preconditions (ARCHITECTURE 9): a unit must have been
+    # logged in for this long and refreshed this often.
+    failsafe_min_refreshes: int = 3
+    failsafe_min_logged_in_s: float = 10.0
+    # Read the EEPROM default back before and after writing it (experimental
+    # frame, unverified on hardware until the CLI bench test).
+    readback: bool = False
     # phase 2 (ARCHITECTURE 7.3)
     park_voltage_v: float = 45.6
+    # Must stay below PARK_RESUME_MIN_S (see above); validated in config.py.
     park_keepalive_s: float = 3.5
     release_repeats: int = 3
     release_spacing_s: float = 1.0
-    eeprom_write_budget_per_day: int = 4
     eeprom_lifetime_cap: int = 100
-    eeprom_budget_window_s: float = 86400.0
-    eeprom_budget_log_interval_s: float = 3600.0
     park_evidence_current_a: float = 0.3   # "~0 A" for ack-less park detection
     park_evidence_window_s: float = 1.0
 
@@ -71,12 +111,30 @@ class ShelfConfig:
 # ID store
 # --------------------------------------------------------------------------
 
-#: Wall-clock timestamps below this (2025-01-01 UTC) are not trusted.
-MIN_VALID_WALL_S = 1735689600.0
-#: Tolerance when comparing a stored EEPROM default with the desired one.
-DEFAULT_V_TOLERANCE = 0.005
+#: Tolerance when comparing an EEPROM default (stored or read back) with the
+#: desired one.
+DEFAULT_V_TOLERANCE = 0.05
+#: Seconds to wait for a read-back reply before treating it as unanswered.
+READBACK_TIMEOUT_S = 2.0
+#: Same, after a write (the unit may be slow to answer).
+CONFIRM_TIMEOUT_S = 15.0
+#: Extra writes per unit per process when a read-back disagrees.
+WRITE_RETRIES = 2
+#: Minimum seconds between "write blocked" log lines.
+BLOCKED_LOG_S = 3600.0
 #: Persisted file format version.
-STORE_VERSION = 3
+STORE_VERSION = 5
+#: Default store path (outside the package directory, so a package update or
+#: reinstall never touches it). config.default.ini follows this constant.
+DEFAULT_STORE_PATH = "/data/conf/dbus-eltek-flatpack2/units.json"
+#: Where earlier versions kept the store (inside the package directory).
+#: Migrated automatically (see IdStore) and renamed ``units.json.migrated``.
+LEGACY_STORE_PATH = "/data/etc/dbus-eltek-flatpack2/units.json"
+MIGRATED_SUFFIX = ".migrated"
+BACKUP_SUFFIX = ".bak"
+_UNSET = object()
+#: Minimum spacing of write probes after a failed save.
+SAVE_RETRY_S = 30.0
 
 
 def _valid_id(val: object) -> bool:
@@ -94,32 +152,73 @@ def _valid_key(key: object) -> bool:
     return True
 
 
+def _read_store_file(path: str) -> Tuple[str, Optional[dict]]:
+    """Read one store file. Returns ("ok", data), ("missing", None) or
+    ("corrupt", None) (unreadable, not JSON, or not a JSON object)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as e:
+        if e.errno == errno.ENOTDIR:      # a parent is not a directory: nothing there
+            return "missing", None
+        log.error("IdStore: cannot read %s (%s)", path, e)
+        return "corrupt", None
+    except ValueError as e:
+        log.error("IdStore: cannot read %s (%s)", path, e)
+        return "corrupt", None
+    if not isinstance(raw, dict):
+        log.error("IdStore: %s is not a JSON object", path)
+        return "corrupt", None
+    return "ok", raw
+
+
 class IdStore:
     """Per-serial persistent state, as JSON. ``path=None`` is in-memory.
 
-    File format (version 3)::
+    File format (version 4)::
 
-        {"version": 3,
-         "units": {"<serial hex>": {"id": 3, "default_v": 52.0, "default_t": 1.7e9}},
-         "eeprom_write_times": [1.7e9, ...],
+        {"version": 4,
+         "units": {"<serial hex>": {"id": 3, "default_v": 52.0}},
          "eeprom_lifetime_writes": 7}
 
-    ``default_v`` is the last EEPROM default sent to that serial while it was
-    logged in (EEPROM is non-volatile, so the unit still holds it);
-    ``default_t`` is the wall-clock time of that write. ``eeprom_write_times``
-    are the wall-clock times of recent EEPROM writes (the rolling budget);
-    ``eeprom_lifetime_writes`` counts every write ever recorded (never pruned;
-    the lifetime cap). Older files are migrated on load: version 1 has no
-    counter and version 2 starts it at the number of known timestamps.
-    The old format ``{serial_hex: id}`` is migrated on load. The file is only
-    rewritten when something changes.
+    ``id`` may be absent (null) on a record that lost its ID to another serial
+    but keeps its ``default_v`` (an ID collision moves the ID only).
+    ``default_v`` is the EEPROM default last sent to, or read back from, that
+    serial (EEPROM is non-volatile, so the unit still holds it);
+    ``eeprom_lifetime_writes`` counts every write ever recorded (the lifetime
+    cap). Older files load too: the timestamps of versions 2-4 are ignored
+    (their count still seeds the lifetime counter) and the old format
+    ``{serial_hex: id}`` is accepted. The file is only rewritten when
+    something changes.
+
+    Durability and health (ARCHITECTURE 9):
+
+    * Every save first copies the current *valid* main file to ``<path>.bak``
+      (a corrupt main file never overwrites a good backup), then replaces the
+      main file atomically.
+    * Load order: main file, else ``.bak``, else (neither file exists) a
+      genuinely fresh, healthy store. If a file exists but is unreadable or
+      corrupt (and no good one can be loaded), ``loaded_ok`` is False.
+    * ``last_save_ok`` is False after a failed save, True again after a
+      successful one. ``healthy`` = ``loaded_ok and last_save_ok``. The shelf
+      never writes EEPROM while the store is unhealthy.
     """
 
-    def __init__(self, path: Optional[str] = None) -> None:
+    def __init__(self, path: Optional[str] = None, legacy_path: Any = _UNSET) -> None:
         self.path = path
+        if legacy_path is _UNSET:
+            legacy_path = LEGACY_STORE_PATH if path == DEFAULT_STORE_PATH else None
+        self.legacy_path = legacy_path  # type: Optional[str]
+        self.migrated = False
         self._units = {}  # type: Dict[str, Dict[str, Any]]
-        self._times = []  # type: List[float]
         self._lifetime = 0
+        self.loaded_ok = True
+        self.last_save_ok = True
+        self.loaded_from = None  # type: Optional[str]   # "main" | "backup" | None
+        self._saved_once = False
+        self._probe_at = None  # type: Optional[float]
         if path:
             self._load()
 
@@ -127,60 +226,109 @@ class IdStore:
     def in_memory(cls) -> "IdStore":
         return cls(None)
 
+    @property
+    def healthy(self) -> bool:
+        return self.loaded_ok and self.last_save_ok
+
     def _load(self) -> None:
-        try:
-            with open(self.path, encoding="utf-8") as f:  # type: ignore[arg-type]
-                raw = json.load(f)
-        except FileNotFoundError:
+        path = self.path  # type: str  # type: ignore[assignment]
+        main_status, raw = _read_store_file(path)
+        if main_status == "ok":
+            self.loaded_from = "main"
+        else:
+            bak_status, raw = _read_store_file(path + BACKUP_SUFFIX)
+            if bak_status == "ok":
+                self.loaded_from = "backup"
+                log.warning("IdStore: %s was %s; loaded %s%s",
+                            path, main_status, path, BACKUP_SUFFIX)
+            else:
+                raw = None
+                if main_status == "missing" and bak_status == "missing":
+                    self._load_legacy()
+                    return          # fresh (or migrated) store
+                self.loaded_ok = False
+                log.error("IdStore: %s and its backup are unusable; "
+                          "EEPROM writes are blocked until the store can be saved again",
+                          path)
+                return
+        self._ingest(raw)  # type: ignore[arg-type]
+
+    def _load_legacy(self) -> None:
+        """Neither the new file nor its backup exists: take over the legacy
+        store (keeps the lifetime write count and per-unit ``default_v``
+        records), save it to the new path, then rename the legacy file to
+        ``.migrated`` (never deleted). A corrupt legacy file is unhealthy."""
+        legacy = self.legacy_path
+        if not legacy or legacy == self.path:
             return
-        except (OSError, ValueError) as e:
-            log.error("IdStore: cannot read %s (%s); starting empty", self.path, e)
+        status, raw = _read_store_file(legacy)
+        if status == "missing":
             return
-        if not isinstance(raw, dict):
-            log.error("IdStore: %s is not a JSON object; starting empty", self.path)
+        if status != "ok":
+            self.loaded_ok = False
+            log.error("IdStore: legacy store %s is corrupt; EEPROM writes are blocked",
+                      legacy)
             return
+        self._ingest(raw)  # type: ignore[arg-type]
+        self.loaded_from = "legacy"
+        self._save()
+        if self.last_save_ok:
+            try:
+                os.replace(legacy, legacy + MIGRATED_SUFFIX)
+                self.migrated = True
+                log.info("IdStore: migrated %s to %s", legacy, self.path)
+            except OSError as e:
+                log.warning("IdStore: migrated store but cannot rename %s: %s", legacy, e)
+
+    def _ingest(self, raw: dict) -> None:
         if isinstance(raw.get("units"), dict):
             units = raw["units"]
-            times = raw.get("eeprom_write_times")
-            if isinstance(times, list):
-                self._times = sorted(float(t) for t in times if _num(t))
+            times = raw.get("eeprom_write_times")       # versions 2-4: count only
+            n = len(times) if isinstance(times, list) else 0
             count = raw.get("eeprom_lifetime_writes")
             if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
-                self._lifetime = max(count, len(self._times))
-            else:
-                self._lifetime = len(self._times)   # migrate from version 2
+                n = max(n, count)
+            self._lifetime = n
         else:
             # Old format: {serial_hex: id}
             units = {k: {"id": v} for k, v in raw.items()}
+        used = set()  # type: Set[int]
         for key, ent in units.items():
-            if not (_valid_key(key) and isinstance(ent, dict) and _valid_id(ent.get("id"))):
+            if not (_valid_key(key) and isinstance(ent, dict)):
                 continue
-            rec = {"id": ent["id"]}  # type: Dict[str, Any]
+            rec = {}  # type: Dict[str, Any]
+            if _valid_id(ent.get("id")) and ent["id"] not in used:
+                rec["id"] = ent["id"]
+                used.add(ent["id"])
             if _num(ent.get("default_v")):
                 rec["default_v"] = float(ent["default_v"])
-                if _num(ent.get("default_t")):
-                    rec["default_t"] = float(ent["default_t"])
-            self._units[key.lower()] = rec
+            if rec:
+                self._units[key.lower()] = rec
 
     def get(self, serial: bytes) -> Optional[int]:
         rec = self._units.get(serial.hex())
-        return rec["id"] if rec else None
+        return rec.get("id") if rec else None
 
     def items(self) -> Dict[str, int]:
-        return {k: r["id"] for k, r in self._units.items()}
+        return {k: r["id"] for k, r in self._units.items() if "id" in r}
 
     def set(self, serial: bytes, unit_id: int) -> None:
+        """Assign ``unit_id`` to ``serial``. If another serial held that ID it
+        loses the ID only: its ``default_v`` record is kept."""
         key = serial.hex()
         changed = False
         for other in [k for k, r in self._units.items()
-                      if r["id"] == unit_id and k != key]:
-            del self._units[other]
+                      if r.get("id") == unit_id and k != key]:
+            rec = self._units[other]
+            del rec["id"]
+            if "default_v" not in rec:
+                del self._units[other]
             changed = True
         rec = self._units.get(key)
         if rec is None:
             self._units[key] = {"id": unit_id}
             changed = True
-        elif rec["id"] != unit_id:
+        elif rec.get("id") != unit_id:
             rec["id"] = unit_id
             changed = True
         if changed:
@@ -190,57 +338,99 @@ class IdStore:
         rec = self._units.get(serial.hex())
         return rec.get("default_v") if rec else None
 
-    def get_default_time(self, serial: bytes) -> Optional[float]:
-        rec = self._units.get(serial.hex())
-        return rec.get("default_t") if rec else None
-
-    @property
-    def write_times(self) -> List[float]:
-        return list(self._times)
-
     @property
     def lifetime_writes(self) -> int:
         """EEPROM writes ever recorded in this store (driver and CLI)."""
         return self._lifetime
 
-    def record_write(self, serials: List[bytes], voltage_v: float, wall_ts: float,
-                     times: List[float]) -> None:
-        """Persist one EEPROM default write: per-serial value/time and the
-        (already pruned and extended) budget timestamps. One atomic save."""
+    def record_default(self, serials: List[bytes], voltage_v: float,
+                       wrote: bool = True) -> None:
+        """Persist the EEPROM default now held by ``serials`` (one atomic save).
+        ``wrote`` counts it as one EEPROM write; False records a value that was
+        only read back."""
         for serial in serials:
             rec = self._units.get(serial.hex())
             if rec is not None:
                 rec["default_v"] = float(voltage_v)
-                rec["default_t"] = float(wall_ts)
-        self._times = sorted(times)
-        self._lifetime += 1
+        if wrote:
+            self._lifetime += 1
         self._save()
+
+    def ensure_saved(self, now: Optional[float] = None) -> bool:
+        """Make sure a save has succeeded in this process (a write probe of
+        the directory) and return ``healthy``. Called before an EEPROM write
+        so an unwritable store can never lose the record of it. After a
+        failure the probe is retried at most every ``SAVE_RETRY_S`` (``now``
+        is any monotonic clock)."""
+        if self.path and (not self._saved_once or not self.last_save_ok):
+            if (now is None or self._probe_at is None
+                    or now - self._probe_at >= SAVE_RETRY_S):
+                self._probe_at = now
+                self._save()
+        return self.healthy
+
+    def _data(self) -> Dict[str, Any]:
+        return {"version": STORE_VERSION, "units": self._units,
+                "eeprom_lifetime_writes": self._lifetime}
 
     def _save(self) -> None:
         if not self.path:
             return
-        data = {"version": STORE_VERSION, "units": self._units,
-                "eeprom_write_times": self._times,
-                "eeprom_lifetime_writes": self._lifetime}
+        self._saved_once = True
+        ok = self._write_backup()
+        ok = self._write_main() and ok
+        if ok != self.last_save_ok:
+            if ok:
+                log.info("IdStore: %s is writable again", self.path)
+        self.last_save_ok = ok
+
+    def _write_atomic(self, path: str, payload: str) -> bool:
         tmp = None
         try:
-            d = os.path.dirname(self.path) or "."
+            d = os.path.dirname(path) or "."
             os.makedirs(d, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=d, prefix=".units-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, sort_keys=True)
+                f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, self.path)
+            os.replace(tmp, path)
             tmp = None
+            return True
         except OSError as e:
-            log.warning("IdStore: cannot write %s: %s", self.path, e)
+            log.error("IdStore: cannot write %s: %s", path, e)
+            return False
         finally:
             if tmp is not None:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+
+    def _write_backup(self) -> bool:
+        """Copy the current main file to ``.bak`` if (and only if) it is a
+        valid store. A missing main file is fine (first save); a corrupt one
+        keeps whatever backup exists."""
+        assert self.path
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                text = f.read()
+            if not isinstance(json.loads(text), dict):
+                return True
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError):
+            # Corrupt/unreadable main: keep the old backup; keep the evidence.
+            try:
+                shutil.copyfile(self.path, self.path + ".corrupt")
+            except OSError:
+                pass
+            return True
+        return self._write_atomic(self.path + BACKUP_SUFFIX, text)
+
+    def _write_main(self) -> bool:
+        assert self.path
+        return self._write_atomic(self.path, json.dumps(self._data(), sort_keys=True))
 
 
 def _num(x: object) -> bool:
@@ -280,6 +470,18 @@ class Unit:
     release_left: int = 0
     release_sent_at: Optional[float] = None
     park_state_seen: Dict[int, float] = field(default_factory=dict)
+    # login session (ARCHITECTURE 9): a run of logins without a lapse
+    session_start: Optional[float] = None
+    session_refreshes: int = 0
+    session_status_seen: bool = False   # a Status arrived during this session
+    # fail-safe write state machine (ARCHITECTURE 9): None (new) -> "read" ->
+    # "reading" -> "write" -> ("read" to confirm) -> "done"; per process.
+    fs: Optional[str] = None
+    fs_at: float = 0.0               # when the read in flight was sent
+    fs_confirm: bool = False         # the read in flight confirms a write
+    fs_can_read: bool = False        # this unit has answered a read-back
+    fs_writes: int = 0               # writes sent to this unit for the current value
+    failsafe_verified: Optional[bool] = None
     # scheduling bookkeeping
     polled: Dict[Tuple[str, int], float] = field(default_factory=dict)
     identity_attempts: Dict[int, int] = field(default_factory=dict)
@@ -311,6 +513,8 @@ class UnitView:
     alarm_bits: int
     parked: bool
     park_confirmed: bool = False
+    # None until a read-back answers; True when it matched what we wrote.
+    failsafe_verified: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -330,7 +534,10 @@ class ShelfSnapshot:
     alarm_bits: int
     total_capability_a: Optional[float]  # sum of known capabilities of online units
     eeprom_writes: int = 0               # EEPROM default writes (lifetime + initial count)
-    eeprom_budget_exceeded: bool = False  # a wanted write is being skipped (budget)
+    eeprom_budget_exceeded: bool = False  # a wanted write is skipped (lifetime cap
+    #                                       reached or unhealthy store)
+    store_healthy: bool = True           # unit store loaded cleanly and last save OK
+    store_lifetime_writes: int = 0       # the store's own lifetime write count
 
 
 # --------------------------------------------------------------------------
@@ -343,10 +550,8 @@ def _finite(x: object) -> bool:
 
 class ShelfManager:
     def __init__(self, cfg: ShelfConfig, id_store: IdStore,
-                 initial_eeprom_writes: int = 0,
-                 wall_clock: Callable[[], float] = time.time) -> None:
+                 initial_eeprom_writes: int = 0) -> None:
         self.cfg = cfg
-        self.wall_clock = wall_clock
         self.id_store = id_store
         self._units = {}  # type: Dict[bytes, Unit]
         self._by_id = {}  # type: Dict[int, bytes]
@@ -358,14 +563,16 @@ class ShelfManager:
         self._last_setpoint = None  # type: Optional[float]
         self._enum_sent = 0
         self._enum_last = None  # type: Optional[float]
-        self._default_last_write = None  # type: Optional[float]
+        self._boot_t = None  # type: Optional[float]
+        # Last time anything was heard at a CAN address (any frame carrying a
+        # unit field except login requests): gates ID reuse.
+        self._id_heard = {}  # type: Dict[int, float]
         self._default_invalid_warned = False
         self._desired_default_v = cfg.default_voltage_v  # type: Optional[float]
-        # EEPROM budget timestamps are wall-clock and persisted in the store,
-        # so the rolling window survives restarts.
-        self._write_times = id_store.write_times
-        self._eeprom_writes = max(0, int(initial_eeprom_writes))
-        self._budget_logged_at = None  # type: Optional[float]
+        # Externally supplied lifetime count (localsettings); the effective
+        # count is max(store, external). Each write bumps both.
+        self._external_lifetime = max(0, int(initial_eeprom_writes))
+        self._blocked_logged_at = None  # type: Optional[float]
         self._parked_cmd = False
 
     # -- public API --------------------------------------------------------
@@ -387,6 +594,9 @@ class ShelfManager:
             v = self.cfg.max_voltage_v
         else:
             self._clamp_warned = False
+        # Lowest voltage we ever command (ARCHITECTURE 9). Applied last so
+        # the floor wins even against a misconfigured maximum.
+        v = max(v, protocol.VOLTAGE_MIN_V)
         if total_current_a is None:
             self._total_current = None
         elif _finite(total_current_a):
@@ -418,23 +628,46 @@ class ShelfManager:
                 u.release_left = max(1, self.cfg.release_repeats)
                 u.release_sent_at = None
 
+    def set_external_lifetime_writes(self, count: int) -> None:
+        """Supply the lifetime EEPROM write count kept outside the unit store
+        (the D-Bus layer mirrors it in localsettings). The effective count is
+        the max of this and the store's own, so deleting or corrupting either
+        copy never resets the wear history."""
+        try:
+            n = int(count)
+        except (TypeError, ValueError):
+            return
+        self._external_lifetime = max(self._external_lifetime, n, 0)
+
+    def _lifetime_count(self) -> int:
+        return max(self.id_store.lifetime_writes, self._external_lifetime)
+
     def set_default_voltage(self, voltage_v: Optional[float]) -> None:
-        """Set the desired EEPROM default (None: never write). Written when it
-        differs from the value persisted for a logged-in serial (never written, or
-        a different value). Persisted state makes restarts write nothing."""
+        """Set the desired EEPROM default (None: never write). A change starts
+        the per-unit check again (read back / store record, then write)."""
         if voltage_v != self._desired_default_v:
             self._default_invalid_warned = False
+            for u in self._units.values():
+                u.fs, u.fs_writes, u.failsafe_verified = None, 0, None
         self._desired_default_v = voltage_v
 
     def on_frame(self, frame: Frame, now: float) -> List[Frame]:
+        if self._boot_t is None:
+            self._boot_t = now
         msg = protocol.decode(frame)
         if msg is None:
             return []
         if isinstance(msg, protocol.Hello):
-            return self._on_discovery(msg.serial, 0, now)
+            return self._on_discovery(msg.serial, now, announced=True)
         if isinstance(msg, protocol.LoginRequest):
-            return self._on_discovery(msg.serial, msg.unit_id, now)
-        unit = self._unit_by_id(getattr(msg, "unit_id", None))
+            # The ID in a login request is only what the unit remembers; we
+            # never adopt it (upstream logs the unit in with OUR ID, which
+            # reassigns it).
+            return self._on_discovery(msg.serial, now, announced=False)
+        uid = getattr(msg, "unit_id", None)
+        if uid is not None:
+            self._id_heard[uid] = now
+        unit = self._unit_by_id(uid)
         if unit is None:
             return []
         unit.last_seen_at = now
@@ -449,6 +682,8 @@ class ShelfManager:
             if unit.parked and msg.voltage_v > 0:
                 unit.park_ack_at = now
                 unit.park_confirmed = True
+        elif isinstance(msg, protocol.DefaultVoltage):
+            self._on_default_voltage(unit, msg)
         elif isinstance(msg, protocol.AlarmBits):
             if msg.kind == "warning":
                 unit.warning_bits = msg.bits
@@ -456,8 +691,25 @@ class ShelfManager:
                 unit.alarm_bits = msg.bits
         return []
 
-    def tick(self, now: float) -> List[Frame]:
+    def tick(self, now: float,
+             send: Optional[Callable[[Frame], bool]] = None) -> List[Frame]:
+        """Periodic work. Returns the frames that were sent.
+
+        Send contract: with ``send`` given, each frame is handed to
+        ``send(frame)`` in order and its bookkeeping (``commit``: next-due
+        times, counters, and above all the EEPROM write record) is applied
+        **only if ``send`` returns True**. After a failed send nothing more is
+        sent this tick and the frame stays due, so it is retried on a later
+        tick.
+
+        Without ``send`` (legacy callers, tests) the returned frames are sent
+        by the caller and all bookkeeping is committed optimistically, except
+        that **EEPROM writes are never produced**: there is no way to confirm
+        them. The driver passes ``send``.
+        """
         self._refresh_online(now)
+        if self._boot_t is None:
+            self._boot_t = now
         cfg = self.cfg
         # candidates: (frame, commit callback)
         cands = []  # type: List[Tuple[Frame, Callable[[], None]]]
@@ -471,15 +723,24 @@ class ShelfManager:
         enum = self._enum_candidate(now)
         if enum is not None:
             cands.append(enum)
-        dw = self._default_candidate(now)
-        if dw is not None:
-            cands.append(dw)
+        if send is not None:
+            fs = self._failsafe_candidate(now)
+            if fs is not None:
+                cands.append(fs)
         poll = self._poll_candidate(now)
         if poll is not None:
             cands.append(poll)
 
         out = []  # type: List[Frame]
         for frame, commit in cands[:max(0, cfg.max_frames_per_tick)]:
+            if send is not None:
+                try:
+                    ok = bool(send(frame))
+                except Exception:   # noqa: BLE001  (a send must never break the state machine)
+                    log.exception("send raised; treating as failed")
+                    ok = False
+                if not ok:
+                    break
             commit()
             out.append(frame)
         return out
@@ -495,7 +756,7 @@ class ShelfManager:
             exhaust_c=u.exhaust_c, capability_a=u.capability_a, model=u.model,
             part_number=u.part_number, build_date=u.build_date,
             warning_bits=u.warning_bits, alarm_bits=u.alarm_bits, parked=u.parked,
-            park_confirmed=u.park_confirmed)
+            park_confirmed=u.park_confirmed, failsafe_verified=u.failsafe_verified)
             for u in units)
         online = [u for u in units if u.online]
         volts = [u.voltage_v for u in online if u.voltage_v is not None]
@@ -527,8 +788,10 @@ class ShelfManager:
             max_exhaust_c=max(exhausts) if exhausts else None,
             worst_state=worst, warning_bits=wbits, alarm_bits=abits,
             total_capability_a=sum(caps) if caps else None,
-            eeprom_writes=self._eeprom_writes,
-            eeprom_budget_exceeded=self._budget_blocked(now))
+            eeprom_writes=self._lifetime_count(),
+            eeprom_budget_exceeded=(not self.id_store.healthy) or self._write_blocked(),
+            store_healthy=self.id_store.healthy,
+            store_lifetime_writes=self.id_store.lifetime_writes)
 
     # -- phase 2 -------------------------------------------------------------
 
@@ -543,12 +806,15 @@ class ShelfManager:
 
     def _carrying_units(self, now: float) -> List[Unit]:
         """Units that share the output current: every logged-in, unparked
-        unit that is online (or, before any status arrives, every logged-in
-        unit). Parked units (commanded) carry nothing."""
-        logged = [u for u in self._units.values()
-                  if not u.parked and self._is_logged_in(u, now)]
-        online = [u for u in logged if u.online]
-        return online or logged
+        unit that also sent a status frame within ``login_valid_s``. A brief
+        status gap (< login_valid_s) must not raise the per-unit share above the
+        total, but a unit silent for longer (still being logged in only because
+        we keep refreshing it for ``login_seen_window_s``) stops counting, so
+        the remaining units take its share. Parked units carry nothing."""
+        return [u for u in self._units.values()
+                if not u.parked and self._is_logged_in(u, now)
+                and u.last_status_at is not None
+                and now - u.last_status_at <= self.cfg.login_valid_s]
 
     # -- internals -----------------------------------------------------------
 
@@ -568,33 +834,59 @@ class ShelfManager:
     def _taken_ids(self, serial: bytes) -> Set[int]:
         return {i for i, s in self._by_id.items() if s != serial}
 
-    def _choose_id(self, serial: bytes, reported: int) -> Optional[int]:
+    def _addr_recent(self, uid: int, now: float) -> bool:
+        """Something was heard at this CAN address within ``address_reuse_s``."""
+        heard = self._id_heard.get(uid)
+        return heard is not None and now - heard < self.cfg.address_reuse_s
+
+    def _addr_quiet(self, uid: int, now: float) -> bool:
+        """Nothing heard at this address for ``address_reuse_s``; an address
+        never heard counts from this process's start (its persisted owner may
+        simply not have spoken yet)."""
+        heard = self._id_heard.get(uid)
+        if heard is None:
+            heard = self._boot_t if self._boot_t is not None else now
+        return now - heard >= self.cfg.address_reuse_s
+
+    def _choose_id(self, serial: bytes, now: float) -> Optional[int]:
+        """Pick the unit ID for ``serial``: its current ID, else the ID in our
+        persisted map, else the first free one. The ID a unit reports is never
+        used (upstream: the unit is logged in with OUR ID, which reassigns it).
+        A free ID that saw traffic within ``address_reuse_s`` is skipped; if
+        every ID is reserved, the one whose previous holder has been silent
+        longest (and for at least ``address_reuse_s``) is reused."""
         taken = self._taken_ids(serial)
-        if protocol.UNIT_ID_MIN <= reported <= protocol.UNIT_ID_MAX and reported not in taken:
-            return reported
         unit = self._units.get(serial)
         if unit is not None and unit.unit_id is not None and unit.unit_id not in taken:
             return unit.unit_id
         stored = self.id_store.get(serial)
         if stored is not None and stored not in taken:
             return stored
-        reserved = taken | {v for k, v in self.id_store.items().items()
-                            if k != serial.hex()}
-        for i in range(protocol.UNIT_ID_MIN, protocol.UNIT_ID_MAX + 1):
-            if i not in reserved:
+        others = {v for k, v in self.id_store.items().items() if k != serial.hex()}
+        rng = range(protocol.UNIT_ID_MIN, protocol.UNIT_ID_MAX + 1)
+        for i in rng:
+            if i not in taken and i not in others and not self._addr_recent(i, now):
                 return i
-        for i in range(protocol.UNIT_ID_MIN, protocol.UNIT_ID_MAX + 1):
-            if i not in taken:
-                return i
-        return None
+        # Everything is reserved or recently active: reuse the departed
+        # unit's address that has been quiet longest, once it is quiet.
+        best = None  # type: Optional[Tuple[float, int]]
+        for i in rng:
+            if i in taken or not self._addr_quiet(i, now):
+                continue
+            heard = self._id_heard.get(i, -math.inf)
+            if best is None or heard < best[0]:
+                best = (heard, i)
+        return best[1] if best else None
 
-    def _on_discovery(self, serial: bytes, reported_id: int, now: float) -> List[Frame]:
+    def _on_discovery(self, serial: bytes, now: float, announced: bool) -> List[Frame]:
         serial = bytes(serial)
         unit = self._units.get(serial)
         new = unit is None
-        chosen = self._choose_id(serial, reported_id)
+        chosen = self._choose_id(serial, now)
         if chosen is None:
-            log.warning("No free unit id for serial %s", serial.hex())
+            log.warning("No free unit id for serial %s (addresses in use or "
+                        "recently active); retrying on its next announcement",
+                        serial.hex())
             return []
         if unit is None:
             unit = Unit(serial=serial)
@@ -609,15 +901,32 @@ class ShelfManager:
                 log.info("Rectifier %s -> unit id %d", serial.hex(), chosen)
             unit.unit_id = chosen
             self._by_id[chosen] = serial
+        # Reusing an ID: the previous holder (persisted only) loses it.
         self.id_store.set(serial, chosen)
         unit.last_seen_at = now
+        # A hello means the unit is not logged in: a new session. A login
+        # request (also the reply to an enumeration prompt) starts a new
+        # session only if our login had lapsed.
+        self._note_login(unit, now, new_session=announced or not self._is_logged_in(unit, now))
         unit.logged_in_at = now
         return [protocol.login(chosen, serial)]
+
+    def _note_login(self, u: Unit, now: float, new_session: bool) -> None:
+        """Bookkeeping for a login frame being sent (before ``logged_in_at``
+        is updated)."""
+        if new_session or u.session_start is None:
+            u.session_start = now
+            u.session_refreshes = 0
+            u.session_status_seen = False
+        else:
+            u.session_refreshes += 1
 
     def _on_status(self, unit: Unit, msg: protocol.Status, now: float) -> None:
         prev = unit.state
         unit.last_status_at = now
         unit.online = True
+        if unit.session_start is not None and now >= unit.session_start:
+            unit.session_status_seen = True
         unit.state = msg.state
         unit.intake_c = msg.intake_c
         unit.exhaust_c = msg.exhaust_c
@@ -684,14 +993,16 @@ class ShelfManager:
             return None
         caps = [u.capability_a for u in carrying if u.capability_a is not None]
         cap = min(caps + [cfg.max_unit_current_a])
-        n = len(carrying)
+        n = len(carrying)   # logged-in, unparked units (online or not)
         if self._total_current is None:
             per = None if cfg.allow_unlimited_current else cap
         else:
             per = min(self._total_current / n, cap) if n else 0.0
-        fresh = [u.voltage_v for u in carrying if u.online and u.voltage_v is not None]
-        measured = statistics.median(fresh) if fresh else self._target_v
-        frame = protocol.setpoint(per, measured, self._target_v, cfg.ovp_voltage_v)
+        if per is not None:
+            per = max(per, protocol.CURRENT_MIN_A)   # upstream never sends 0 A
+        # Field 2 carries the TARGET voltage (as the reference YAML does), not
+        # the units' measured output.
+        frame = protocol.setpoint(per, self._target_v, self._target_v, cfg.ovp_voltage_v)
 
         def commit() -> None:
             self._last_setpoint = now
@@ -712,14 +1023,19 @@ class ShelfManager:
         res = []
         for u in due:
             def commit(u: Unit = u) -> None:
+                self._note_login(u, now, new_session=not self._is_logged_in(u, now))
                 u.logged_in_at = now
             res.append((protocol.login(u.unit_id, u.serial), commit))  # type: ignore[arg-type]
         return res
 
     def _enum_candidate(self, now: float):
+        """Boot: wait ``enum_startup_delay_s``, then ``enum_startup_count``
+        prompts ``enum_startup_spacing_s`` apart, then every ``enum_interval_s``
+        (upstream timings)."""
         cfg = self.cfg
         if self._enum_last is None:
-            due = True
+            boot = self._boot_t if self._boot_t is not None else now
+            due = now - boot >= cfg.enum_startup_delay_s
         elif self._enum_sent < cfg.enum_startup_count:
             due = now - self._enum_last >= cfg.enum_startup_spacing_s
         else:
@@ -766,116 +1082,120 @@ class ShelfManager:
     def _default_voltage_ok(self) -> bool:
         v = self._desired_default_v
         ok = (_finite(v)
-              and protocol.DEFAULT_VOLTAGE_MIN <= v <= protocol.DEFAULT_VOLTAGE_MAX  # type: ignore[operator]
+              and protocol.VOLTAGE_MIN_V <= v <= protocol.VOLTAGE_MAX_V  # type: ignore[operator]
               and v <= self.cfg.max_voltage_v)  # type: ignore[operator]
         if not ok and v is not None and not self._default_invalid_warned:
             log.warning("default voltage %r is out of range; EEPROM default not written", v)
             self._default_invalid_warned = True
         return ok
 
-    def _has_default(self, serial: bytes, v: float) -> bool:
-        """The unit already holds ``v`` in EEPROM (per the persisted record)."""
-        stored = self.id_store.get_default(serial)
-        return stored is not None and abs(stored - v) <= DEFAULT_V_TOLERANCE
+    def _lifetime_capped(self) -> bool:
+        return self._lifetime_count() >= self.cfg.eeprom_lifetime_cap
 
-    def _default_want(self, now: float) -> List[bytes]:
-        """Serials a write would reach now, or [] if no write is wanted.
-        A write is wanted only if a logged-in serial does not already hold the
-        desired value (never written, or written with a different value)."""
+    def _write_blocked(self) -> bool:
+        """A unit needs a write but the lifetime cap is reached."""
+        return self._lifetime_capped() and any(
+            u.fs == "write" for u in self._units.values())
+
+    @staticmethod
+    def _matches(a: Optional[float], b: Optional[float]) -> bool:
+        return a is not None and b is not None and abs(a - b) <= DEFAULT_V_TOLERANCE
+
+    def _settled(self, u: Unit, now: float) -> bool:
+        """Online, has sent a status frame since its latest login, and has been
+        logged in for ``failsafe_min_logged_in_s`` with at least
+        ``failsafe_min_refreshes`` refreshes."""
+        cfg = self.cfg
+        return bool(u.online and self._is_logged_in(u, now) and u.session_status_seen
+                    and u.session_start is not None
+                    and u.session_refreshes >= cfg.failsafe_min_refreshes
+                    and now - u.session_start >= cfg.failsafe_min_logged_in_s)
+
+    def _failsafe_next(self, u: Unit, v: float) -> None:
+        """No (usable) read-back answer: the store's per-serial record decides."""
+        if self._matches(self.id_store.get_default(u.serial), v):
+            u.fs = "done"
+        else:
+            u.fs = "write"
+
+    def _failsafe_candidate(self, now: float):
+        """The next fail-safe EEPROM frame, if any (ARCHITECTURE 9).
+
+        Per unit: read back (if enabled) and skip the write when it already
+        holds the value; else the store record decides; write (one broadcast,
+        recorded only after the send succeeded); confirm by read-back, with at
+        most ``WRITE_RETRIES`` further writes per unit."""
         v = self._desired_default_v
         if v is None or not self._default_voltage_ok():
-            return []
-        ready = [s for s, u in self._units.items() if self._is_logged_in(u, now)]
-        if not ready:
-            return []
-        if all(self._has_default(s, v) for s in ready):  # type: ignore[arg-type]
-            return []
-        return ready
-
-    def _wall(self) -> Optional[float]:
-        """Trusted wall-clock time, or None if the clock is implausible."""
-        try:
-            t = float(self.wall_clock())
-        except (TypeError, ValueError, OverflowError):
             return None
-        return t if math.isfinite(t) and t >= MIN_VALID_WALL_S else None
-
-    def _prune_times(self) -> None:
-        """Drop budget timestamps outside the window. With an implausible
-        clock nothing is pruned (conservative: all count)."""
-        wall = self._wall()
-        if wall is None:
-            return
-        win = self.cfg.eeprom_budget_window_s
-        self._write_times = [t for t in self._write_times if abs(wall - t) < win]
-
-    def _budget_room(self, now: float) -> bool:
-        self._prune_times()
-        return (len(self._write_times) < self.cfg.eeprom_write_budget_per_day
-                and not self._lifetime_capped())
-
-    def _lifetime_capped(self) -> bool:
-        return self.id_store.lifetime_writes >= self.cfg.eeprom_lifetime_cap
-
-    def _persisted_interval_ok(self, serials: List[bytes]) -> bool:
-        """Hard guard across restarts: at most one write per serial per
-        ``default_write_min_interval_s`` (persisted wall-clock times)."""
-        wall = self._wall()
-        if wall is None:
-            return True
-        gap = self.cfg.default_write_min_interval_s
-        for s in serials:
-            t = self.id_store.get_default_time(s)
-            if t is not None and abs(wall - t) < gap:
-                return False
-        return True
-
-    def _budget_blocked(self, now: float) -> bool:
-        return bool(self._default_want(now)) and not self._budget_room(now)
-
-    def _default_candidate(self, now: float):
-        # EEPROM wear: written only when the desired value changed or a new
-        # serial appeared; a burst is coalesced into one broadcast write (unit
-        # byte 0 reaches every logged-in rectifier); capped by a rolling budget.
-        ready = self._default_want(now)
-        if not ready:
-            return None
-        if not self._budget_room(now):
-            cfg = self.cfg
-            if (self._budget_logged_at is None
-                    or now - self._budget_logged_at >= cfg.eeprom_budget_log_interval_s):
-                if self._lifetime_capped():
-                    log.error("EEPROM lifetime cap (%d writes) reached; default voltage "
-                              "write refused (use the CLI to write deliberately)",
-                              cfg.eeprom_lifetime_cap)
+        cfg = self.cfg
+        for u in self._units.values():
+            if u.fs == "reading" and now - u.fs_at >= (
+                    CONFIRM_TIMEOUT_S if u.fs_confirm else READBACK_TIMEOUT_S):
+                if u.fs_confirm:
+                    u.fs = "done"               # unconfirmed; failsafe_verified stays None
                 else:
-                    log.error("EEPROM write budget (%d per %.0f s) exhausted; "
-                              "default voltage write skipped",
-                              cfg.eeprom_write_budget_per_day, cfg.eeprom_budget_window_s)
-                self._budget_logged_at = now
+                    self._failsafe_next(u, v)
+            elif u.fs is None and self._settled(u, now):
+                if cfg.readback:
+                    u.fs, u.fs_confirm = "read", False
+                else:
+                    self._failsafe_next(u, v)
+        asking = [u for u in self._units.values() if u.fs == "read"]
+        if asking:
+            def commit_read() -> None:
+                for u in asking:
+                    u.fs, u.fs_at = "reading", now
+            return protocol.read_default_voltage(), commit_read
+        # A broadcast write reaches every logged-in unit, so all must be settled.
+        logged = [u for u in self._units.values() if self._is_logged_in(u, now)]
+        targets = [u for u in logged if u.fs == "write"]
+        if (not targets or any(u.fs == "reading" for u in logged)
+                or not all(self._settled(u, now) for u in logged)):
             return None
-        if (self._default_last_write is not None
-                and now - self._default_last_write < self.cfg.default_write_min_interval_s):
+        if not self.id_store.ensure_saved(now):
+            self._log_blocked(now, "the unit store is unhealthy (unreadable at start "
+                                   "or not saving)")
             return None
-        if not self._persisted_interval_ok(ready):
+        if self._lifetime_capped():
+            self._log_blocked(now, f"EEPROM lifetime cap ({cfg.eeprom_lifetime_cap} writes) "
+                                   "reached; use the CLI to write deliberately")
             return None
-        v = self._desired_default_v
-        frame = protocol.write_default_voltage(v)  # type: ignore[arg-type]
 
-        def commit() -> None:
-            self._default_last_write = now
-            self._eeprom_writes += 1
-            wall = self._wall()
-            if wall is None:
-                # Implausible clock: stamp with the newest known time so the
-                # write is still counted (never pruned on time grounds).
-                stamp = max(self._write_times) if self._write_times else 0.0
-                wall_ts = stamp
-            else:
-                wall_ts = wall
-            self._write_times.append(wall_ts)
-            self.id_store.record_write(ready, v, wall_ts, self._write_times)  # type: ignore[arg-type]
-        return frame, commit
+        def commit_write() -> None:
+            self._external_lifetime += 1
+            self.id_store.record_default([u.serial for u in targets], v)
+            for u in targets:
+                u.fs_writes += 1
+                u.failsafe_verified = None
+                if u.fs_can_read:                    # confirm by reading it back
+                    u.fs, u.fs_confirm = "read", True
+                else:
+                    u.fs = "done"
+        return protocol.write_default_voltage(v), commit_write
+
+    def _log_blocked(self, now: float, msg: str) -> None:
+        if (self._blocked_logged_at is None
+                or now - self._blocked_logged_at >= BLOCKED_LOG_S):
+            log.error("EEPROM default write blocked: %s", msg)
+            self._blocked_logged_at = now
+
+    def _on_default_voltage(self, unit: Unit, msg: protocol.DefaultVoltage) -> None:
+        v = self._desired_default_v
+        if unit.fs != "reading" or v is None:
+            return
+        unit.fs_can_read = True
+        if self._matches(msg.voltage_v, v):
+            if not unit.fs_confirm:
+                self.id_store.record_default([unit.serial], v, wrote=False)
+            unit.fs, unit.failsafe_verified = "done", True
+        elif unit.fs_confirm and unit.fs_writes > WRITE_RETRIES:
+            unit.fs, unit.failsafe_verified = "done", False
+            log.error("EEPROM default read-back mismatch on unit %s (id %s): read %.2f V, "
+                      "wanted %.2f V; giving up, the fail-safe is NOT as intended",
+                      unit.serial.hex(), unit.unit_id, msg.voltage_v, v)
+        else:
+            unit.fs = "write"
 
     def _poll_candidate(self, now: float):
         """Pick the single most overdue poll across all online units."""

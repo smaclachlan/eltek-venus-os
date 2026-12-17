@@ -26,7 +26,7 @@ from flatpack2.shelf import ShelfSnapshot, UnitView
 from flatpack2.window import ScheduleSlot, WindowState
 
 BASE = os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2")
-CFG = config.load(base_dir=BASE)
+CFG = config.replace_interface(config.load(base_dir=BASE, require_interface=False), "can1")
 
 
 def uv(i, **kw):
@@ -121,7 +121,7 @@ def test_offline_unit_still_listed():
     assert p["/Units/1/Online"] == 0 and p["/Connected"] == 1
 
 
-CLOSED = Decision(43.5, 0.0, "schedule_closed", 0, park=True)
+CLOSED = Decision(43.7, 0.0, "schedule_closed", 0, park=True)
 
 
 def test_window_paths_open_and_closed():
@@ -142,13 +142,58 @@ def test_window_paths_open_and_closed():
 
 def test_failsafe_paths_off_and_charge():
     p = build_paths(snap([uv(1)]), DVCC, CFG, 4)
-    assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.5
+    assert p["/Control/FailsafeMode"] == 0 and p["/Control/FailsafeVoltage"] == 43.7
     charge = replace(CFG, failsafe=FailsafeConfig("charge", 52.0))
     p = build_paths(snap([uv(1)]), DVCC, charge, 4)
     assert p["/Control/FailsafeMode"] == 1 and p["/Control/FailsafeVoltage"] == 52.0
     unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
     p = build_paths(snap([uv(1)]), DVCC, unmanaged, 4)
     assert p["/Control/FailsafeMode"] is None and p["/Control/FailsafeVoltage"] is None
+
+
+def test_product_id_is_the_generic_alternator_id():
+    from flatpack2 import dbusservice
+    assert dbusservice.PRODUCT_ID == 0xB091
+    assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/ProductId"] == 0xB091
+
+
+def test_failsafe_verified_path_tristate():
+    def verified(*flags):
+        s = snap([uv(i + 1, failsafe_verified=f) for i, f in enumerate(flags)])
+        return build_paths(s, DVCC, CFG, 4)["/Control/FailsafeVerified"]
+    assert verified(True, True) == 1                    # all known units verified
+    assert verified(True, False) == 0                   # any mismatch
+    assert verified(False, None) == 0
+    assert verified(None, None) is None                 # unverified (no read-back yet)
+    assert verified(True, None) is None                 # partially verified is not verified
+    assert build_paths(empty_snapshot(), DVCC, CFG, 4)["/Control/FailsafeVerified"] is None
+    unmanaged = replace(CFG, failsafe=FailsafeConfig("off", 52.0, managed=False))
+    s = snap([uv(1, failsafe_verified=True)])
+    assert build_paths(s, DVCC, unmanaged, 4)["/Control/FailsafeVerified"] is None
+
+
+def test_store_healthy_path():
+    assert build_paths(snap([uv(1)]), DVCC, CFG, 4)["/Control/StoreHealthy"] == 1
+    p = build_paths(snap([uv(1)], store_healthy=False), DVCC, CFG, 4)
+    assert p["/Control/StoreHealthy"] == 0
+
+
+@pytest.mark.parametrize("reason", ["mode_off", "override_on", "override_off", "schedule_open",
+                                    "schedule_closed", "schedule_unavailable", "no_schedule",
+                                    "clock_invalid"])
+def test_window_reason_values_pass_through(reason):
+    w = WindowState(reason in ("override_on", "schedule_open"), reason)
+    assert build_paths(snap([uv(1)]), DVCC, CFG, 4, w)["/Control/WindowReason"] == reason
+
+
+def test_control_source_zero_current_and_no_voltage():
+    z = Decision(43.7, 0.0, "zero_current", 0, park=True)
+    p = build_paths(snap([uv(1)]), z, CFG, 4, WindowState(True, "schedule_open"))
+    assert p["/Control/Source"] == "zero_current" and p["/State"] == 0
+    nv = Decision(52.0, 30.0, "dvcc_no_voltage", 252)
+    p = build_paths(snap([uv(1)]), nv, CFG, 4)
+    assert p["/Control/Source"] == "dvcc_no_voltage" and p["/ErrorCode"] == 0
+    assert p["/Link/NetworkStatus"] == NETWORK_SLAVE        # link_active unknown: still DVCC
 
 
 def test_link_paths_follow_link_active_not_window():
@@ -191,15 +236,14 @@ def test_slots_from_values():
     v = {f"{PFX}/0/Day": 7, f"{PFX}/0/Start": 3600, f"{PFX}/0/Duration": 21600,
          f"{PFX}/1/Day": -7, f"{PFX}/1/Start": 0, f"{PFX}/1/Duration": 3600,      # disabled
          f"{PFX}/2/Day": 8, f"{PFX}/2/Start": 82800.0, f"{PFX}/2/Duration": 7200,  # float
-         f"{PFX}/3/Day": 1, f"{PFX}/3/Start": None, f"{PFX}/3/Duration": 3600,     # invalid
-         f"{PFX}/4/Day": 0, f"{PFX}/4/Start": 0}                                   # missing
-    assert slots_from_values(v) == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 82800, 7200)]
-    assert slots_from_values({}) == []
+         f"{PFX}/3/Day": 11, f"{PFX}/3/Start": 0, f"{PFX}/3/Duration": 60,         # monthly
+         f"{PFX}/4/Day": -1, f"{PFX}/4/Start": 0, f"{PFX}/4/Duration": 0}
+    # Day 11 is kept (the window warns and disables it); -ve days are dropped.
+    assert slots_from_values(v) == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 82800, 7200),
+                                    ScheduleSlot(11, 0, 60)]
+    assert slots_from_values({}) is None                 # nothing readable: unavailable
     assert slots_from_values({f"{PFX}/0/Day": True, f"{PFX}/0/Start": 0,
-                              f"{PFX}/0/Duration": 1}) == []
-    nan = float("nan")
-    assert slots_from_values({f"{PFX}/0/Day": 7, f"{PFX}/0/Start": nan,
-                              f"{PFX}/0/Duration": 1}) == []
+                              f"{PFX}/0/Duration": 1}) is None
 
 
 def test_parse_sim_schedule():
@@ -233,22 +277,57 @@ class FakeMonitor:
 
 def test_ess_monitor_reports_changes_only():
     fm = FakeMonitor()
-    sched, charge = [], []
-    mon = EssScheduleMonitor(sched.append, charge.append, monitor=fm)
-    assert sched == [[]] and charge == [None]            # services absent: empty / None
+    sched = []
+    mon = EssScheduleMonitor(sched.append, monitor=fm)
+    assert sched == [None]                               # services absent: UNAVAILABLE
     mon.refresh()
-    assert len(sched) == 1 and len(charge) == 1          # unchanged: no callbacks
-    for f, v in (("Day", 7), ("Start", 3600), ("Duration", 21600)):
-        fm.values[("com.victronenergy.settings", f"{PFX}/0/{f}")] = v
-    fm.values[("com.victronenergy.system", "/Control/ScheduledCharge")] = 0
+    assert len(sched) == 1                               # unchanged: no callbacks
+    for n in range(5):                                   # slot 0 enabled, 1..4 disabled
+        for f, v in (("Day", 7 if n == 0 else -7), ("Start", 3600), ("Duration", 21600)):
+            fm.values[("com.victronenergy.settings", f"{PFX}/{n}/{f}")] = v
     mon.refresh()
-    assert sched[-1] == [ScheduleSlot(7, 3600, 21600)] and charge[-1] == 0
+    assert sched[-1] == [ScheduleSlot(7, 3600, 21600)]
     n = len(sched)
     mon.refresh()
     assert len(sched) == n
+    del fm.values[("com.victronenergy.settings", f"{PFX}/3/Start")]   # one value unreadable
+    mon.refresh()
+    assert sched[-1] is None
     fm.values.clear()                                    # services vanish
     mon.refresh()
-    assert sched[-1] == [] and charge[-1] is None
+    assert sched[-1] is None
+
+
+def test_ess_monitor_returning_none_or_raising_means_schedule_unavailable():
+    # the monitor (velib DbusMonitor) returns None for every path: unavailable
+    fm = FakeMonitor()
+    got = []
+    EssScheduleMonitor(got.append, monitor=fm)
+    assert got == [None]
+
+    class Exploding:
+        calls = 0
+
+        def get_value(self, service, path, default=None):
+            Exploding.calls += 1
+            raise RuntimeError("dbus hiccup")
+
+    got2 = []
+    mon = EssScheduleMonitor(got2.append, monitor=Exploding())
+    assert got2 == [None]                                 # never raises; parks
+    mon._changed()                                        # the DbusMonitor callbacks too
+    mon._device_event("svc", "name")
+    assert got2 == [None]
+
+
+def test_slots_from_values_none_when_any_value_missing_or_bad():
+    full = {f"{PFX}/{n}/{f}": v for n in range(5)
+            for f, v in (("Day", -7), ("Start", 0), ("Duration", 0))}
+    assert slots_from_values(full) == []                 # all disabled: known, empty
+    for bad in (None, "x", float("nan")):
+        d = dict(full)
+        d[f"{PFX}/2/Duration"] = bad
+        assert slots_from_values(d) is None
 
 
 def test_helpers():
@@ -298,6 +377,8 @@ res["v"] = call("/Link/ChargeVoltage", 53.0)
 res["i"] = call("/Link/ChargeCurrent", 30.0)
 res["i_again"] = call("/Link/ChargeCurrent", 30.0)
 res["lim_bad"] = call("/Settings/ChargeCurrentLimit", 1e6)
+res["name_boom"] = call("/CustomName", "x")      # callback raises: rejected, process survives
+res["after_boom"] = call("/Link/ChargeCurrent", 31.0)
 res["inst"] = int(get("/DeviceInstance"))
 res["ov_bad"] = call("/Control/Override", 3)
 res["ov_bad_str"] = call("/Control/Override", 1.5)
@@ -312,7 +393,7 @@ res["ov_value"] = int(get("/Control/Override"))
 print(json.dumps(res))
 '''
 
-cfg = config.load(base_dir=%(base)r)
+cfg = config.replace_interface(config.load(base_dir=%(base)r, require_interface=False), "can1")
 policy = ControlPolicy(cfg.limits)
 calls = []
 real = policy.update_link
@@ -325,10 +406,22 @@ class FakeDriver:
     def set_override(self, mode, expires):
         self.calls.append((mode, expires))
 
-mem = MemorySettings(FlatpackDbusService.default_settings(cfg))
+class FlakySettings(MemorySettings):
+    # localsettings that refuses CustomName writes (e.g. the settings service died)
+    def __setitem__(self, key, value):
+        if key == "CustomName":
+            raise OSError("localsettings went away")
+        super().__setitem__(key, value)
+
+mem = FlakySettings(FlatpackDbusService.default_settings(cfg))
+mem["ChargeCurrentLimit"] = 5000.0     # stored before the config's max_current_a was lowered
+mem["EepromLifetimeWrites"] = 7        # wear history kept in localsettings
 mem["Override"] = 2                    # persisted from a previous run
 mem["OverrideExpires"] = 5000          # unix ts
 svc = FlatpackDbusService(cfg, policy, lambda: 1.0, settings=mem, time_fn=lambda: 1000.0)
+# the stored limit is re-clamped to max_current_a at start, in settings and on D-Bus
+assert mem["ChargeCurrentLimit"] == cfg.limits.max_current_a, mem["ChargeCurrentLimit"]
+assert svc._service["/Settings/ChargeCurrentLimit"] == cfg.limits.max_current_a
 drv = FakeDriver()
 svc.bind(drv)
 assert drv.calls == [(2, datetime.fromtimestamp(5000))], drv.calls   # restored at startup
@@ -336,12 +429,17 @@ drv.calls.clear()
 svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0)
 assert svc._service["/Control/Override"] == 2
 assert svc._service["/Control/OverrideExpires"] == 5000
-assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 0
-assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.5
-# EEPROM write count is persisted when the snapshot's count changes
+assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
+assert svc._service["/ProductId"] == 0xB091
+assert svc._service["/Control/StoreHealthy"] == 1 and svc._service["/Control/FailsafeVerified"] is None
+assert svc._service["/Control/FailsafeMode"] == 0 and svc._service["/Control/FailsafeVoltage"] == 43.7
+# The lifetime EEPROM write count is mirrored to localsettings, and only ever grows
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), eeprom_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0)
-assert mem["EepromWrites"] == 3 and svc._service["/Control/EepromWrites"] == 3
+assert mem["EepromLifetimeWrites"] == 7 and svc._service["/Control/EepromWrites"] == 3
+svc.publish(replace(empty_snapshot(), eeprom_writes=9, store_healthy=False),
+            Decision(52.0, 0.0, "startup", 0), 2.5)
+assert mem["EepromLifetimeWrites"] == 9 and svc._service["/Control/StoreHealthy"] == 0
 # BmsPresent follows the policy's link state, not the (closed-window) decision
 real(52.0, 10.0, 2.0)
 svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 3.0)
@@ -363,8 +461,9 @@ assert res["mode_bad"] != 0 and res["mode_ok"] == 0, res
 assert res["fs_ro"] != 0 and res["fsv_ro"] != 0, res      # fail-safe paths are read-only
 assert res["v"] == 0 and res["i"] == 0 and res["i_again"] == 0, res
 assert res["lim_bad"] != 0, res
+assert res["name_boom"] != 0 and res["after_boom"] == 0, res
 assert res["inst"] == 40, res
-assert calls == [(53.0, None), (None, 30.0), (None, 30.0)], calls  # unchanged write notifies
+assert calls == [(53.0, None), (None, 30.0), (None, 30.0), (None, 31.0)], calls  # unchanged write notifies
 assert svc.mode_on is False
 assert res["ov_bad"] != 0 and res["ov_bad_str"] != 0 and res["to_bad"] != 0, res
 assert res["to_ok"] == 0 and res["ov_on"] == 0 and res["ov_on_again"] == 0, res
@@ -417,12 +516,10 @@ for n, (d, st, du) in enumerate([(7, 3600, 21600), (-7, 0, 0), (-7, 0, 0), (-7, 
 settings.register()
 system = VeDbusService("com.victronenergy.system", conn(), register=False)
 system.add_path("/DeviceInstance", 0)
-system.add_path("/Control/ScheduledCharge", 1, writeable=True)
 system.register()
 print("ready", flush=True)
 
 def change():
-    system["/Control/ScheduledCharge"] = 0
     settings[PFX + "/1/Day"] = 8
     settings[PFX + "/1/Start"] = 0
     settings[PFX + "/1/Duration"] = 1800
@@ -443,14 +540,13 @@ from flatpack2.window import ScheduleSlot
 proc = subprocess.Popen([sys.executable, "-c", %(services)r], stdout=subprocess.PIPE, text=True)
 assert proc.stdout.readline().strip() == "ready"
 
-sched, charge = [], []
+sched = []
 loop = GLib.MainLoop()
-mon = EssScheduleMonitor(sched.append, charge.append)
-assert sched[0] == [ScheduleSlot(7, 3600, 21600)] and charge[0] == 1, (sched, charge)
+mon = EssScheduleMonitor(sched.append)
+assert sched[0] == [ScheduleSlot(7, 3600, 21600)], sched
 GLib.timeout_add(3000, loop.quit)
 loop.run()
 proc.terminate()
-assert charge[-1] == 0, charge
 assert sched[-1] == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 0, 1800)], sched
 print("OK")
 """

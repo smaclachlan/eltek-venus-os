@@ -161,7 +161,7 @@ def test_configure_idempotent_when_matching_and_up():
 
 
 @pytest.mark.parametrize("state", [
-    t.LinkState(True, 250000),
+    t.LinkState(False, 250000),
     t.LinkState(False, 125000),
     t.LinkState(True, None),
     t.LinkState(True, 125000, None, "BUS-OFF"),
@@ -171,6 +171,43 @@ def test_configure_reconfigures_when_mismatch(state):
     cfg = t.LinkConfigurator(runner=runner, reader=lambda i: state)
     assert cfg.configure("can1", 125000) is True
     assert len(runner.calls) == 3
+
+
+def test_configure_refuses_up_at_other_bitrate():
+    runner = FakeRunner()
+    cfg = t.LinkConfigurator(runner=runner,
+                             reader=lambda i: t.LinkState(True, 250000, 100, "ERROR-ACTIVE"))
+    with pytest.raises(t.LinkRefused, match="UP at 250000"):
+        cfg.configure("can1", 125000)
+    assert runner.calls == []          # touched nothing
+
+
+def test_configure_forced_reconfigures_up_at_other_bitrate(caplog):
+    runner = FakeRunner()
+    cfg = t.LinkConfigurator(runner=runner, reader=lambda i: t.LinkState(True, 250000),
+                             force_reconfigure=True)
+    assert cfg.configure("can1", 125000) is True
+    assert len(runner.calls) == 3
+    assert "250000" in caplog.text
+
+
+def test_configure_ok_when_down_even_at_other_bitrate():
+    runner = FakeRunner()
+    cfg = t.LinkConfigurator(runner=runner, reader=lambda i: t.LinkState(False, 250000))
+    assert cfg.configure("can1", 125000) is True
+
+
+def test_ensure_refusal_is_logged_and_flagged(caplog):
+    runner = FakeRunner()
+    cfg = t.LinkConfigurator(runner=runner, reader=lambda i: t.LinkState(True, 250000))
+    assert cfg.ensure("can1", 125000, 100, now=0.0) is False
+    assert cfg.is_refused("can1") and runner.calls == []
+    assert "Refusing to configure can1" in caplog.text
+    # Once the link is down (or fixed) the flag clears.
+    cfg2 = t.LinkConfigurator(runner=runner, reader=lambda i: t.LinkState(False))
+    cfg2._refused.add("can1")
+    assert cfg2.ensure("can1", 125000, 100, now=0.0) is True
+    assert not cfg2.is_refused("can1")
 
 
 def test_configure_failure_raises():
@@ -416,3 +453,33 @@ def test_vcan_roundtrip():
     finally:
         a.close()
         b.close()
+
+
+def test_supervisor_does_not_open_refused_interface():
+    from flatpack2.driver import SocketCanSupervisor
+
+    runner = FakeRunner()
+    cfg = t.LinkConfigurator(runner=runner, reader=lambda i: t.LinkState(True, 250000))
+    opened = []
+
+    class FakeTransport:
+        ifname = "can1"
+
+        def close(self):
+            pass
+
+        def open(self):
+            opened.append(1)
+
+    sup = SocketCanSupervisor(FakeTransport(), cfg, 125000, 100, True)
+    assert sup.recover(0.0) is False
+    assert opened == []
+
+
+def test_default_runner_timeout_is_short_and_kills_hung_commands():
+    import time
+    assert t.IP_TIMEOUT_S == 2.0
+    start = time.monotonic()
+    res = t.default_runner(["sleep", "5"], timeout=0.2)
+    assert res.returncode == 127 and "timed out" in res.stderr
+    assert time.monotonic() - start < 2.0

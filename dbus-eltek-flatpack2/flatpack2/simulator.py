@@ -1,5 +1,8 @@
 """Eltek Flatpack2 shelf simulator (dev/test; no hardware needed).
 
+Origin: a Python port of the protocol work and controller behaviour in
+ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
+
 See docs/ARCHITECTURE.md section 6 and docs/PROTOCOL.md. A
 ``SimulatedShelf`` hosts N ``SimulatedRectifier`` objects on one CAN
 transport (a ``LoopbackPair`` end in tests, a ``SocketCanTransport`` on vcan
@@ -270,6 +273,8 @@ class SimulatedRectifier:
                     self.target_v = self.eeprom_default_v
                     self.limit_a = None
                     self._walkin_start = now
+                # Whatever address the unit reported, it takes the one it is
+                # logged in at (the controller's ID), as the real units do.
                 self.unit_id = cmd.unit_id
                 self._last_addressed = now
             return []
@@ -280,7 +285,10 @@ class SimulatedRectifier:
                         and not self.in_walkin(now):
                     self._walkin_start = now
                 self.target_v = cmd.target_v
-                self.limit_a = cmd.current_a
+                # Upstream never sends 0 A and the unit's behaviour at 0 is
+                # undocumented: model the floor, so "no output" is 0.1 A.
+                self.limit_a = (None if cmd.current_a is None
+                                else max(cmd.current_a, p.CURRENT_MIN_A))
                 self.ovp_v = cmd.ovp_v
                 self.ovp_lockout = cmd.target_v > cmd.ovp_v
             return []

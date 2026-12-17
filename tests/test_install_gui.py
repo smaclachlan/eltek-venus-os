@@ -47,15 +47,15 @@ def env(tmp_path):
     o.app = root / "data" / "apps" / "available" / "dbus-eltek-flatpack2"
     o.link = root / "data" / "apps" / "enabled" / "dbus-eltek-flatpack2"
 
-    def run(script, **extra):
-        return subprocess.run(["sh", str(plug / script)], env=dict(e, **extra),
+    def run(script, *args, **extra):
+        return subprocess.run(["sh", str(plug / script), *args], env=dict(e, **extra),
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     o.run = run
     return o
 
 
 def test_install_places_files_and_symlink(env):
-    res = env.run("install-gui.sh")
+    res = env.run("install-gui.sh", "--legacy-apps-dir")
     assert res.returncode == 0, res.stdout
     assert (env.app / "gui-v2" / JSON).read_text() == "prebuilt"
     for name in QML:
@@ -65,9 +65,9 @@ def test_install_places_files_and_symlink(env):
 
 
 def test_install_is_idempotent(env):
-    assert env.run("install-gui.sh").returncode == 0
+    assert env.run("install-gui.sh", "--legacy-apps-dir").returncode == 0
     (env.app / "gui-v2-source" / "stale.qml").write_text("x")
-    res = env.run("install-gui.sh")
+    res = env.run("install-gui.sh", "--legacy-apps-dir")
     assert res.returncode == 0, res.stdout
     assert not (env.app / "gui-v2-source" / "stale.qml").exists()
     assert (env.app / "gui-v2" / JSON).read_text() == "prebuilt"
@@ -76,24 +76,24 @@ def test_install_is_idempotent(env):
 
 def test_install_builds_with_compiler_when_json_missing(env):
     (env.plug / "gui-v2" / JSON).unlink()
-    res = env.run("install-gui.sh", COMPILER=str(env.compiler))
+    res = env.run("install-gui.sh", "--legacy-apps-dir", COMPILER=str(env.compiler))
     assert res.returncode == 0, res.stdout
     built = (env.app / "gui-v2" / JSON).read_text()
     assert built.startswith("built:")
     assert "--appid EltekVenus" in built and "--min-required-version v1.4.4" in built
-    assert built.count("--devicelist 0xA1F2") == 2
+    assert built.count("--devicelist 0xB091") == 2
     assert "PageFlatpack2Overview.qml" in built and "PageFlatpack2Units.qml" in built
 
 
 def test_force_build_ignores_prebuilt(env):
-    res = env.run("install-gui.sh", COMPILER=str(env.compiler), FORCE_BUILD="1")
+    res = env.run("install-gui.sh", "--legacy-apps-dir", COMPILER=str(env.compiler), FORCE_BUILD="1")
     assert res.returncode == 0, res.stdout
     assert (env.app / "gui-v2" / JSON).read_text().startswith("built:")
 
 
 def test_install_fails_without_json_or_compiler(env):
     (env.plug / "gui-v2" / JSON).unlink()
-    res = env.run("install-gui.sh")
+    res = env.run("install-gui.sh", "--legacy-apps-dir")
     assert res.returncode != 0
     assert "compiler" in res.stdout
 
@@ -101,13 +101,13 @@ def test_install_fails_without_json_or_compiler(env):
 def test_install_refuses_non_symlink(env):
     env.link.parent.mkdir(parents=True)
     env.link.mkdir()
-    res = env.run("install-gui.sh")
+    res = env.run("install-gui.sh", "--legacy-apps-dir")
     assert res.returncode != 0
     assert "not a symlink" in res.stdout
 
 
 def test_uninstall_reverses_and_is_idempotent(env):
-    assert env.run("install-gui.sh").returncode == 0
+    assert env.run("install-gui.sh", "--legacy-apps-dir").returncode == 0
     for _ in range(2):
         res = env.run("uninstall-gui.sh")
         assert res.returncode == 0, res.stdout
@@ -132,7 +132,7 @@ def test_vam_route(env):
 
 
 def test_vam_route_replaces_fallback_layout(env):
-    assert env.run("install-gui.sh").returncode == 0
+    assert env.run("install-gui.sh", "--legacy-apps-dir").returncode == 0
     _stub_vam(env)
     assert env.run("install-gui.sh").returncode == 0
     assert not env.link.is_symlink() and not env.app.exists()
@@ -146,10 +146,60 @@ def test_vam_uninstall(env):
     assert env.calls.read_text().splitlines() == ["remove EltekVenus"]
 
 
-def test_vam_without_gxa_falls_back(env):
+def test_vam_without_gxa_fails(env):
     _stub_vam(env)
     (env.plug / "EltekVenus.gxa").unlink()
     res = env.run("install-gui.sh")
-    assert res.returncode == 0, res.stdout
-    assert env.link.is_symlink()
+    assert res.returncode != 0
+    assert "EltekVenus.gxa" in res.stdout
+    assert not env.calls.exists() and not env.link.exists()
+
+
+def test_no_vam_fails_loudly_and_installs_nothing(env):
+    res = env.run("install-gui.sh")
+    assert res.returncode != 0
+    assert "vam" in res.stdout and "--legacy-apps-dir" in res.stdout
+    assert not env.link.exists() and not env.link.is_symlink() and not env.app.exists()
+
+
+def test_unknown_argument_is_refused(env):
+    _stub_vam(env)
+    res = env.run("install-gui.sh", "--bogus")
+    assert res.returncode == 2
     assert not env.calls.exists()
+
+
+def test_legacy_flag_does_not_need_vam_and_ignores_it(env):
+    _stub_vam(env)
+    res = env.run("install-gui.sh", "--legacy-apps-dir")
+    assert res.returncode == 0, res.stdout
+    assert env.link.is_symlink() and not env.calls.exists()
+
+
+def test_uninstall_handles_both_routes(env):
+    assert env.run("install-gui.sh", "--legacy-apps-dir").returncode == 0
+    _stub_vam(env)
+    assert env.run("uninstall-gui.sh").returncode == 0
+    assert env.calls.read_text().splitlines() == ["remove EltekVenus"]
+    assert not env.link.is_symlink() and not env.app.exists()
+
+
+def test_shipped_gxa_and_json_target_generic_alternator():
+    import json
+    import zipfile
+    with open(os.path.join(SRC, "gui-v2", JSON)) as fh:
+        data = json.load(fh)
+    pids = {i["productId"] for i in data["integrations"] if "productId" in i}
+    assert pids == {"0xB091"}
+    with zipfile.ZipFile(os.path.join(SRC, "EltekVenus.gxa")) as z:
+        assert json.loads(z.read("gxapp.json"))["Version"] == "0.3.0"
+
+
+def test_qml_gates_on_process_name_and_has_verified_row():
+    over = open(os.path.join(SRC, "qml", "PageFlatpack2Overview.qml")).read()
+    units = open(os.path.join(SRC, "qml", "PageFlatpack2Units.qml")).read()
+    for text in (over, units):
+        assert "/Mgmt/ProcessName" in text and '"dbus-eltek-flatpack2"' in text
+    assert "/Control/FailsafeVerified" in over and "unverified" in over
+    assert "PluginAccessLevel.User" not in over and "PluginAccessLevel.Installer" in over
+    assert "soc_target" not in over
