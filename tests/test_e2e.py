@@ -21,7 +21,7 @@ class Rig:
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
         self.shelf = ShelfManager(ShelfConfig(default_voltage_v=default_voltage_v),
-                                  IdStore.in_memory(), wall_clock=lambda: 1.8e9 + self.now)
+                                  IdStore.in_memory())
         self.policy = ControlPolicy(limits or Limits())
         self.now = 0.0
         self.driver_running = True

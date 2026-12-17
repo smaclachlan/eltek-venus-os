@@ -24,8 +24,7 @@ class Rig:
         self.units = make_units(n_units, ack_park=ack_park)
         self.battery = BatteryModel(ocv=ocv, r_int=0.01)
         self.sim = SimulatedShelf(sim_end, self.units, self.battery)
-        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory(),
-                                  wall_clock=lambda: 1.8e9 + self.now)
+        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory())
         self.shelf.set_default_voltage(failsafe_v)
         self.now = 0.0
         self.driver_running = True

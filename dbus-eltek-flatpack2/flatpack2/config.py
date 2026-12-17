@@ -64,9 +64,10 @@ class FailsafeConfig:
     """Comms-failure fail-safe: the EEPROM default voltage (ARCHITECTURE 7.3a)."""
     mode: str = "off"                 # 'off' | 'charge'
     charge_voltage_v: float = 52.0
-    #: Try to read the written EEPROM default back (experimental frame, not
-    #: bench-verified; /Control/FailsafeVerified stays 0 until it confirms).
-    verify_readback: bool = False
+    #: Read the EEPROM default back before and after writing it (experimental
+    #: frame, not bench-verified; /Control/FailsafeVerified stays None until it
+    #: confirms).
+    readback: bool = False
     #: False only for a legacy empty ``[shelf] default_voltage``: the driver
     #: then never writes the EEPROM default.
     managed: bool = True
@@ -122,14 +123,20 @@ def _str(s: str) -> str:
     return s.strip()
 
 
+# Removed keys (the EEPROM budget/interval guards): still parsed so an old
+# config starts, then dropped with a warning (see _drop_deprecated).
+_DEPRECATED_SHELF = {"eeprom_write_budget_per_day": _int}
+_DEPRECATED_TIMING = {"default_write_min_interval_s": _float}
+
 # section -> key -> converter
 _SCHEMA = {
     "can": {"interface": _str, "bitrate": _int, "configure_link": _bool, "restart_ms": _int,
             "force_reconfigure": _bool},
     "shelf": {"max_units": _int, "units_file": _str, "default_voltage": _str,
               "max_unit_current": _float, "park_voltage_v": _float,
-              "eeprom_write_budget_per_day": _int, "eeprom_lifetime_cap": _int},
-    "failsafe": {"mode": _str, "charge_voltage": _float, "verify_readback": _bool},
+              "eeprom_lifetime_cap": _int, **_DEPRECATED_SHELF},
+    "failsafe": {"mode": _str, "charge_voltage": _float, "readback": _bool,
+                 "verify_readback": _bool},
     "window": {"respect_ess_soc_target": _bool, "no_schedule_policy": _str},
     "limits": {f.name: (_bool if f.type in (bool, "bool") else _float) for f in fields(Limits)},
     "timing": {"login_refresh_s": _float, "enum_interval_s": _float,
@@ -137,7 +144,7 @@ _SCHEMA = {
                "alarm_poll_s": _float, "alarm_poll_active_s": _float, "stale_s": _float,
                "max_frames_per_tick": _int, "park_keepalive_s": _float,
                "release_repeats": _int, "release_spacing_s": _float,
-               "default_write_min_interval_s": _float},
+               **_DEPRECATED_TIMING},
 }  # type: Dict[str, Dict[str, Callable[[str], object]]]
 
 
@@ -172,6 +179,16 @@ def _typed(parser: configparser.ConfigParser) -> Dict[str, Dict[str, object]]:
     return out
 
 
+def _drop_deprecated(data: Dict[str, Dict[str, object]]) -> None:
+    for section, keys in (("shelf", _DEPRECATED_SHELF), ("timing", _DEPRECATED_TIMING)):
+        for key in keys:
+            if key in data.get(section, {}):
+                del data[section][key]
+                log.warning("[%s] %s is DEPRECATED and ignored: EEPROM writes are now "
+                            "limited by read-back and eeprom_lifetime_cap only. "
+                            "Delete the line from config.ini", section, key)
+
+
 def _failsafe(data: Dict[str, object], legacy: Optional[str],
               limits: Limits) -> FailsafeConfig:
     """Build the [failsafe] config; ``legacy`` is the raw [shelf] default_voltage
@@ -202,7 +219,10 @@ def _failsafe(data: Dict[str, object], legacy: Optional[str],
     if not (lo <= volts <= hi):  # also rejects NaN
         raise ConfigError(f"[failsafe] charge_voltage must be within {lo}..{hi} V "
                           "([limits] max_voltage_v)")
-    return FailsafeConfig(mode, volts, bool(data.get("verify_readback", False)), managed)
+    if "verify_readback" in data:
+        log.warning("[failsafe] verify_readback is DEPRECATED: use 'readback'")
+    readback = bool(data.get("readback", data.get("verify_readback", False)))
+    return FailsafeConfig(mode, volts, readback, managed)
 
 
 def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> Config:
@@ -212,6 +232,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     callers that supply the interface another way (``--interface``, simulation).
     """
     data = _typed(parser)
+    _drop_deprecated(data)
     can_d = data.get("can", {})
     shelf_d = data.get("shelf", {})
     limits_d = data.get("limits", {})
@@ -248,13 +269,12 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     if not 0 < unit_a < 6553.4:
         raise ConfigError("[shelf] max_unit_current must be > 0")
 
-    park_d = {k: shelf_d[k] for k in ("park_voltage_v", "eeprom_write_budget_per_day",
-                                      "eeprom_lifetime_cap") if k in shelf_d}
+    park_d = {k: shelf_d[k] for k in ("park_voltage_v", "eeprom_lifetime_cap") if k in shelf_d}
     try:
         shelf = ShelfConfig(max_voltage_v=limits.max_voltage_v,
                             ovp_voltage_v=limits.ovp_voltage_v,
                             max_unit_current_a=unit_a, default_voltage_v=failsafe.voltage_v,
-                            verify_readback=failsafe.verify_readback,
+                            readback=failsafe.readback,
                             **park_d, **timing_d)  # type: ignore[arg-type]
     except TypeError as exc:  # pragma: no cover - schema guards this
         raise ConfigError(str(exc)) from exc
@@ -270,13 +290,9 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     _check_keepalive_timing(shelf)
     if shelf.release_repeats < 1:
         raise ConfigError("[timing] release_repeats must be >= 1")
-    if shelf.default_write_min_interval_s < 0:
-        raise ConfigError("[timing] default_write_min_interval_s must be >= 0")
     if not protocol.PARK_VOLTAGE_MIN <= shelf.park_voltage_v <= protocol.PARK_VOLTAGE_MAX:
         raise ConfigError(f"[shelf] park_voltage_v must be within "
                           f"{protocol.PARK_VOLTAGE_MIN}..{protocol.PARK_VOLTAGE_MAX} V")
-    if shelf.eeprom_write_budget_per_day < 1:
-        raise ConfigError("[shelf] eeprom_write_budget_per_day must be >= 1")
     if shelf.eeprom_lifetime_cap < 1:
         raise ConfigError("[shelf] eeprom_lifetime_cap must be >= 1")
 

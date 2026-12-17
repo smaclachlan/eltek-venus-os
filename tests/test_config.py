@@ -59,18 +59,18 @@ def test_window_defaults():
     assert w.no_schedule_policy == "off" and not hasattr(w, "respect_ess_soc_target")
     assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_default_voltage_v")
     assert cfg.shelf.park_voltage_v == 45.6
-    assert cfg.shelf.eeprom_write_budget_per_day == 4 and cfg.shelf.eeprom_lifetime_cap == 100
+    assert cfg.shelf.eeprom_lifetime_cap == 100
     assert cfg.shelf.park_keepalive_s == 3.5 and cfg.shelf.release_repeats == 3
 
 
 def test_window_overrides(tmp_path):
     cfg = load_with(tmp_path, "[window]\nno_schedule_policy = on\n"
-                              "[shelf]\npark_voltage_v = 46\neeprom_write_budget_per_day = 4\n"
+                              "[shelf]\npark_voltage_v = 46\n"
                               "eeprom_lifetime_cap = 20\n"
                               "[timing]\npark_keepalive_s = 2.5\nrelease_repeats = 2\n")
     assert cfg.window.no_schedule_policy == "on"
     assert cfg.shelf.eeprom_lifetime_cap == 20
-    assert cfg.shelf.park_voltage_v == 46.0 and cfg.shelf.eeprom_write_budget_per_day == 4
+    assert cfg.shelf.park_voltage_v == 46.0
     assert cfg.shelf.park_keepalive_s == 2.5 and cfg.shelf.release_repeats == 2
 
 
@@ -150,7 +150,6 @@ def test_legacy_empty_default_voltage_never_writes(tmp_path, caplog):
     ("[window]\neeprom_swap = true\n", "unknown key"),
     ("[window]\noff_default_voltage_v = 44\n", "unknown key"),
     ("[shelf]\npark_voltage_v = 30\n", "park_voltage_v"),
-    ("[shelf]\neeprom_write_budget_per_day = 0\n", "eeprom_write_budget_per_day"),
     ("[shelf]\neeprom_lifetime_cap = 0\n", "eeprom_lifetime_cap"),
     ("[timing]\nrelease_repeats = 0\n", "release_repeats"),
 ])
@@ -226,12 +225,23 @@ def test_units_file_defaults_to_the_shelf_store_path_and_migrates_legacy(tmp_pat
     assert old.legacy_units_file is None          # already the old place: nothing to migrate
 
 
-def test_verify_readback_option(tmp_path):
-    assert load_defaults().failsafe.verify_readback is False
-    assert load_defaults().shelf.verify_readback is False
-    cfg = load_with(tmp_path, "[failsafe]\nverify_readback = true\n")
-    assert cfg.failsafe.verify_readback is True and cfg.shelf.verify_readback is True
+def test_readback_option_and_deprecated_alias(tmp_path, caplog):
+    assert load_defaults().failsafe.readback is False
+    assert load_defaults().shelf.readback is False
+    cfg = load_with(tmp_path, "[failsafe]\nreadback = true\n")
+    assert cfg.failsafe.readback is True and cfg.shelf.readback is True
     assert cfg.failsafe.mode == "off" and cfg.failsafe_voltage == 43.7
+    cfg = load_with(tmp_path, "[failsafe]\nverify_readback = true\n")
+    assert cfg.shelf.readback is True and "verify_readback is DEPRECATED" in caplog.text
+
+
+def test_dropped_eeprom_guards_are_deprecated_and_ignored(tmp_path, caplog):
+    cfg = load_with(tmp_path, "[shelf]\neeprom_write_budget_per_day = 0\n"
+                              "[timing]\ndefault_write_min_interval_s = -5\n")
+    assert not hasattr(cfg.shelf, "eeprom_write_budget_per_day")
+    assert not hasattr(cfg.shelf, "default_write_min_interval_s")
+    assert "eeprom_write_budget_per_day is DEPRECATED" in caplog.text
+    assert "default_write_min_interval_s is DEPRECATED" in caplog.text
 
 
 def test_zero_current_hysteresis_keys(tmp_path):

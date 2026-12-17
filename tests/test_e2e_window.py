@@ -29,8 +29,7 @@ class DayRig:
         self.battery = BatteryModel(ocv=51.0, r_int=0.01)
         self.sim = SimulatedShelf(self.pair.simulator, self.units, self.battery)
         self.policy = ControlPolicy(Limits())
-        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory(),
-                                  wall_clock=lambda: self.wall.timestamp())
+        self.shelf = ShelfManager(ShelfConfig(), IdStore.in_memory())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy, lambda *a: None,
             window=WindowController(WindowConfig()), wall_clock=lambda: self.wall,
