@@ -848,11 +848,15 @@ class ShelfManager:
 
     def _carrying_units(self, now: float) -> List[Unit]:
         """Units that share the output current: every logged-in, unparked
-        unit, whether or not a status frame arrived recently (a brief status
-        gap must not raise the per-unit share above the total). Parked units
-        (commanded) carry nothing."""
+        unit that also sent a status frame within ``login_valid_s``. A brief
+        status gap (< login_valid_s) must not raise the per-unit share above the
+        total, but a unit silent for longer (still being logged in only because
+        we keep refreshing it for ``login_seen_window_s``) stops counting, so
+        the remaining units take its share. Parked units carry nothing."""
         return [u for u in self._units.values()
-                if not u.parked and self._is_logged_in(u, now)]
+                if not u.parked and self._is_logged_in(u, now)
+                and u.last_status_at is not None
+                and now - u.last_status_at <= self.cfg.login_valid_s]
 
     # -- internals -----------------------------------------------------------
 

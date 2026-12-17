@@ -394,6 +394,23 @@ def test_divisor_counts_logged_in_unparked_units():
     assert sp(tick_frames(m, 3.0, 0x05FF4004)[0])[0] == 15.0
 
 
+def test_divisor_drops_a_unit_silent_longer_than_login_valid_s():
+    m, _ = online_shelf(2)
+    m.set_output(52.0, 40.0)
+    m.on_frame(status(1), 0.5)
+    m.on_frame(status(2), 0.5)
+    for t in (3.0, 6.0, 9.0, 12.0):               # unit 2 goes silent; unit 1 keeps reporting
+        m.on_frame(status(1), t)
+        m.tick(t)                                 # logins keep being refreshed for both
+    assert m._is_logged_in(m.units[S2], 12.0)
+    assert len(m._carrying_units(12.4)) == 2      # 11.9 s since its last status: counted
+    m.on_frame(status(1), 13.0)
+    assert [u.serial for u in m._carrying_units(13.0)] == [S1]       # 12.5 s > login_valid_s
+    assert sp(tick_frames(m, 14.0, 0x05FF4004)[0])[0] == 40.0
+    m.on_frame(status(2), 14.5)                   # it speaks again: counted again
+    assert sp(tick_frames(m, 15.5, 0x05FF4004)[0])[0] == 20.0
+
+
 def test_carrying_units_excludes_parked():
     m, _ = online_shelf(2)
     m.units[S2].parked = True
