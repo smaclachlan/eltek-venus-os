@@ -1,0 +1,245 @@
+# dbus-eltek-flatpack2: architecture and specification
+
+A Venus OS (Victron GX) driver that controls a shelf of Eltek Flatpack2
+rectifiers over CAN. It publishes the shelf as a DVCC-managed
+`com.victronenergy.alternator` service, so the battery BMS's charge
+voltage and current limits (CVL/CCL) steer the rectifiers automatically.
+
+This document is the contract for the implementation. Change it here first
+if a design decision changes.
+
+Protocol reference: `docs/PROTOCOL.md` (ported from
+[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome),
+MIT, with attribution).
+
+---
+
+## 1. Decisions (agreed with the owner)
+
+| # | Decision |
+|---|----------|
+| D1 | Publish as `com.victronenergy.alternator.<id>`. DVCC writes `/Link/ChargeVoltage` and `/Link/ChargeCurrent`, and divides the CCL between controllable chargers. |
+| D2 | CAN interface is **switchable**. v1 targets the Cerbo GX's spare VE.Can port (its GX profile set to *Disabled*, the driver sets 125 kbit/s itself). An external gs_usb/slcan adapter must work by config change only. |
+| D3 | Fail-safe: the driver writes a **safe EEPROM default voltage** to the rectifiers. That is the voltage they revert to (at full current) when the controller stops. |
+| D4 | v1 = discovery, login, telemetry, DVCC setpoints, alarms, simulator. **Phase 2** = efficiency parking and duty rotation. Design so parking slots in without restructuring. |
+| D5 | Python 3, `velib_python`, GLib mainloop, daemontools service, code in `/data`. Stdlib `socket.AF_CAN` only; no python-can. Target **Python 3.8+ syntax** (no `match`, no runtime `X | Y` unions, no `dataclass(slots=)`). |
+
+---
+
+## 2. Repository layout
+
+```
+dbus-eltek-flatpack2/            # what gets installed to /data/etc/dbus-eltek-flatpack2
+  dbus-eltek-flatpack2.py        # entry point (thin: parse args, build objects, run mainloop)
+  flatpack2/
+    __init__.py
+    protocol.py                  # pure codec: no IO, no time, no globals
+    transport.py                 # CAN transports + link configuration + interface resolution
+    shelf.py                     # ShelfManager: unit registry + login/poll state machine (pure, clock injected)
+    control.py                   # ControlPolicy: DVCC/standalone/fallback -> (voltage, current)
+    dbusservice.py               # velib_python glue: service paths, localsettings
+    config.py                    # config.ini loading + validation
+    simulator.py                 # Flatpack2 shelf simulator (in-process and on a socket)
+  config.default.ini
+  service/run
+  service/log/run
+  install.sh  uninstall.sh  restart.sh
+  tools/flatpack2-cli.py         # commissioning/diagnostics: scan, info, sniff, set-default-voltage
+ext/velib_python/                # git submodule (dev/tests only; on device use the system copy)
+tests/                           # pytest; must pass with no CAN hardware and no D-Bus
+docs/ARCHITECTURE.md  docs/PROTOCOL.md  docs/INSTALL.md  docs/COMMISSIONING.md
+.github/workflows/ci.yml
+```
+
+Dependency direction: `protocol` <- `shelf`, `simulator` ; `shelf` + `control` <- `dbusservice` <- entry point.
+`transport` depends only on `protocol.Frame`. **Nothing below `dbusservice` imports dbus, gi or velib.**
+
+---
+
+## 3. Module contracts
+
+### 3.1 `protocol.py` (pure)
+
+```python
+@dataclass(frozen=True)
+class Frame:
+    can_id: int        # 29-bit
+    data: bytes        # 0..8 bytes
+    # always extended (EFF)
+```
+
+All IDs and payloads are as in PROTOCOL.md. Scaling: voltage centivolts
+(int), current deci-amps (int), temperatures in °C. Expose engineering units
+(float V/A) only on decoded dataclasses.
+
+Encoders (return `Frame`):
+- `login(unit_id: int, serial: bytes) -> Frame`: ID `0x05004800 | (unit_id << 2)`, data = serial(6) + `00 00`.
+- `setpoint(current_a: Optional[float], measured_v: float, target_v: float, ovp_v: float) -> Frame`: ID `0x05FF4004`, all fields LE16. `current_a=None` means `FF FF`. Clamp and validate: raise `ValueError` on out-of-range input (voltage 0..65.535; current 0..6553.4).
+- `enumeration_prompt() -> Frame`: `0x0500BC02`, `6D 30 00`.
+- `read_capability(unit_id) -> Frame`: `0x05XX9C00`, `20 01 00`.
+- `read_identity(unit_id, selector) -> Frame`: `0x05XXBC00`, `50 <sel> 00`.
+- `read_warnings(unit_id) / read_alarms(unit_id) -> Frame`: `0x05XXBFFC`, `08 04 00` / `08 08 00`.
+- `write_default_voltage(voltage_v) -> Frame`: `0x05009C00`, `29 15 00 <V*100 LE16>`. Range-check: 43.5..57.6 V.
+- Phase 2 (implement now, unused in v1): `park(unit_id, voltage_v)` and `release(unit_id)` (`0x05XXAC02`).
+
+Decoder: `decode(frame) -> Optional[Message]` returns one of these frozen dataclasses, or `None` for frames outside class 0x05 or unrecognised:
+- `Hello(serial: bytes, prefix: int)` for `1B`/`1C` on `0x0500XXXX`.
+- `LoginRequest(unit_id: int, serial: bytes)` on `0x05XX4400` (also the enumeration reply).
+- `Status(unit_id, state: int, intake_c, current_a, voltage_v, input_vac, exhaust_c)` on `0x05XX40YY`, with YY in {04,08,0C,10}. **Plausibility clamp**: voltage outside 0..70 V gets `voltage_v=None`; never raise.
+- `Capability(unit_id, max_current_a)`: responses `23 01 00 <LE16>` from 9C00 or 9FFC.
+- `IdentityChunk(unit_id, selector, seq, payload)`. Also provide `IdentityAssembler` to reassemble the multi-frame ASCII strings (seq descends, bit7 set on first chunk).
+- `AlarmBits(unit_id, kind: 'warning'|'alarm', bits: int)`.
+- `ParkAck(unit_id, voltage_v)` on `AC00`.
+
+Also: `ALARM_BIT_NAMES: Dict[int,str]` and `describe_bits(bits) -> List[str]`, plus `STATE_NORMAL=0x04, STATE_WARNING=0x08, STATE_ALARM=0x0C, STATE_WALKIN=0x10`.
+
+Where PROTOCOL.md is ambiguous, read the ESPHome YAML
+(`esphome/m5stack-eltek-shelf.yaml` upstream) and note the source of the
+behaviour in a code comment. Examples: which 9FFC op/selector, which ID bits encode the hello's XXXX.
+
+### 3.2 `transport.py`
+
+```python
+class CanTransport(Protocol):           # abstract base
+    def open(self) -> None
+    def close(self) -> None
+    def fileno(self) -> int              # for GLib.io_add_watch
+    def send(self, frame: Frame) -> bool # False on ENOBUFS/EAGAIN (logged, rate-limited)
+    def recv_all(self) -> List[Frame]    # non-blocking drain
+```
+
+Implementations:
+- `SocketCanTransport(ifname, bitrate=None, configure_link=False, restart_ms=100)`: raw `AF_CAN`/`CAN_RAW`, non-blocking. Kernel filter on class 0x05 (`can_id 0x05000000 / mask 0x1F000000 | CAN_EFF_FLAG`). Enable error frames and log bus-off. If `configure_link`, call `LinkConfigurator` before binding.
+- `LinkConfigurator.configure(ifname, bitrate, restart_ms)`: runs `ip link set <if> down`, then `ip link set <if> type can bitrate N restart-ms M`, then `ip link set <if> up`. **It is idempotent**: read `/sys/class/net/<if>/...` or `ip -details link show` first, and skip if the bitrate already matches and the link is up. Command runner is injectable for tests.
+- `resolve_interface(spec: str) -> str`: `spec` is either a literal name (`can0`, `can1`, `vcan0`) or a selector `driver:gs_usb` / `driver:slcan` that matches `/sys/class/net/*/device/driver` (symlink basename). Must raise a clear error if zero or more than one match. The sysfs root is injectable for tests.
+- `LoopbackPair()`: in-memory pair of transports (driver end and simulator end) for tests. `fileno()` may be a `socket.socketpair` so GLib can watch it.
+
+**Venus specifics (onboard VE.Can, D2):** the GX GUI/venus-platform owns the
+bitrate of ports with an active profile. The port's profile must be set to
+**Disabled** in *Settings -> Services -> VE.Can port*. The driver then
+configures 125 kbit/s itself. If the link later goes down or the bitrate
+changes under us, log it, reconfigure (rate-limited to once per 30 s), and
+carry on. This is a **hardware verification item**: see section 8.
+
+### 3.3 `shelf.py` (pure state machine, clock injected)
+
+```python
+class ShelfManager:
+    def __init__(self, cfg: ShelfConfig, id_store: IdStore)
+    def on_frame(self, frame: Frame, now: float) -> List[Frame]   # replies to send immediately (e.g. login)
+    def tick(self, now: float) -> List[Frame]                     # periodic work
+    def set_output(self, voltage_v: float, total_current_a: Optional[float]) -> None
+    @property units -> Dict[bytes, Unit]      # keyed by serial
+    def snapshot(self) -> ShelfSnapshot       # immutable aggregate for the D-Bus layer
+```
+
+Behaviour (timings from PROTOCOL.md section 8; all in `ShelfConfig`, defaults below):
+- **Discovery**: on `Hello` or `LoginRequest`, register the unit (serial). Assign `unit_id` via `IdStore`. Respect a unit's existing ID if it arrives on `0x05XX4400` with XX != 0; otherwise allocate the lowest free 1..0x3F. Persist the serial->id map (JSON file, atomic write; path configurable, default `/data/etc/dbus-eltek-flatpack2/units.json`).
+- **Login**: send `login()` for every known unit on discovery and every `login_refresh_s=5`. Expiry on the rectifier side is about 15 s.
+- **Enumeration prompt**: at startup, then every `enum_interval_s=30`.
+- **Setpoint broadcast** every `setpoint_interval_s=1.0` once at least one unit is logged in. measured_v = median of fresh units' voltages (fallback: target). Current field = `total_current / n_carrying_units` (D4: all units carry in v1), capped at each unit's last known capability. `None` = no limit (`FF FF`) only if config allows it; the default sends the configured max.
+- **Polling**: capability every `capability_interval_s=30` per unit. Identity once per unit (model, part number, build date). Warnings/alarms when status state is 08/0C, and every `alarm_poll_s=30` otherwise.
+- **Staleness**: a unit with no `Status` for `stale_s=5` is `online=False`. Remove it from the active count, but keep it in the registry.
+- **Default-voltage (D3)**: if `cfg.default_voltage_v` is set, send `write_default_voltage()` once per process lifetime after the first unit logs in, and again when a new serial is discovered. EEPROM wear note in the code. Never send it if the value is outside 43.5..57.6 V or above `cfg.max_voltage_v`.
+- Snapshot aggregates: total current, bus voltage (median), total power, AC input V (mean), max temperatures, worst state, OR of alarm/warning bits, online count, total available capability.
+- **Phase-2 hook**: `Unit.parked: bool` (always False in v1), and the carrying-unit set is computed by one method `_carrying_units()` that phase 2 overrides.
+
+### 3.4 `control.py` (pure)
+
+```python
+class ControlPolicy:
+    def __init__(self, limits: Limits)
+    def update_link(self, charge_voltage: Optional[float], charge_current: Optional[float], now: float)
+    def decide(self, now: float, mode_on: bool, user_current_limit: float) -> Decision
+# Decision(voltage_v, current_a, source: 'dvcc'|'standalone'|'fallback'|'off', state: int)
+```
+
+Rules, in priority order:
+1. `mode_on=False` -> voltage = `limits.off_voltage_v` (default 43.5 V, below any LFP/Li bank's resting voltage, so the rectifier sources ~0 A), current = minimum. source `off`, state 0. (Phase 2 replaces this with parking.)
+2. A DVCC write was seen within `link_timeout_s` (default 90 s; Victron requires ChargeCurrent rewritten at least every 60 s): voltage = `min(link_voltage, max_voltage_v)`, current = `min(link_current, user_current_limit, max_current_a)`. source `dvcc`, state 252 (External control).
+3. DVCC has *never* written since start and `limits.standalone_allowed`: use configured `standalone_voltage_v` / `standalone_current_a`. source `standalone`, state 3 (Bulk).
+4. Otherwise (link went stale): `fallback_voltage_v` / `fallback_current_a`. source `fallback`, state 2 (Fault) with an error code.
+- **Invariants (must have tests)**: the output voltage is never above `max_voltage_v`, never below 43.5; current is never above `max_current_a`; NaN/None inputs never propagate.
+- Defaults: `max_voltage_v=53.5`, `ovp_voltage_v=55.5` (must be >= max+1.0, else config error), `fallback_voltage_v=52.0`, `fallback_current_a=10`, `standalone_allowed=False`.
+
+### 3.5 `dbusservice.py`
+
+Service: `com.victronenergy.alternator.eltek_<ifname>` (e.g. `eltek_can1`), registered with `register=False` and then `.register()` after all paths are added.
+
+Mandatory/generic paths: `/Mgmt/ProcessName`, `/Mgmt/ProcessVersion`, `/Mgmt/Connection` (`"CAN <ifname> 125k"`), `/DeviceInstance`, `/ProductId` (0xA1F2, a placeholder third-party id, documented), `/ProductName` "Eltek Flatpack2 shelf", `/CustomName` (writable, persisted), `/FirmwareVersion`, `/Serial` (first unit's serial or a shelf id), `/Connected` (1 if >=1 unit online).
+
+Alternator paths: `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power`, `/Dc/0/Temperature` (max exhaust temp), `/State`, `/ErrorCode`, `/Mode` (writable 1/4, persisted), `/Link/NetworkMode` (writable), `/Link/ChargeVoltage` (writable), `/Link/ChargeCurrent` (writable), `/Link/NetworkStatus`, `/Settings/ChargeCurrentLimit` (writable, persisted; default = configured max), `/Settings/BmsPresent`, `/Settings/DeviceFunction` = 0, `/Settings/OutputBattery` = 0, `/Alarms/LowVoltage`, `/Alarms/HighVoltage`, `/Alarms/HighTemperature` (0/1/2), `/History/EnergyOut` (kWh, integrated, persisted every 15 min).
+
+Writes to `/Link/*` are accepted via the `onchangecallback` and forwarded to `ControlPolicy.update_link` with a timestamp. *Every* write refreshes the timestamp, even if the value is unchanged. velib calls the callback for every SetValue, so verify this.
+
+Custom diagnostic paths (not shown by GUI; useful via dbus-spy/MQTT/Node-RED): `/Units/Count`, `/Units/<n>/Serial`, `/Units/<n>/Id`, `/Units/<n>/Online`, `/Units/<n>/Voltage`, `/Units/<n>/Current`, `/Units/<n>/AcVoltage`, `/Units/<n>/TempIntake`, `/Units/<n>/TempExhaust`, `/Units/<n>/State`, `/Units/<n>/Warnings`, `/Units/<n>/Alarms`, `/Units/<n>/AlarmText`, `/Units/<n>/MaxCurrent`, `/Units/<n>/Model`, `/Units/<n>/PartNumber`. Use slots 0..N-1 sized to `max_units` (config, default 4), pre-created.
+`/Control/Source` (dvcc/standalone/fallback/off), `/Control/TargetVoltage`, `/Control/TargetCurrent`.
+
+Settings (localsettings via `SettingsDevice`), under `/Settings/Devices/eltek_flatpack2_<ifname>/`: `ClassAndVrmInstance` (default `alternator:40`, using the standard Venus instance mechanism), `CustomName`, `Mode`, `ChargeCurrentLimit`, `EnergyOut`.
+
+Static config (needs a restart) lives in `config.ini`: interface, bitrate, configure_link, max_units, voltage/current limits, default_voltage, timings.
+
+Mapping from ShelfSnapshot+Decision to the path dict must be a **pure function** (`build_paths(snapshot, decision, cfg) -> Dict[str, Any]`) with unit tests. The velib class only applies the dict.
+
+### 3.6 Entry point / mainloop
+
+- Locate velib: try `/opt/victronenergy/dbus-systemcalc-py/ext/velib_python`, then the repo's `ext/velib_python`.
+- `GLib.io_add_watch(transport.fileno(), IN, ...)`: drain `recv_all`, feed `shelf.on_frame`, send replies.
+- `GLib.timeout_add(100, tick)`: `shelf.tick(now)`, `policy.decide(now)`, `shelf.set_output(...)`, update D-Bus at 1 Hz.
+- Use `time.monotonic()`. Callbacks wrapped with velib `exit_on_error`: crash the process on unexpected exceptions and let daemontools restart it.
+- If no unit is seen for 60 s after start, keep running (`/Connected=0`); don't exit-loop.
+- CLI args: `--config`, `--interface` override, `--simulate N` (runs an in-process simulator on a LoopbackPair: dev mode without hardware), `--debug`.
+
+### 3.7 Packaging
+
+- Installed to `/data/etc/dbus-eltek-flatpack2/`. `install.sh` symlinks `service/` to `/service/dbus-eltek-flatpack2` and adds an idempotent line to `/data/rc.local` that re-runs the symlink step after firmware updates. It chmods scripts. `uninstall.sh` reverses this. `restart.sh` uses `svc -t`.
+- `service/run`: `exec 2>&1; exec python3 /data/etc/dbus-eltek-flatpack2/dbus-eltek-flatpack2.py`.
+- `service/log/run`: `exec multilog t s25000 n4 /var/log/dbus-eltek-flatpack2`.
+- Layout must also work as a kwindrem SetupHelper package later (phase 2): keep install logic in `install.sh`.
+
+### 3.8 `tools/flatpack2-cli.py`
+
+`scan` (listen + enumeration prompt, print units), `info <serial|id>` (identity, capability, alarms), `sniff` (decoded live view), `set-default-voltage <V> --yes-i-understand` (refuses without the flag, refuses out of range). It must refuse to run if the daemon is running on the same interface (check `svstat` / a pidfile lock), unless `--force` is given.
+
+---
+
+## 4. Safety invariants (review checklist)
+
+1. No commanded voltage above `max_voltage_v`, ever, from any source, including the EEPROM default.
+2. `ovp_voltage_v >= max_voltage_v + 1.0`: config validation fails at start otherwise.
+3. DVCC link stale -> fallback limits, visible on D-Bus (`/State`=2, `/ErrorCode`, `/Control/Source`).
+4. Implausible telemetry is clamped/ignored, never turned into control input.
+5. Process crash -> rectifiers drop to the EEPROM default voltage (D3). That is why the default voltage is written.
+6. Never transmit anything other than the frames listed in protocol.py (no probing in normal operation).
+
+## 5. Testing
+
+- `pytest` with no hardware: codec round-trips and golden frames from PROTOCOL.md examples; shelf state machine with an injected clock; control-policy invariants (use `hypothesis` if available, otherwise table tests); `build_paths`; end-to-end `ShelfManager` <-> `simulator` over `LoopbackPair` (3 units: discovery, login, setpoint following, a unit dropping out, alarms, current sharing).
+- Optional `vcan` integration test (skipped unless `vcan0` exists). CI loads `vcan` on the GitHub runner.
+- CI matrix: Python 3.8 and 3.12; ruff for linting.
+
+## 6. Simulator (`simulator.py`)
+
+`SimulatedRectifier(serial, model='FLATPACK2 48/2000 HE', max_current_a=41.7)`:
+emits hello when logged out, login request every ~16 s; accepts login (stores
+ID); status every 200 ms (ESP shows ~0.2 s; confirm from the YAML) with a simple
+model: output voltage tracks the setpoint when logged in, else the EEPROM
+default; current from a `LoadModel` (a constant-voltage battery with internal
+resistance, shared between units); login expires 15 s after the last addressed
+frame; answers capability/identity/alarm reads and the enumeration prompt;
+fault injection (`set_alarm_bits`, `go_silent`). `SimulatedShelf` hosts N units
+on one transport. It can also run standalone on a socketcan interface
+(`python -m flatpack2.simulator vcan0 --units 3`).
+
+## 7. Phase 2 (not in v1)
+
+Efficiency parking (50/80% band, 30 s averaging and hold), redundancy N+1,
+make-before-break duty rotation, park keepalive 3.5 s, `Mode=Off` -> park all.
+Optional gui-v2 plugin. SetupHelper package.
+
+## 8. Hardware verification items (owner, on the Cerbo)
+
+1. With the VE.Can port profile *Disabled*, does `ip link set canX type can bitrate 125000` persist, or does venus-platform reset it? Which `canX` is the VE.Can port (`/etc/venus/canbus_ports`)?
+2. Does the GX's VE.Can transceiver tolerate the Flatpack's CAN reference (PSU negative = battery negative, shared with the GX)?
+3. Does DVCC's CCL distribution behave with the Quattro + MPPTs + alternator service together? Check with `dbus-spy` that `/Link/ChargeCurrent` is written.
+4. Confirm `/Units/*` telemetry against PowerSuite / the front panel.
