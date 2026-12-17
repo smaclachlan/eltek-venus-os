@@ -12,6 +12,17 @@ current is shared correctly with the Multi/Quattro and MPPTs.
 - Protocol: [docs/PROTOCOL.md](docs/PROTOCOL.md), derived from
   [ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome) (MIT)
 
+## Acknowledgements / Origin
+
+This driver is a Python port, for Venus OS, of
+[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome),
+an ESP32/ESPHome controller for Flatpack2 rectifiers. The protocol
+reverse-engineering, the CAN behaviour and the controller logic (discovery,
+login, setpoint, parking) come from that project; our
+[docs/PROTOCOL.md](docs/PROTOCOL.md) is derived from its protocol notes.
+It is released under the MIT licence; its notice is reproduced in
+[NOTICE](NOTICE). Many thanks to its author and contributors.
+
 ## Quick start
 
 The service installs **stopped** and stays down until you have chosen a CAN

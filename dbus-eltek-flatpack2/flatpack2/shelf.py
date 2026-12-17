@@ -1,5 +1,8 @@
 """Shelf state machine: unit registry, login/poll scheduling, setpoints.
 
+Origin: a Python port of the protocol work and controller behaviour in
+ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
+
 Pure: the clock is injected (``now`` arguments, any monotonic float seconds),
 there are no sockets, no sleeping and no dbus. See docs/ARCHITECTURE.md
 section 3.3.

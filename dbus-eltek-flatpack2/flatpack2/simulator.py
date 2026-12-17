@@ -1,5 +1,8 @@
 """Eltek Flatpack2 shelf simulator (dev/test; no hardware needed).
 
+Origin: a Python port of the protocol work and controller behaviour in
+ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
+
 See docs/ARCHITECTURE.md section 6 and docs/PROTOCOL.md. A
 ``SimulatedShelf`` hosts N ``SimulatedRectifier`` objects on one CAN
 transport (a ``LoopbackPair`` end in tests, a ``SocketCanTransport`` on vcan

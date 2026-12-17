@@ -1,5 +1,8 @@
 """Eltek Flatpack2 CAN protocol codec (pure: no IO, no clock, no logging).
 
+Origin: a Python port of the protocol work and controller behaviour in
+ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
+
 See docs/ARCHITECTURE.md section 3.1 and docs/PROTOCOL.md.
 
 Identifier layout: 0x[CC][UU][FFFF]: CC class (0x05 rectifiers), UU unit id

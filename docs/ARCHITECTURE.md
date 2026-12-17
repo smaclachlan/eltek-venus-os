@@ -5,6 +5,11 @@ rectifiers over CAN. It publishes the shelf as a DVCC-managed
 `com.victronenergy.alternator` service, so the battery BMS's charge
 voltage and current limits (CVL/CCL) steer the rectifiers automatically.
 
+**Origin:** this driver is a Python port, for Venus OS, of the protocol
+work and controller behaviour (discovery, login, setpoint, parking) in
+[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome)
+(ESP32/ESPHome, MIT). See `NOTICE` and the README acknowledgements.
+
 This document is the contract for the implementation. Change it here first
 if a design decision changes.
 
