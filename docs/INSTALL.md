@@ -156,6 +156,70 @@ symlink on the next boot, and daemontools starts the service. If you edit
 
 If a firmware update ever leaves the service missing, run `install.sh` again.
 
+## Optional: GUI pages
+
+The driver works without this. The plugin adds two pages to the GX's local
+display, under Settings -> Devices -> the Flatpack2 shelf: **Flatpack2**
+(control source, charge window and reason, next change, targets, bus V/A/W,
+the comms-failure fail-safe, EEPROM writes and limit, plus the Auto / Force on
+/ Force off override and its timeout) and **Flatpack2 units** (one entry per
+rectifier, opening its voltage, current, AC, temperatures, park state, alarms
+and model).
+
+Caveats:
+
+* The gui-v2 plugin API (`Victron.GuiPlugins`) is **unofficial and may change**
+  between Venus OS releases. If a release breaks the pages, the driver is
+  unaffected; run `uninstall-gui.sh`.
+* Pages show on the **local display only** (not the remote console or VRM).
+* Needs Venus OS **>= 3.70** and gui-v2 **>= v1.4.4** (first release with the
+  complete plugin module). No `--min-venus-os` is set in the app: we have no
+  authoritative gui-v2 -> Venus OS mapping.
+* The override and timeout can be changed at the default User access level.
+  Set the timeout before the override: the driver works out the expiry when the
+  override is written.
+
+Install. The prebuilt `EltekVenus.gxa` and `gui-v2/EltekVenus.Flatpack2.json`
+ship in the repo:
+
+```sh
+scp -r gui-v2-plugin root@<gx-ip>:/data/etc/dbus-eltek-flatpack2/
+ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/gui-v2-plugin/install-gui.sh
+```
+
+`install-gui.sh` picks a route:
+
+1. **`vam` present (venus-extension-manager):** `vam remove EltekVenus` (errors
+   ignored), `vam add EltekVenus.gxa`, `vam enable EltekVenus`. This is the
+   mechanism gui-v2's plugin docs describe for current releases.
+2. **No `vam`, or no `.gxa`:** copies the QML and JSON to
+   `/data/apps/available/dbus-eltek-flatpack2` and links it into
+   `/data/apps/enabled/` (the layout from the older gui-v2 wiki).
+
+Then restart the GUI or reboot the GX. `uninstall-gui.sh` reverses both routes
+(`vam remove EltekVenus`, and the symlink and app folder).
+
+Rebuilding (after editing the QML) needs Python 3 and Qt's `rcc`, `lupdate` and
+`lrelease`, which a GX does not have. Do it on a workstation with a gui-v2
+checkout: `COMPILER=<gui-v2>/tools/gui-v2-plugin-compiler.py
+gui-v2-plugin/build-plugin.sh`. It writes the JSON and packs the `.gxa` with
+`gui-v2-gxa-builder.py` (pure Python). `install-gui.sh` compiles on the GX only
+for route 2 when the JSON is missing or `FORCE_BUILD=1`, using
+`/opt/victronenergy/gui-v2/gui-v2-plugin-compiler.py` if the image has it.
+
+**Not verified on a GX (nothing here has run on one):**
+
+* That the pages load and display correctly in gui-v2, and that the override
+  and timeout writes work.
+* That `vam add` accepts a `.gxa` (gui-v2's docs say `.gx-app` built with
+  `gx-app-build` in one place and `.gxa` from the gxa builder in another), and
+  that `vam remove`/`add`/`enable` behave as assumed (the venus-extension-manager
+  docs were not readable). If `vam add` fails, use route 2 by running on a
+  system without `vam`, or report the error.
+* That 3.86 still honours the `/data/apps/enabled` symlink (route 2).
+* The `/Control/FailsafeMode` and `/Control/FailsafeVoltage` paths are read
+  as documented in ARCHITECTURE.md 7.3a; the row shows "--" if they are absent.
+
 ## Uninstall
 
 ```sh
