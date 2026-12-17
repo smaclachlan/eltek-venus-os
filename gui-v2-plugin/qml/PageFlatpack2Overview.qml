@@ -4,13 +4,19 @@ import Victron.GuiPlugins
 /*
 	Eltek Flatpack2 shelf: control state, charge window and manual override.
 
-	Device-list page for product id 0xA1F2 (com.victronenergy.alternator.eltek_<if>). The GUI
-	sets serviceUid when it opens the page. Paths are documented in docs/ARCHITECTURE.md.
+	Device-list page for product id 0xB091 (Victron generic alternator, shown by the driver as
+	com.victronenergy.alternator.eltek_<if>). The GUI sets serviceUid when it opens the page. Paths are documented in docs/ARCHITECTURE.md.
+
+	Any other alternator with the same product id would also open this page, so every row is
+	hidden unless /Mgmt/ProcessName is the Flatpack2 driver's (`ours`).
 */
 PluginDevicePage {
 	id: root
 
 	title: "Flatpack2"
+
+	readonly property PluginDataItem processName: PluginDataItem { uid: root.serviceUid + "/Mgmt/ProcessName" }
+	readonly property bool ours: processName.valid && processName.value === "dbus-eltek-flatpack2"
 
 	readonly property PluginDataItem windowOpen: PluginDataItem { uid: root.serviceUid + "/Control/WindowOpen" }
 	readonly property PluginDataItem windowReason: PluginDataItem { uid: root.serviceUid + "/Control/WindowReason" }
@@ -20,6 +26,7 @@ PluginDevicePage {
 	readonly property PluginDataItem failsafeMode: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeMode" }
 	readonly property PluginDataItem failsafeVoltage: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVoltage" }
 	readonly property PluginDataItem eepromExceeded: PluginDataItem { uid: root.serviceUid + "/Control/EepromBudgetExceeded" }
+	readonly property PluginDataItem failsafeVerified: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVerified" }
 
 	function reasonText(reason) {
 		switch (reason) {
@@ -28,8 +35,9 @@ PluginDevicePage {
 		case "override_off": return "Override: forced off"
 		case "schedule_open": return "ESS schedule: open"
 		case "schedule_closed": return "ESS schedule: closed"
-		case "soc_target": return "ESS SoC target reached"
 		case "no_schedule": return "No ESS schedule set"
+		case "schedule_unknown": return "ESS schedule unreadable"
+		case "zero_current": return "Zero current requested"
 		case "clock_invalid": return "System clock not set"
 		default: return reason ? String(reason) : "--"
 		}
@@ -43,40 +51,52 @@ PluginDevicePage {
 		return failsafeMode.value === 1 ? "Charge at " + volts : "Off (" + volts + ")"
 	}
 
+	// None (no value) means the write has not been confirmed by a read-back.
+	function failsafeVerifiedText() {
+		return failsafeVerified.valid && failsafeVerified.value === 1 ? "Verified" : "unverified"
+	}
+
 	function timeText(unixSeconds) {
 		return Qt.formatDateTime(new Date(unixSeconds * 1000), "ddd d MMM HH:mm")
 	}
 
 	PluginItemListView {
 		PluginSettingsListHeader {
+			preferredVisible: root.ours
 			text: "Charge window"
 		}
 
 		PluginListText {
+			preferredVisible: root.ours
 			text: "Control source"
 			dataItem.uid: root.serviceUid + "/Control/Source"
 		}
 
 		PluginListText {
+			preferredVisible: root.ours
 			text: "Window"
 			secondaryText: root.windowOpen.valid ? (root.windowOpen.value === 1 ? "Open" : "Closed") : "--"
 		}
 
 		PluginListText {
+			preferredVisible: root.ours
 			text: "Reason"
 			secondaryText: root.reasonText(root.windowReason.valid ? root.windowReason.value : "")
 		}
 
 		PluginListText {
+			preferredVisible: root.ours
 			text: "Next change"
 			secondaryText: root.nextChange.valid ? root.timeText(root.nextChange.value) : "--"
 		}
 
 		PluginSettingsListHeader {
+			preferredVisible: root.ours
 			text: "Output"
 		}
 
 		PluginListQuantity {
+			preferredVisible: root.ours
 			text: "Target voltage"
 			unit: PluginUnit.Volt_DC
 			decimals: 2
@@ -84,6 +104,7 @@ PluginDevicePage {
 		}
 
 		PluginListQuantity {
+			preferredVisible: root.ours
 			text: "Target current"
 			unit: PluginUnit.Amp
 			decimals: 1
@@ -91,6 +112,7 @@ PluginDevicePage {
 		}
 
 		PluginListQuantity {
+			preferredVisible: root.ours
 			text: "Bus voltage"
 			unit: PluginUnit.Volt_DC
 			decimals: 2
@@ -98,6 +120,7 @@ PluginDevicePage {
 		}
 
 		PluginListQuantity {
+			preferredVisible: root.ours
 			text: "Total current"
 			unit: PluginUnit.Amp
 			decimals: 1
@@ -105,6 +128,7 @@ PluginDevicePage {
 		}
 
 		PluginListQuantity {
+			preferredVisible: root.ours
 			text: "Total power"
 			unit: PluginUnit.Watt
 			decimals: 0
@@ -112,15 +136,17 @@ PluginDevicePage {
 		}
 
 		PluginSettingsListHeader {
+			preferredVisible: root.ours
 			text: "Manual override"
 		}
 
 		// Set the timeout first: the driver works out the expiry from it when the override is written.
 		PluginListRadioButtonGroup {
+			preferredVisible: root.ours
 			text: "Override timeout"
 			caption: "Applies the next time the override is set"
 			dataItem.uid: root.serviceUid + "/Control/OverrideTimeout"
-			writeAccessLevel: PluginAccessLevel.User
+			writeAccessLevel: PluginAccessLevel.Installer
 			optionModel: [
 				{ display: "None (until changed)", value: 0 },
 				{ display: "1 hour", value: 3600 },
@@ -130,9 +156,10 @@ PluginDevicePage {
 		}
 
 		PluginListRadioButtonGroup {
+			preferredVisible: root.ours
 			text: "Override"
 			dataItem.uid: root.serviceUid + "/Control/Override"
-			writeAccessLevel: PluginAccessLevel.User
+			writeAccessLevel: PluginAccessLevel.Installer
 			optionModel: [
 				{ display: "Auto (follow schedule)", value: 0 },
 				{ display: "Force on", value: 1 },
@@ -142,21 +169,31 @@ PluginDevicePage {
 
 		PluginListText {
 			text: "Override expires"
-			preferredVisible: root.overrideMode.valid && root.overrideMode.value !== 0 && root.overrideExpires.valid
+			preferredVisible: root.ours && root.overrideMode.valid && root.overrideMode.value !== 0 && root.overrideExpires.valid
 			secondaryText: root.overrideExpires.valid ? root.timeText(root.overrideExpires.value) : "--"
 		}
 
 		PluginSettingsListHeader {
+			preferredVisible: root.ours
 			text: "Fail-safe and EEPROM"
 		}
 
 		PluginListText {
+			preferredVisible: root.ours
 			text: "Comms failure fail-safe"
 			caption: "Output of the rectifiers if the driver stops or CAN fails"
 			secondaryText: root.failsafeText()
 		}
 
+		PluginListText {
+			preferredVisible: root.ours
+			text: "Fail-safe verified"
+			caption: "Whether the written fail-safe voltage was read back from the units"
+			secondaryText: root.failsafeVerifiedText()
+		}
+
 		PluginListQuantity {
+			preferredVisible: root.ours
 			text: "EEPROM writes"
 			unit: PluginUnit.None
 			decimals: 0
@@ -164,12 +201,13 @@ PluginDevicePage {
 		}
 
 		PluginListText {
+			preferredVisible: root.ours
 			text: "EEPROM write limit"
 			secondaryText: root.eepromExceeded.valid ? (root.eepromExceeded.value === 1 ? "REACHED" : "OK") : "--"
 		}
 
 		PluginPrimaryListLabel {
-			preferredVisible: root.eepromExceeded.valid && root.eepromExceeded.value === 1
+			preferredVisible: root.ours && root.eepromExceeded.valid && root.eepromExceeded.value === 1
 			text: "EEPROM write limit reached: the driver will not write the fail-safe voltage. Charging and parking are not affected."
 		}
 	}
