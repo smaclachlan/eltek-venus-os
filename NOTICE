@@ -6,9 +6,11 @@ controller behaviour (discovery, login, setpoint, parking) in:
   ngustas/eltek-flatpack2-esphome
   https://github.com/ngustas/eltek-flatpack2-esphome
 
-That project is licensed under the MIT License:
+That project's licence, reproduced verbatim from its LICENSE file:
 
-  Copyright (c) the eltek-flatpack2-esphome contributors
+  MIT License
+
+  Copyright (c) 2026 ngustas
 
   Permission is hereby granted, free of charge, to any person obtaining a copy
   of this software and associated documentation files (the "Software"), to deal
@@ -17,8 +19,8 @@ That project is licensed under the MIT License:
   copies of the Software, and to permit persons to whom the Software is
   furnished to do so, subject to the following conditions:
 
-  The above copyright notice and this permission notice shall be included in
-  all copies or substantial portions of the Software.
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
 
   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
@@ -27,9 +29,5 @@ That project is licensed under the MIT License:
   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
-
-NOTE: the upstream copyright line above is a placeholder. The exact line from
-the upstream LICENSE file could not be fetched when this file was written.
-Replace it with the upstream text verbatim.
 
 eltek-venus-os itself is licensed under the MIT License; see LICENSE.
