@@ -53,7 +53,7 @@ def test_usage_error_does_not_sleep(entry, tmp_path):
     assert rc == 2 and slept == []
 
 
-# --- shutdown, watch and worker plumbing (ARCHITECTURE 9) --------------------------
+# --- shutdown, watch and worker plumbing --------------------------
 
 class FakeLoop:
     def __init__(self):

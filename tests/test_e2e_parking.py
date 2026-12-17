@@ -1,4 +1,4 @@
-"""End-to-end phase 2: ShelfManager parking and the fail-safe default against the simulator."""
+"""End-to-end: ShelfManager parking and the fail-safe default against the simulator."""
 import os
 import sys
 

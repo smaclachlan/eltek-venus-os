@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Flatpack2 commissioning and diagnostics tool (ARCHITECTURE.md section 3.8).
+"""Flatpack2 commissioning and diagnostics tool (docs/INSTALL.md).
 
     flatpack2-cli.py scan [--seconds N]
     flatpack2-cli.py info <serial-hex|id>
@@ -414,7 +414,7 @@ def verify_write_preconditions(bus: Bus, ids: Dict[bytes, int]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# park / release / read-default-voltage (phase 2 hardware validation)
+# park / release / read-default-voltage (hardware validation)
 # ---------------------------------------------------------------------------
 
 def select_ids(target: str, units: Dict[bytes, int]) -> Dict[bytes, int]:

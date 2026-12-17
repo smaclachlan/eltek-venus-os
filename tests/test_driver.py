@@ -142,7 +142,7 @@ def test_mode_off_providers_are_honoured():
     assert rig.published[-1][2].source == "mode_off"
 
 
-# --- phase 2: charge window ---------------------------------------------------
+# --- charge window ---------------------------------------------------
 
 NOON = datetime(2026, 12, 17, 12, 0)
 IN_WINDOW = datetime(2026, 12, 18, 2, 0)
@@ -287,7 +287,7 @@ def test_budget_exhausted_still_parks_and_surfaces_on_publisher(monkeypatch):
     assert r.units[0].parked                      # close still parks
 
 
-# --- robustness (ARCHITECTURE 9) ---------------------------------------------------
+# --- robustness ---------------------------------------------------
 
 def test_publish_exceptions_do_not_stop_control_ticks(caplog):
     r = WindowRig(wall=IN_WINDOW)

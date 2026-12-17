@@ -4,7 +4,7 @@
 values) and is the part with unit tests. ``FlatpackDbusService`` wraps
 velib_python's ``VeDbusService`` and ``SettingsDevice``; dbus/velib are imported
 lazily inside it, so this module can be imported (and ``build_paths`` used)
-without them. See docs/ARCHITECTURE.md section 3.5.
+without them. See docs/ARCHITECTURE.md section 6.
 
 Verified against ext/velib_python:
 
@@ -401,7 +401,7 @@ class FlatpackDbusService:
           onchangecallback=self._on_link_voltage)
         w("/Link/ChargeCurrent", None, writeable=True, itemtype=AlwaysNotifyItem,
           onchangecallback=self._on_link_current)
-        # Charge window override (ARCHITECTURE 7.4). Rewriting the same value
+        # Charge window override (docs/ARCHITECTURE.md section 2). Rewriting the same value
         # must reach the callback: it refreshes the TTL (automation keepalive).
         w("/Control/Override", OVERRIDE_AUTO, writeable=True, itemtype=AlwaysNotifyItem,
           onchangecallback=self._on_override)

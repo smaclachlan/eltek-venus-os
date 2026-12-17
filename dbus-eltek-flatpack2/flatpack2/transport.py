@@ -1,7 +1,7 @@
 """CAN transports: raw SocketCAN and an in-memory loopback pair.
 
 Link configuration (``ip``) and interface resolution live in link.py. See
-docs/ARCHITECTURE.md section 3.2. This module depends only on
+docs/ARCHITECTURE.md. This module depends only on
 ``flatpack2.protocol.Frame``; it never imports dbus, gi or velib.
 
 Python 3.8+ syntax only; stdlib ``socket.AF_CAN`` only (no python-can).

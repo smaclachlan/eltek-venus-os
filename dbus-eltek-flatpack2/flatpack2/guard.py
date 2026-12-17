@@ -3,7 +3,7 @@
 Only the control core (frame handling, policy, shelf tick) may take the process
 down. Everything around it (publishing to D-Bus, velib/ESS callbacks) must not:
 a failure there is logged, rate-limited, and the control loop carries on. See
-docs/ARCHITECTURE.md section 9 (Robustness).
+docs/ARCHITECTURE.md section 7.
 """
 import functools
 import logging

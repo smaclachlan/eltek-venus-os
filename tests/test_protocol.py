@@ -99,7 +99,7 @@ def test_write_default_voltage_bounds_ok():
 
 
 def test_voltage_floor_is_43_7_single_source():
-    # ARCHITECTURE 9: upstream's voltage_min; 43.5 V is unverified.
+    # upstream's voltage_min; 43.5 V is unverified.
     assert p.VOLTAGE_MIN_V == 43.7
     assert p.write_default_voltage(43.7).data[3:] == (4370).to_bytes(2, "little")
 

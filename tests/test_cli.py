@@ -348,7 +348,7 @@ def test_store_write_failure_does_not_fail_command(rig, tmp_path):
     assert n == 2 and any("could not be saved" in line for line in rig.lines)
 
 
-# --- review findings (section 9): fail closed, config ceiling, strict write ------
+# --- fail closed, config ceiling, strict write ------
 
 def test_svstat_missing_fails_closed(capsys):
     with pytest.raises(cli.CliError, match="svstat") as ei:

@@ -3,9 +3,9 @@
 No GLib/dbus imports: the entry script wires ``on_readable`` to an I/O watch
 and ``tick`` to a 100 ms timer, and passes in a ``publisher`` callable. This is
 the same wiring as tests/test_e2e.py plus link supervision and 1 Hz publishing.
-See docs/ARCHITECTURE.md section 3.6.
+See docs/ARCHITECTURE.md.
 
-Failure isolation (section 9): ``publisher`` is called inside try/except with a
+Failure isolation: ``publisher`` is called inside try/except with a
 rate-limited error log;
 only errors in the control core (policy, shelf, transport handling) propagate
 and end the process.

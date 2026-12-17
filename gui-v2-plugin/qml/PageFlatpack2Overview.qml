@@ -5,7 +5,7 @@ import Victron.GuiPlugins
 	Eltek Flatpack2 shelf: control state, charge window and manual override.
 
 	Device-list page for product id 0xB091 (Victron generic alternator, shown by the driver as
-	com.victronenergy.alternator.eltek_<if>). The GUI sets serviceUid when it opens the page. Paths are documented in docs/ARCHITECTURE.md.
+	com.victronenergy.alternator.eltek_<if>). The GUI sets serviceUid when it opens the page. Paths are documented in docs/ARCHITECTURE.md section 6.
 
 	Any other alternator with the same product id would also open this page, so every row is
 	hidden unless /Mgmt/ProcessName is the Flatpack2 driver's (`ours`).

@@ -3,13 +3,13 @@
 Origin: a Python port of the protocol work and controller behaviour in
 ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
 
-See docs/ARCHITECTURE.md section 3.1 and docs/PROTOCOL.md.
+See docs/PROTOCOL.md.
 
 Identifier layout: 0x[CC][UU][FFFF]: CC class (0x05 rectifiers), UU unit id
 in bits 16-23, FFFF function. The login frame is the exception: it carries the
 unit id in the function field (0x050048XX, XX = id * 4).
 
-Python 3.8+ syntax only (ARCHITECTURE D5): typing.Optional/List/Dict are
+Python 3.8+ syntax only: typing.Optional/List/Dict are
 used deliberately, hence the ruff exemptions below.
 """
 # ruff: noqa: FA100
@@ -60,7 +60,7 @@ SEL_BUILD_YEAR = 0x14
 SEL_BUILD_MONTH = 0x18
 SEL_BUILD_DAY = 0x1C
 
-# Voltage limits (ARCHITECTURE 9). VOLTAGE_MIN_V is the single source of truth
+# Voltage limits (docs/ARCHITECTURE.md section 3). VOLTAGE_MIN_V is the single source of truth
 # for the lowest voltage we ever command or write to EEPROM: upstream's
 # ``voltage_min`` (esphome/m5stack-eltek-shelf.yaml), bench-verified there.
 # 43.5 V is NOT used until someone bench-tests it. control.py and config.py
@@ -74,7 +74,7 @@ CURRENT_MIN_A = 0.1
 PARK_VOLTAGE_MIN = 40.0
 PARK_VOLTAGE_MAX = 57.6
 
-# Status voltage plausibility (ARCHITECTURE 3.1); reference YAML uses 100 V.
+# Status voltage plausibility (docs/ARCHITECTURE.md section 7); reference YAML uses 100 V.
 STATUS_VOLTAGE_MAX = 70.0
 # Status current plausibility: reference YAML treats > 100 A as garbage.
 STATUS_CURRENT_MAX = 100.0

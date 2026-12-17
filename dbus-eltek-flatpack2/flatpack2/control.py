@@ -1,7 +1,7 @@
 """Control policy: DVCC link + charge window -> (voltage, current, park).
 
 Pure: no IO, no clock (time is injected), no dbus. See docs/ARCHITECTURE.md
-section 3.4 and the safety invariants in section 4.
+section 2 and the safety invariants in section 7.
 
 The shelf charges only on a fresh DVCC link (voltage and current) inside an
 open charge window. Everything else parks it: a closed window, a lost or

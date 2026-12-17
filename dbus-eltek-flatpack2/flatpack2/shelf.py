@@ -4,15 +4,14 @@ Origin: a Python port of the protocol work and controller behaviour in
 ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
 
 Pure: the clock is injected (``now`` arguments, any monotonic float seconds),
-there are no sockets, no sleeping and no dbus. See docs/ARCHITECTURE.md
-section 3.3.
+there are no sockets, no sleeping and no dbus. See docs/ARCHITECTURE.md.
 
 Frame ordering inside ``tick``: setpoint, park keepalives, releases, logins,
 enumeration prompt, default-voltage write, read-back, then at most one poll.
 At most ``MAX_FRAMES_PER_TICK`` frames are sent per tick; anything
 that does not fit stays due and is sent on a later tick.
 
-Send contract (ARCHITECTURE 9): ``tick(now, send)`` hands each frame to
+Send contract: ``tick(now, send)`` hands each frame to
 ``send(frame) -> bool`` and applies that frame's bookkeeping (next-due times,
 counters, and for the EEPROM write the persisted record) **only if the
 send returned True**; after a failure the rest of the tick is skipped and the
@@ -140,16 +139,16 @@ class Unit:
     build_day: Optional[int] = None
     warning_bits: int = 0
     alarm_bits: int = 0
-    parked: bool = False          # *commanded* state (phase 2)
+    parked: bool = False          # *commanded* state
     park_sent_at: Optional[float] = None
     release_left: int = 0
     release_sent_at: Optional[float] = None
-    # login session (ARCHITECTURE 9): a run of logins without a lapse
+    # login session: a run of logins without a lapse
     session_start: Optional[float] = None
     session_refreshes: int = 0
     session_status_seen: bool = False   # a Status arrived during this session
     # fail-safe write, once per process: None -> "read" -> "reading" -> "write"
-    # -> "done" (ARCHITECTURE 9)
+    # -> "done"
     fs: Optional[str] = None
     fs_at: float = 0.0               # when the read in flight was sent
     # scheduling bookkeeping
@@ -253,7 +252,7 @@ class ShelfManager:
             v = self.cfg.max_voltage_v
         else:
             self._clamp_warned = False
-        # Lowest voltage we ever command (ARCHITECTURE 9). Applied last so
+        # Lowest voltage we ever command (docs/ARCHITECTURE.md section 3). Applied last so
         # the floor wins even against a misconfigured maximum.
         v = max(v, protocol.VOLTAGE_MIN_V)
         if total_current_a is None:
@@ -269,9 +268,9 @@ class ShelfManager:
     def set_parked(self, parked: bool) -> None:
         """Command every unit parked (True) or released (False).
 
-        Parked units get a keepalive park frame every ``park_keepalive_s``;
-        released units get ``release_repeats`` release frames, spaced
-        ``release_spacing_s``. ``Unit.parked`` is the commanded state; the
+        Parked units get a keepalive park frame every PARK_KEEPALIVE_S;
+        released units get RELEASE_REPEATS release frames, spaced
+        RELEASE_SPACING_S. ``Unit.parked`` is the commanded state; the
         shelf does not try to confirm it from the bus.
         """
         parked = bool(parked)
@@ -406,7 +405,7 @@ class ShelfManager:
             write_blocked=self._write_blocked(),
             store_healthy=self.store.healthy)
 
-    # -- phase 2 -------------------------------------------------------------
+    # -- parking -------------------------------------------------------------
 
     def _start_park(self, u: Unit) -> None:
         u.parked = True
@@ -455,12 +454,12 @@ class ShelfManager:
         return {i for i, s in self._by_id.items() if s != serial}
 
     def _addr_recent(self, uid: int, now: float) -> bool:
-        """Something was heard at this CAN address within ``address_reuse_s``."""
+        """Something was heard at this CAN address within ADDRESS_REUSE_S."""
         heard = self._id_heard.get(uid)
         return heard is not None and now - heard < ADDRESS_REUSE_S
 
     def _addr_quiet(self, uid: int, now: float) -> bool:
-        """Nothing heard at this address for ``address_reuse_s``; an address
+        """Nothing heard at this address for ADDRESS_REUSE_S; an address
         never heard counts from this process's start (its persisted owner may
         simply not have spoken yet)."""
         heard = self._id_heard.get(uid)
@@ -472,9 +471,9 @@ class ShelfManager:
         """Pick the unit ID for ``serial``: its current ID, else the ID in our
         persisted map, else the first free one. The ID a unit reports is never
         used (upstream: the unit is logged in with OUR ID, which reassigns it).
-        A free ID that saw traffic within ``address_reuse_s`` is skipped; if
+        A free ID that saw traffic within ADDRESS_REUSE_S is skipped; if
         every ID is reserved, the one whose previous holder has been silent
-        longest (and for at least ``address_reuse_s``) is reused."""
+        longest (and for at least ADDRESS_REUSE_S) is reused."""
         taken = self._taken_ids(serial)
         unit = self._units.get(serial)
         if unit is not None and unit.unit_id is not None and unit.unit_id not in taken:
@@ -626,8 +625,8 @@ class ShelfManager:
         return res
 
     def _enum_candidate(self, now: float):
-        """Boot: wait ``enum_startup_delay_s``, then ``enum_startup_count``
-        prompts ``enum_startup_spacing_s`` apart, then every ``enum_interval_s``
+        """Boot: wait ENUM_DELAY_S, then ENUM_PROMPTS
+        prompts ENUM_SPACING_S apart, then every ENUM_INTERVAL_S
         (upstream timings)."""
         if self._enum_last is None:
             boot = self._boot_t if self._boot_t is not None else now
@@ -695,7 +694,7 @@ class ShelfManager:
         u.fs = "done" if self._matches(self.store.get_failsafe(u.serial), v) else "write"
 
     def _failsafe_candidate(self, now: float):
-        """The next fail-safe EEPROM frame, if any (ARCHITECTURE 9).
+        """The next fail-safe EEPROM frame, if any.
 
         Per unit, once per process: with ``readback``, ask the unit and stop if
         it already holds the value; otherwise (or without an answer) write when

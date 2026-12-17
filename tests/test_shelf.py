@@ -462,7 +462,7 @@ def test_manager_persists_ids_across_restart(tmp_path):
     assert m2.on_frame(hello(S1), 0.0) == [p.login(1, S1)]
 
 
-# ---------------------------------------------------------------- phase 2: parking
+# ---------------------------------------------------------------- parking
 
 def run_shelf(m, t0, t1, step=0.1, feed=True, log=None):
     """Tick from t0 to t1, feeding fresh status frames; returns [(t, frame)]."""

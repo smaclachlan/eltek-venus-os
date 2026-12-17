@@ -1,7 +1,7 @@
 """Charge-window evaluation: ESS schedule slots, external override, mode.
 
 Pure: no IO, no D-Bus, no clock (``now`` is injected). See
-docs/ARCHITECTURE.md section 7.2.
+docs/ARCHITECTURE.md section 2.
 
 All datetimes are *naive local* wall-clock times (Venus local time). DST
 transitions are deliberately not handled: a window may be an hour early or

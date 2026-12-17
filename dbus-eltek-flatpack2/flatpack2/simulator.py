@@ -3,7 +3,7 @@
 Origin: a Python port of the protocol work and controller behaviour in
 ngustas/eltek-flatpack2-esphome (ESP32/ESPHome, MIT); see NOTICE.
 
-See docs/ARCHITECTURE.md section 6 and docs/PROTOCOL.md. A
+See docs/PROTOCOL.md. A
 ``SimulatedShelf`` hosts N ``SimulatedRectifier`` objects on one CAN
 transport (a ``LoopbackPair`` end in tests, a ``SocketCanTransport`` on vcan
 from the command line) and a ``BatteryModel`` that solves the shared bus.
@@ -13,7 +13,7 @@ explicit ``now`` (seconds, any monotonic origin). No wall clock, no random.
 
     python -m flatpack2.simulator vcan0 --units 3 --ocv 51
 
-Python 3.8+ syntax only (ARCHITECTURE D5).
+Python 3.8+ syntax only.
 """
 import argparse
 import logging
