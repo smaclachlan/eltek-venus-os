@@ -120,7 +120,7 @@ _SCHEMA = {
 
 
 def _read(paths: List[str]) -> configparser.ConfigParser:
-    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#",))
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=("#", ";"))
     parser.optionxform = str  # type: ignore[assignment]  # keys are case-sensitive
     for path in paths:
         try:

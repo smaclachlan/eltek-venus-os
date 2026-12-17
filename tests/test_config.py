@@ -198,3 +198,12 @@ def test_limit_timings_accepted_without_warning(tmp_path, caplog):
 def test_login_valid_below_shortest_expiry():
     from flatpack2.shelf import LOGIN_EXPIRY_MIN_S, ShelfConfig
     assert ShelfConfig().login_valid_s < LOGIN_EXPIRY_MIN_S
+
+
+def test_inline_semicolon_and_hash_comments_accepted(tmp_path):
+    # The docs show INI snippets with ';' inline comments; they must parse.
+    cfg = load_with(tmp_path, "[limits]\nmax_voltage_v = 53.2        ; ceiling\n"
+                              "ovp_voltage_v = 54.2 # rectifier OVP\n"
+                              "[failsafe]\nmode = off   ; off | charge\n")
+    assert cfg.limits.max_voltage_v == 53.2 and cfg.limits.ovp_voltage_v == 54.2
+    assert cfg.failsafe.mode == "off"
