@@ -139,12 +139,12 @@ def test_window_paths_open_and_closed():
     assert p["/Control/WindowOpen"] == 1 and p["/Control/WindowReason"] == "schedule_open"
     assert p["/Control/NextChange"] == int(datetime(2026, 12, 18, 7, 0).timestamp())
     assert p["/Control/OverrideExpires"] == int(t.timestamp())
-    assert p["/Control/EepromWrites"] == 5 and p["/Control/EepromBudgetExceeded"] == 1
+    assert p["/Control/EepromWrites"] == 5 and p["/Control/EepromBlocked"] == 1
     c = WindowState(False, "mode_off")
     p = bp(snap([uv(1)]), CLOSED, window=c)
     assert p["/Control/WindowOpen"] == 0 and p["/Control/WindowReason"] == "mode_off"
     assert p["/Control/NextChange"] is None and p["/Control/OverrideExpires"] is None
-    assert p["/Control/EepromBudgetExceeded"] == 0
+    assert p["/Control/EepromBlocked"] == 0
 
 
 def test_failsafe_voltage_path():
@@ -328,7 +328,7 @@ from gi.repository import GLib
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
 from flatpack2 import config
 from flatpack2.control import ControlPolicy, Decision
-from flatpack2.dbusservice import FlatpackDbusService, MemorySettings, empty_snapshot
+from flatpack2.dbusservice import FlatpackDbusService, MemorySettings, empty_snapshot, settings_table
 from flatpack2.window import WindowState
 W = WindowState(True, 'schedule_open')
 
@@ -385,9 +385,8 @@ class FlakySettings(MemorySettings):
             raise OSError("localsettings went away")
         super().__setitem__(key, value)
 
-mem = FlakySettings(FlatpackDbusService.default_settings(cfg))
+mem = FlakySettings(settings_table(cfg))
 mem["ChargeCurrentLimit"] = 5000.0     # stored before the config's max_current_a was lowered
-mem["EepromLifetimeWrites"] = 7        # wear history kept in localsettings
 svc = FlatpackDbusService(cfg, policy, lambda: 1.0, settings=mem, time_fn=lambda: 1000.0)
 # the stored limit is re-clamped to max_current_a at start, in settings and on D-Bus
 assert mem["ChargeCurrentLimit"] == cfg.limits.max_current_a, mem["ChargeCurrentLimit"]
@@ -397,17 +396,18 @@ svc.bind(drv)
 assert drv.calls == []                  # nothing is restored: an override never survives a restart
 svc.publish(empty_snapshot(), Decision(52.0, 0.0, "startup", 0), 1.0, W)
 assert svc._service["/Control/Override"] == 0
-assert svc._service["/Control/OverrideTimeout"] == 0 and svc.initial_eeprom_writes == 7
+assert svc._service["/Control/OverrideTimeout"] == 0
 assert svc._service["/ProductId"] == 0xB091
 assert svc._service["/Control/StoreHealthy"] == 1
 assert svc._service["/Control/FailsafeVoltage"] == 43.7
-# The lifetime EEPROM write count is mirrored to localsettings, and only ever grows
+# The EEPROM state comes straight from the shelf snapshot
 from dataclasses import replace
 svc.publish(replace(empty_snapshot(), lifetime_writes=3), Decision(52.0, 0.0, "startup", 0), 2.0, W)
-assert mem["EepromLifetimeWrites"] == 7 and svc._service["/Control/EepromWrites"] == 3
+assert svc._service["/Control/EepromWrites"] == 3
 svc.publish(replace(empty_snapshot(), lifetime_writes=9, store_healthy=False),
             Decision(52.0, 0.0, "startup", 0), 2.5, W)
-assert mem["EepromLifetimeWrites"] == 9 and svc._service["/Control/StoreHealthy"] == 0
+assert svc._service["/Control/EepromWrites"] == 9 and svc._service["/Control/StoreHealthy"] == 0
+assert svc._service["/Control/EepromBlocked"] == 1       # an unhealthy store blocks writes
 # BmsPresent follows the policy's link state, not the (closed-window) decision
 real(52.0, 10.0, 2.0)
 svc.publish(empty_snapshot(), Decision(43.5, 0.0, "schedule_closed", 0, park=True), 3.0, W)

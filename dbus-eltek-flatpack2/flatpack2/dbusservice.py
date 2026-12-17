@@ -171,7 +171,7 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
     p["/Control/NextChange"] = _unix(window.next_change)
     p["/Control/OverrideExpires"] = _unix(window.override_expires)
     p["/Control/EepromWrites"] = snapshot.lifetime_writes
-    p["/Control/EepromBudgetExceeded"] = int(snapshot.write_blocked)
+    p["/Control/EepromBlocked"] = int(snapshot.write_blocked or not snapshot.store_healthy)
     # Comms-failure fail-safe (EEPROM default), read-only, from config.
     p["/Control/FailsafeVoltage"] = _r(cfg.failsafe_v, 2)
     p["/Control/StoreHealthy"] = int(snapshot.store_healthy)
@@ -315,8 +315,21 @@ class EssScheduleMonitor:
         self._first = False
 
 
+def settings_table(cfg: Config) -> Dict[str, list]:
+    """The persisted settings, name -> [path, default, min, max]. The path is
+    only the name here: SettingsDevice gets it prefixed, MemorySettings ignores it."""
+    return {
+        "ClassAndVrmInstance": ["", DEFAULT_CLASS_AND_INSTANCE, 0, 0],
+        "CustomName": ["", "", 0, 0],
+        "Mode": ["", 1, 0, 0],
+        "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
+        "EnergyOut": ["", 0.0, 0, 0],
+        "OverrideTimeout": ["", 0, 0, 0],
+    }
+
+
 class MemorySettings:
-    """Stand-in for SettingsDevice when localsettings is absent (dev/tests)."""
+    """Stand-in for SettingsDevice when localsettings is absent (simulate, tests)."""
 
     def __init__(self, supported: Dict[str, list]) -> None:
         self._v = {k: v[1] for k, v in supported.items()}
@@ -362,7 +375,6 @@ class FlatpackDbusService:
         self._last_energy_t = None  # type: Optional[float]
         self._last_persist_t = clock()
         self._energy_kwh = float(self.settings["EnergyOut"])
-        self._persisted_writes = int(self.settings["EepromLifetimeWrites"])
 
         instance = parse_instance(self.settings["ClassAndVrmInstance"])
         svc = self._service
@@ -404,19 +416,8 @@ class FlatpackDbusService:
         from settingsdevice import SettingsDevice  # lazy: needs dbus
 
         base = "/Settings/Devices/eltek_flatpack2_" + self.ifname
-        lim = self.cfg.limits
-        supported = {
-            "ClassAndVrmInstance": [base + "/ClassAndVrmInstance",
-                                    DEFAULT_CLASS_AND_INSTANCE, 0, 0],
-            "CustomName": [base + "/CustomName", "", 0, 0],
-            "Mode": [base + "/Mode", 1, 0, 0],
-            "ChargeCurrentLimit": [base + "/ChargeCurrentLimit", float(lim.max_current_a), 0, 0],
-            "EnergyOut": [base + "/EnergyOut", 0.0, 0, 0],
-            "OverrideTimeout": [base + "/OverrideTimeout", 0, 0, 0],
-            # Mirror of the unit store's lifetime EEPROM write count (the wear
-            # history survives a lost or reset units.json: effective = max of both).
-            "EepromLifetimeWrites": [base + "/EepromLifetimeWrites", 0, 0, 0],
-        }
+        supported = {name: [base + "/" + name] + spec[1:]
+                     for name, spec in settings_table(self.cfg).items()}
         return SettingsDevice(self._service.dbusconn if bus is None else bus, supported,
                               self._on_setting_changed, timeout=10)
 
@@ -429,15 +430,6 @@ class FlatpackDbusService:
             log.warning("stored ChargeCurrentLimit %r is outside 0..%s A; set to %s A",
                         stored, top, top)
             self.settings["ChargeCurrentLimit"] = top
-
-    @staticmethod
-    def default_settings(cfg: Config) -> Dict[str, list]:
-        """Defaults for MemorySettings (same keys as the real settings)."""
-        return {"ClassAndVrmInstance": ["", DEFAULT_CLASS_AND_INSTANCE, 0, 0],
-                "CustomName": ["", "", 0, 0], "Mode": ["", 1, 0, 0],
-                "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
-                "EnergyOut": ["", 0.0, 0, 0], "OverrideTimeout": ["", 0, 0, 0],
-                "EepromLifetimeWrites": ["", 0, 0, 0]}
 
     @guarded(_errors, "localsettings change", None)
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
@@ -511,12 +503,6 @@ class FlatpackDbusService:
         """Connect the driver: new override writes are routed to it."""
         self._driver = driver
 
-    @property
-    def initial_eeprom_writes(self) -> int:
-        """Persisted lifetime EEPROM write count (localsettings), to hand to
-        ``ShelfManager.set_external_lifetime_writes`` at start."""
-        return self._persisted_writes
-
     # -- driver-facing API ------------------------------------------------
 
     @property
@@ -543,9 +529,6 @@ class FlatpackDbusService:
                             self.policy.link_active(now))
         # An override that lapsed in the window reads back as auto.
         paths["/Control/Override"] = window.override_mode
-        if snapshot.lifetime_writes > self._persisted_writes:      # the count only grows
-            self._persisted_writes = snapshot.lifetime_writes
-            self.settings["EepromLifetimeWrites"] = self._persisted_writes
         self._integrate_energy(snapshot.total_power_w, now)
         paths["/History/EnergyOut"] = round(self._energy_kwh, 3)
         self.apply(paths)
@@ -572,5 +555,5 @@ class FlatpackDbusService:
 
 __all__: List[str] = ["EssScheduleMonitor", "FlatpackDbusService", "MemorySettings",
                       "build_paths", "empty_snapshot", "expiry_to_datetime", "override_expiry",
-                      "parse_instance", "parse_sim_schedule", "sanitize_ifname",
+                      "parse_instance", "parse_sim_schedule", "sanitize_ifname", "settings_table",
                       "slots_from_values"]

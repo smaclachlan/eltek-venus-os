@@ -27,6 +27,7 @@ from flatpack2.dbusservice import (  # noqa: E402
     FlatpackDbusService,
     MemorySettings,
     parse_sim_schedule,
+    settings_table,
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
 from flatpack2.shelf import ShelfManager  # noqa: E402
@@ -229,7 +230,7 @@ def main(argv=None, sleep=None):
             else dbus.SystemBus()
         if "com.victronenergy.settings" not in bus.list_names():
             log.warning("no localsettings service: using in-memory settings (simulate)")
-            settings = MemorySettings(FlatpackDbusService.default_settings(cfg))
+            settings = MemorySettings(settings_table(cfg))
     service = FlatpackDbusService(cfg, policy, clock, settings=settings)
     shelf = ShelfManager(cfg.shelf, UnitStore(DEFAULT_STORE_PATH))
 
