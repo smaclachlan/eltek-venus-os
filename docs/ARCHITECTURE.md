@@ -233,11 +233,55 @@ fault injection (`set_alarm_bits`, `go_silent`). `SimulatedShelf` hosts N units
 on one transport. It can also run standalone on a socketcan interface
 (`python -m flatpack2.simulator vcan0 --units 3`).
 
-## 7. Phase 2 (not in v1)
+## 7. Phase 2: charge window and off-state
 
-Efficiency parking (50/80% band, 30 s averaging and hold), redundancy N+1,
-make-before-break duty rotation, park keepalive 3.5 s, `Mode=Off` -> park all.
-Optional gui-v2 plugin. SetupHelper package.
+Owner's use case: one Flatpack2 per bank (more later), charging only inside a
+daily tariff window, and **off outside it without an AC isolator**.
+
+### 7.1 Decisions
+
+| # | Decision |
+|---|----------|
+| P1 | The window comes from the **ESS scheduled-charge slots**. **External control overrides** them (Home Assistant / Node-RED via D-Bus or MQTT). |
+| P2 | Off = **park** every unit, and (configurable, **on by default**) **swap the EEPROM default voltage** to `off_default_voltage_v` (43.5 V), so a dead driver fails *off* outside the window. |
+| P3 | One shelf = one bank = one CAN bus. Multi-bank grouping on a single bus is out of scope. |
+| P4 | The multi-unit efficiency manager is deferred (phase 3), but per-unit parking and the `_carrying_units()` hook are built now. |
+| P5 | gui-v2 device page (Venus >= 3.70; the owner runs 3.86) is last and non-critical. |
+
+### 7.2 Effective on/off (`window.py`, pure)
+
+```
+WindowController.evaluate(now_wall: datetime, now_mono: float) -> WindowState
+WindowState(open: bool, reason: str, next_change: Optional[datetime])
+```
+Precedence, highest first:
+1. `/Mode` = 4 (Off): off, reason `mode_off`. This is the user's master switch, as in v1.
+2. External override (`/Control/Override`): 1 = force on, 2 = force off, 0 = auto. An optional TTL (`/Control/OverrideTimeout`, seconds, 0 = no expiry) reverts to auto when it lapses, so a dead automation can't hold a state forever. The override and its expiry (wall-clock) are persisted in localsettings across restarts.
+3. Auto: the ESS schedule. The **window is time-based**, evaluated by the driver from `/Settings/CGwacs/BatteryLife/Schedule/Charge/{0..4}/{Day,Start,Duration}` with Victron's day encoding (negative = disabled; 0-6 Sun..Sat; 7 every day; 8 weekdays; 9 weekend), local time, and windows that cross midnight (start + duration > 24 h). It does **not** depend on `/Control/ScheduledCharge`, so EEPROM swaps happen only at time boundaries (at most 2/day per window).
+   - Inside the window, if `respect_ess_soc_target` (default true) and `com.victronenergy.system /Control/ScheduledCharge` == 0 while the time window is open (ESS says the SoC target is reached), the units are parked **without** an EEPROM swap (reason `soc_target`). If the path is unavailable, ignore it.
+   - No enabled slots and no override: behaviour is set by `no_schedule_policy` = `on` (default, v1 behaviour) | `off`.
+
+### 7.3 Off-state sequencing (`shelf.py`)
+
+- `ShelfManager.set_parked(all_units: bool)` parks or releases every unit. Per unit: `park(id, park_voltage_v=45.6)` every `park_keepalive_s=3.5`, release with `release(id)` once (repeat 3x, 1 s apart; release is idempotent). A unit counts as parked if it acks (`ParkAck`) **or** reports ~0 A with state 0x10/0x04 alternating. Some units don't ack (PROTOCOL.md), so a missing ack is not a failure. While parked, no setpoint current is allocated to that unit (`_carrying_units()` excludes it). The setpoint broadcast continues (it keeps logins alive).
+- `ShelfManager.set_default_voltage(v)` replaces the static `default_voltage_v`. The manager writes whenever the desired value differs from the last value written to the currently known units, or a new serial appears. Writes are **budgeted**: `eeprom_write_budget_per_day` (default 8) in a rolling 24 h window. Over budget: skip the write, log an error and raise a D-Bus flag. Parking still happens. Write count is exposed and persisted (`/Control/EepromWrites`).
+- **Close sequence**: park first (immediate effect), then write the off default.
+- **Open sequence**: write the on default first, then release. Rationale: at every instant the EEPROM default matches what the unit is doing, so a crash at any point fails into the current state.
+- Mode Off and override-off use the same sequence. The v1 "43.5 V setpoint" off stays as a belt-and-braces setpoint while parked.
+
+### 7.4 Control and D-Bus changes
+
+- `ControlPolicy.decide(..., window: WindowState)`: closed gives a decision with source `window` (or `mode_off` / `override` / `soc_target`), state 0, current 0, voltage `off_voltage_v`, and `park=True`; `Decision` gains `park: bool`.
+- New D-Bus paths: `/Control/Override` (w), `/Control/OverrideTimeout` (w), `/Control/OverrideExpires` (unix ts or null), `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` (unix ts), `/Control/EepromWrites`, `/Control/EepromBudgetExceeded`, `/Units/<n>/Parked`.
+- The driver reads the ESS schedule settings and `/Control/ScheduledCharge` via velib `DBusMonitor` (or `SettingsDevice` read-only). Wall clock comes from `datetime.now()` (Venus local time); everything else stays monotonic.
+
+### 7.5 Hardware verification additions
+
+Park/release on the real unit (ack or not, LEDs dark, 0 A); EEPROM default swap observed by stopping the service inside and outside the window; whether `0x28 0x15` reads the default back (grammar suggests read = write op - 1; CLI `read-default-voltage`, experimental).
+
+### 7.6 Later (phase 3)
+
+Efficiency manager (50/80% band, N+1, make-before-break rotation); SetupHelper / `/data/apps` packaging; multi-bank grouping.
 
 ## 8. Hardware verification items (owner, on the Cerbo)
 
