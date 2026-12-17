@@ -167,10 +167,10 @@ def main(argv=None, sleep=None):
         driver.set_schedule([sim_slot])
         log.info("simulated charge window: %s", args.sim_schedule)
     else:
-        # ESS schedule + /Control/ScheduledCharge from localsettings / systemcalc.
-        # Absent services read as an empty schedule (-> no_schedule_policy).
+        # ESS schedule from localsettings. Absent or unreadable settings report
+        # None: the window parks (schedule_unavailable) until they appear.
         ess_monitor = EssScheduleMonitor(  # noqa: F841  (kept alive for its callbacks)
-            driver.set_schedule, driver.set_scheduled_charge)
+            driver.set_schedule)
 
     if supervisor is not None:
         driver.link_ok = supervisor.recover(clock())

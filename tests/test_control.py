@@ -180,7 +180,7 @@ def _open():
     return WindowState(True, "schedule_open")
 
 
-@pytest.mark.parametrize("reason", ["schedule_closed", "soc_target", "override_off",
+@pytest.mark.parametrize("reason", ["schedule_closed", "schedule_unavailable", "override_off",
                                     "mode_off", "no_schedule"])
 def test_window_closed_parks(reason):
     pol = policy()
@@ -256,7 +256,7 @@ window_st = st.one_of(
               reason=st.sampled_from(["override_on", "schedule_open", "no_schedule"])),
     st.builds(WindowState, open=st.just(False),
               reason=st.sampled_from(["mode_off", "override_off", "schedule_closed",
-                                      "soc_target", "no_schedule"])))
+                                      "schedule_unavailable", "no_schedule"])))
 
 
 @settings(max_examples=300, deadline=None)
@@ -269,7 +269,7 @@ def test_invariants(limits, writes, now, mode_on, user, window):
         pol.update_link(v, i, t)
     d = pol.decide(now, mode_on, user, window)
     assert d.source in ("dvcc", "standalone", "startup", "fallback", "off", "mode_off",
-                        "override_off", "schedule_closed", "soc_target", "no_schedule")
+                        "override_off", "schedule_closed", "schedule_unavailable", "no_schedule")
     if window is not None and not window.open:
         assert d.park and d.state == 0 and d.source == window.reason
         assert d.current_a == min(limits.off_current_a, limits.max_current_a)

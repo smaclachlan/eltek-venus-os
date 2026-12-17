@@ -191,15 +191,14 @@ def test_slots_from_values():
     v = {f"{PFX}/0/Day": 7, f"{PFX}/0/Start": 3600, f"{PFX}/0/Duration": 21600,
          f"{PFX}/1/Day": -7, f"{PFX}/1/Start": 0, f"{PFX}/1/Duration": 3600,      # disabled
          f"{PFX}/2/Day": 8, f"{PFX}/2/Start": 82800.0, f"{PFX}/2/Duration": 7200,  # float
-         f"{PFX}/3/Day": 1, f"{PFX}/3/Start": None, f"{PFX}/3/Duration": 3600,     # invalid
-         f"{PFX}/4/Day": 0, f"{PFX}/4/Start": 0}                                   # missing
-    assert slots_from_values(v) == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 82800, 7200)]
-    assert slots_from_values({}) == []
+         f"{PFX}/3/Day": 11, f"{PFX}/3/Start": 0, f"{PFX}/3/Duration": 60,         # monthly
+         f"{PFX}/4/Day": -1, f"{PFX}/4/Start": 0, f"{PFX}/4/Duration": 0}
+    # Day 11 is kept (the window warns and disables it); -ve days are dropped.
+    assert slots_from_values(v) == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 82800, 7200),
+                                    ScheduleSlot(11, 0, 60)]
+    assert slots_from_values({}) is None                 # nothing readable: unavailable
     assert slots_from_values({f"{PFX}/0/Day": True, f"{PFX}/0/Start": 0,
-                              f"{PFX}/0/Duration": 1}) == []
-    nan = float("nan")
-    assert slots_from_values({f"{PFX}/0/Day": 7, f"{PFX}/0/Start": nan,
-                              f"{PFX}/0/Duration": 1}) == []
+                              f"{PFX}/0/Duration": 1}) is None
 
 
 def test_parse_sim_schedule():
@@ -233,22 +232,35 @@ class FakeMonitor:
 
 def test_ess_monitor_reports_changes_only():
     fm = FakeMonitor()
-    sched, charge = [], []
-    mon = EssScheduleMonitor(sched.append, charge.append, monitor=fm)
-    assert sched == [[]] and charge == [None]            # services absent: empty / None
+    sched = []
+    mon = EssScheduleMonitor(sched.append, monitor=fm)
+    assert sched == [None]                               # services absent: UNAVAILABLE
     mon.refresh()
-    assert len(sched) == 1 and len(charge) == 1          # unchanged: no callbacks
-    for f, v in (("Day", 7), ("Start", 3600), ("Duration", 21600)):
-        fm.values[("com.victronenergy.settings", f"{PFX}/0/{f}")] = v
-    fm.values[("com.victronenergy.system", "/Control/ScheduledCharge")] = 0
+    assert len(sched) == 1                               # unchanged: no callbacks
+    for n in range(5):                                   # slot 0 enabled, 1..4 disabled
+        for f, v in (("Day", 7 if n == 0 else -7), ("Start", 3600), ("Duration", 21600)):
+            fm.values[("com.victronenergy.settings", f"{PFX}/{n}/{f}")] = v
     mon.refresh()
-    assert sched[-1] == [ScheduleSlot(7, 3600, 21600)] and charge[-1] == 0
+    assert sched[-1] == [ScheduleSlot(7, 3600, 21600)]
     n = len(sched)
     mon.refresh()
     assert len(sched) == n
+    del fm.values[("com.victronenergy.settings", f"{PFX}/3/Start")]   # one value unreadable
+    mon.refresh()
+    assert sched[-1] is None
     fm.values.clear()                                    # services vanish
     mon.refresh()
-    assert sched[-1] == [] and charge[-1] is None
+    assert sched[-1] is None
+
+
+def test_slots_from_values_none_when_any_value_missing_or_bad():
+    full = {f"{PFX}/{n}/{f}": v for n in range(5)
+            for f, v in (("Day", -7), ("Start", 0), ("Duration", 0))}
+    assert slots_from_values(full) == []                 # all disabled: known, empty
+    for bad in (None, "x", float("nan")):
+        d = dict(full)
+        d[f"{PFX}/2/Duration"] = bad
+        assert slots_from_values(d) is None
 
 
 def test_helpers():
@@ -417,12 +429,10 @@ for n, (d, st, du) in enumerate([(7, 3600, 21600), (-7, 0, 0), (-7, 0, 0), (-7, 
 settings.register()
 system = VeDbusService("com.victronenergy.system", conn(), register=False)
 system.add_path("/DeviceInstance", 0)
-system.add_path("/Control/ScheduledCharge", 1, writeable=True)
 system.register()
 print("ready", flush=True)
 
 def change():
-    system["/Control/ScheduledCharge"] = 0
     settings[PFX + "/1/Day"] = 8
     settings[PFX + "/1/Start"] = 0
     settings[PFX + "/1/Duration"] = 1800
@@ -443,14 +453,13 @@ from flatpack2.window import ScheduleSlot
 proc = subprocess.Popen([sys.executable, "-c", %(services)r], stdout=subprocess.PIPE, text=True)
 assert proc.stdout.readline().strip() == "ready"
 
-sched, charge = [], []
+sched = []
 loop = GLib.MainLoop()
-mon = EssScheduleMonitor(sched.append, charge.append)
-assert sched[0] == [ScheduleSlot(7, 3600, 21600)] and charge[0] == 1, (sched, charge)
+mon = EssScheduleMonitor(sched.append)
+assert sched[0] == [ScheduleSlot(7, 3600, 21600)], sched
 GLib.timeout_add(3000, loop.quit)
 loop.run()
 proc.terminate()
-assert charge[-1] == 0, charge
 assert sched[-1] == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 0, 1800)], sched
 print("OK")
 """

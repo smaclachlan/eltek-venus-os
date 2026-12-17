@@ -56,7 +56,7 @@ def test_force_reconfigure_option(tmp_path):
 def test_window_defaults():
     cfg = load_defaults()
     w = cfg.window
-    assert w.respect_ess_soc_target is True and w.no_schedule_policy == "on"
+    assert w.no_schedule_policy == "off" and not hasattr(w, "respect_ess_soc_target")
     assert not hasattr(w, "eeprom_swap") and not hasattr(w, "off_default_voltage_v")
     assert cfg.shelf.park_voltage_v == 45.6
     assert cfg.shelf.eeprom_write_budget_per_day == 4 and cfg.shelf.eeprom_lifetime_cap == 100
@@ -64,16 +64,20 @@ def test_window_defaults():
 
 
 def test_window_overrides(tmp_path):
-    cfg = load_with(tmp_path, "[window]\nrespect_ess_soc_target = no\n"
-                              "no_schedule_policy = off\n"
+    cfg = load_with(tmp_path, "[window]\nno_schedule_policy = on\n"
                               "[shelf]\npark_voltage_v = 46\neeprom_write_budget_per_day = 4\n"
                               "eeprom_lifetime_cap = 20\n"
                               "[timing]\npark_keepalive_s = 2.5\nrelease_repeats = 2\n")
-    assert cfg.window.respect_ess_soc_target is False
-    assert cfg.window.no_schedule_policy == "off"
+    assert cfg.window.no_schedule_policy == "on"
     assert cfg.shelf.eeprom_lifetime_cap == 20
     assert cfg.shelf.park_voltage_v == 46.0 and cfg.shelf.eeprom_write_budget_per_day == 4
     assert cfg.shelf.park_keepalive_s == 2.5 and cfg.shelf.release_repeats == 2
+
+
+def test_respect_ess_soc_target_is_deprecated_and_ignored(tmp_path, caplog):
+    cfg = load_with(tmp_path, "[window]\nrespect_ess_soc_target = true\n")
+    assert not hasattr(cfg.window, "respect_ess_soc_target")
+    assert "respect_ess_soc_target is DEPRECATED" in caplog.text
 
 
 def test_override_merges(tmp_path):

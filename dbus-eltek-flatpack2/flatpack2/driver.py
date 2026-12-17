@@ -15,7 +15,6 @@ from .transport import CanTransport, LinkConfigurator, SocketCanTransport, Trans
 from .window import (
     REASON_SCHEDULE_CLOSED,
     REASON_SCHEDULE_OPEN,
-    REASON_SOC_TARGET,
     ScheduleSlot,
     WindowController,
     WindowState,
@@ -29,7 +28,7 @@ RECOVER_INTERVAL_S = 5.0
 #: Wall clock (naive local time) below which the date is not trusted.
 MIN_VALID_YEAR = 2025
 REASON_CLOCK_INVALID = "clock_invalid"
-_CLOCK_DEPENDENT = frozenset([REASON_SCHEDULE_OPEN, REASON_SCHEDULE_CLOSED, REASON_SOC_TARGET])
+_CLOCK_DEPENDENT = frozenset([REASON_SCHEDULE_OPEN, REASON_SCHEDULE_CLOSED])
 
 #: publisher(snapshot, decision, now, window_state); window_state is None when
 #: the driver has no WindowController.
@@ -144,17 +143,14 @@ class Driver:
 
     # -- window inputs (called by the D-Bus side) ------------------------------
 
-    def set_schedule(self, slots: List[ScheduleSlot]) -> None:
+    def set_schedule(self, slots: Optional[List[ScheduleSlot]]) -> None:
+        """``None`` = schedule unavailable (parks); a list is the schedule."""
         if self.window is not None:
             self.window.set_schedule(slots)
 
     def set_override(self, mode: int, expires_at: Optional[datetime] = None) -> None:
         if self.window is not None:
             self.window.set_override(mode, expires_at)
-
-    def set_scheduled_charge(self, value: Optional[int]) -> None:
-        if self.window is not None:
-            self.window.set_scheduled_charge(value)
 
     # -- periodic -----------------------------------------------------------
 

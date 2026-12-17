@@ -226,16 +226,20 @@ def test_no_failsafe_means_no_eeprom_write():
     assert r.units[0].eeprom_default_v == pytest.approx(53.5)    # simulator factory default
 
 
-def test_soc_target_parks_without_eeprom_write():
+def test_schedule_unavailable_parks_without_eeprom_write_and_override_beats_it():
     r = WindowRig(wall=IN_WINDOW)
     r.run(15.0)
     writes = r.snap.eeprom_writes
     assert writes == 1 and not r.units[0].parked
-    r.driver.set_scheduled_charge(0)
+    r.driver.set_schedule(None)                      # settings vanish / restart
     r.run(8.0)
-    assert r.driver.decision.source == "soc_target" and r.units[0].parked
+    assert r.driver.decision.source == "schedule_unavailable" and r.units[0].parked
     assert r.snap.eeprom_writes == writes
-    r.driver.set_scheduled_charge(None)
+    r.driver.set_override(1)
+    r.run(8.0)
+    assert r.driver.decision.source == "dvcc" and not r.units[0].parked
+    r.driver.set_override(0)
+    r.driver.set_schedule([ScheduleSlot(7, 0, 86400)])
     r.run(8.0)
     assert not r.units[0].parked and r.snap.eeprom_writes == writes
 
@@ -256,7 +260,8 @@ def test_clock_invalid_parks_and_override_applies_with_no_special_default_handli
 
 
 def test_clock_invalid_does_not_hide_mode_off_or_no_schedule():
-    r = WindowRig(wall=datetime(1970, 1, 1), schedule=())
+    r = WindowRig(wall=datetime(1970, 1, 1), schedule=(),
+                  window_cfg=WindowConfig(no_schedule_policy="on"))
     r.run(2.0)
     assert r.driver.window_state.reason == "no_schedule" and r.driver.window_state.open
     r.mode = False

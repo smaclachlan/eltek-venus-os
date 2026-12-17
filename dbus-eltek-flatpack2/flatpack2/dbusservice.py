@@ -215,8 +215,6 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
 
 ESS_SLOTS = 5
 SETTINGS_SERVICE = "com.victronenergy.settings"
-SYSTEM_SERVICE = "com.victronenergy.system"
-SCHEDULED_CHARGE_PATH = "/Control/ScheduledCharge"
 _SCHEDULE_BASE = "/Settings/CGwacs/BatteryLife/Schedule/Charge"
 
 
@@ -231,17 +229,22 @@ def _int_or_none(v: Any) -> Optional[int]:
     return int(v)
 
 
-def slots_from_values(values: Dict[str, Any]) -> List[ScheduleSlot]:
-    """ESS schedule settings ({path: value}) -> enabled slots.
+def slots_from_values(values: Dict[str, Any]) -> Optional[List[ScheduleSlot]]:
+    """ESS schedule settings ({path: value}) -> enabled slots, or ``None``.
 
-    A slot needs numeric Day, Start and Duration; missing/None values (service
-    absent) or a negative Day (disabled in Victron's encoding) drop the slot.
+    ``None`` means the schedule is *unavailable*: any Day/Start/Duration of any
+    of the five slots is missing or not a number (localsettings absent or
+    restarting). The caller must park, not treat it as "no schedule". A negative
+    Day is Victron's "disabled" and drops the slot. ``Start`` is kept raw; the
+    window takes it modulo 24 h, as Victron's schedule.py does.
     """
     slots = []  # type: List[ScheduleSlot]
     for n in range(ESS_SLOTS):
         day, start, dur = (_int_or_none(values.get(f"{_SCHEDULE_BASE}/{n}/{f}"))
                            for f in ("Day", "Start", "Duration"))
-        if day is None or start is None or dur is None or day < 0:
+        if day is None or start is None or dur is None:
+            return None
+        if day < 0:
             continue
         slots.append(ScheduleSlot(day, start, dur))
     return slots
@@ -273,25 +276,21 @@ def expiry_to_datetime(expires_unix: Any) -> Optional[datetime]:
 
 
 class EssScheduleMonitor:
-    """Watches the ESS charge schedule and ``/Control/ScheduledCharge`` via velib's
-    DbusMonitor and reports changes. Missing services or paths read as an empty
-    schedule / ``None``; DbusMonitor rescans when the services (re)appear.
+    """Watches the ESS charge schedule via velib's DbusMonitor and reports
+    changes. Missing services or paths report ``None`` (schedule unavailable:
+    the driver parks); DbusMonitor rescans when the services (re)appear.
     ``monitor`` is injectable for tests (anything with ``get_value``)."""
 
-    def __init__(self, on_schedule: Callable[[List[ScheduleSlot]], None],
-                 on_scheduled_charge: Callable[[Optional[int]], None],
+    def __init__(self, on_schedule: Callable[[Optional[List[ScheduleSlot]]], None],
                  monitor: Any = None) -> None:
         self._on_schedule = on_schedule
-        self._on_scheduled_charge = on_scheduled_charge
         self._slots = None  # type: Optional[List[ScheduleSlot]]
-        self._charge = None  # type: Optional[int]
         self._first = True
         if monitor is None:
             from dbusmonitor import DbusMonitor  # lazy: needs dbus
 
             dummy = {"code": None, "whenToLog": "configChange", "accessLevel": None}
-            tree = {SETTINGS_SERVICE: {p: dummy for p in schedule_paths()},
-                    SYSTEM_SERVICE: {SCHEDULED_CHARGE_PATH: dummy}}
+            tree = {SETTINGS_SERVICE: {p: dummy for p in schedule_paths()}}
             monitor = DbusMonitor(tree, self._changed, self._device_event,
                                   self._device_event)
         self._monitor = monitor
@@ -306,14 +305,9 @@ class EssScheduleMonitor:
     def refresh(self) -> None:
         values = {p: self._monitor.get_value(SETTINGS_SERVICE, p) for p in schedule_paths()}
         slots = slots_from_values(values)
-        raw = self._monitor.get_value(SYSTEM_SERVICE, SCHEDULED_CHARGE_PATH)
-        charge = _int_or_none(raw)
         if self._first or slots != self._slots:
             self._slots = slots
             self._on_schedule(slots)
-        if self._first or charge != self._charge:
-            self._charge = charge
-            self._on_scheduled_charge(charge)
         self._first = False
 
 

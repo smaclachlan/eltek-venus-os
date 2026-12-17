@@ -255,6 +255,13 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True) -> 
     if shelf.eeprom_lifetime_cap < 1:
         raise ConfigError("[shelf] eeprom_lifetime_cap must be >= 1")
 
+    if "respect_ess_soc_target" in window_d:
+        # Removed feature (it read the wrong ESS flag). Not an error: old
+        # configs must still start.
+        window_d = {k: v for k, v in window_d.items() if k != "respect_ess_soc_target"}
+        log.warning("[window] respect_ess_soc_target is DEPRECATED and ignored: the "
+                    "SoC-target park was removed (DVCC and the BMS taper charging near "
+                    "full). Delete the line from config.ini")
     try:
         window = WindowConfig(**window_d)  # type: ignore[arg-type]
     except (ValueError, TypeError) as exc:
