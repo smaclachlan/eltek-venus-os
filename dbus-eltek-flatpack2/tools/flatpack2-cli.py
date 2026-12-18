@@ -30,6 +30,11 @@ settle time. With --readback every unit's current default
 is read first and nothing is written if they all already match. A successful
 write is recorded in the driver's unit store.
 
+``park`` holds units off like the driver: login + park every PARK_KEEPALIVE_S and the floor
+setpoint (43.7 V, 0.1 A) every second. Without the setpoint a parked unit wakes after ~20 s
+and re-parks. ``release`` and the end of ``park`` keep the floor setpoint going while the
+units resume.
+
 ``setpoint`` logs the units in and broadcasts a voltage and a TOTAL current limit (split
 across the units) every second until Ctrl-C or --seconds, like the driver does. Afterwards
 the units revert to their EEPROM default voltage after ~13 s. Bench use only.
@@ -475,9 +480,20 @@ def check_park_args(seconds: float, park_voltage: float) -> None:
         raise CliError(f"--park-voltage: {exc}", 2) from exc
 
 
+def floor_setpoint(max_voltage: float) -> Frame:
+    """The setpoint the driver broadcasts while parked: protocol floor voltage and current,
+    OVP as for the ``setpoint`` command."""
+    ovp = check_setpoint_args(p.VOLTAGE_MIN_V, p.CURRENT_MIN_A, None, max_voltage, 100.0)
+    return p.setpoint(p.CURRENT_MIN_A, p.VOLTAGE_MIN_V, p.VOLTAGE_MIN_V, ovp)
+
+
 def park_units(bus: Bus, target: str, seconds: float = 30.0,
-               park_voltage: float = PARK_VOLTAGE_V, discover_s: float = 3.0) -> str:
-    """Log the target units in, park them for ``seconds`` (keepalives), then release.
+               park_voltage: float = PARK_VOLTAGE_V, discover_s: float = 3.0,
+               max_voltage: float = p.VOLTAGE_MAX_V) -> str:
+    """Log the target units in, park them for ``seconds``, then release.
+
+    Like the driver: login + park every PARK_KEEPALIVE_S and the floor setpoint every second
+    (without it a parked unit wakes after ~20 s, then re-parks, cycling).
 
     Returns a report: acks and output current while parked, and after release.
     """
@@ -488,20 +504,33 @@ def park_units(bus: Bus, target: str, seconds: float = 30.0,
     listing = ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))
     bus.log(f"parking {len(ids)} unit(s) at {park_voltage:.1f} V for {seconds:g} s: {listing}")
 
-    def keepalive() -> None:
-        for serial, uid in sorted(ids.items()):
-            bus.send(p.login(uid, serial))
-            bus.send(p.park(uid, park_voltage))
-    bus.run_for(seconds, refresh=keepalive, refresh_every=PARK_KEEPALIVE_S)
+    setpoint = floor_setpoint(max_voltage)
+    last_park = None  # type: Optional[float]
+
+    def tick() -> None:
+        nonlocal last_park
+        now = bus.clock()
+        if last_park is None or now - last_park >= PARK_KEEPALIVE_S:
+            for serial, uid in sorted(ids.items()):
+                bus.send(p.login(uid, serial))
+                bus.send(p.park(uid, park_voltage))
+            last_park = now
+        bus.send(setpoint)
+    bus.run_for(seconds, refresh=tick, refresh_every=SETPOINT_INTERVAL_S)
     report = ["while parked:"] + _unit_lines(bus, ids)
-    release_units_sent(bus, ids)
+    release_units_sent(bus, ids, max_voltage=max_voltage)
     report += ["after release:"] + _unit_lines(bus, ids)
     return "\n".join(report)
 
 
-def release_units_sent(bus: Bus, ids: Dict[bytes, int], repeats: int = RELEASE_REPEATS) -> None:
-    """Send ``repeats`` release frames per unit, 1 s apart, keeping logins fresh."""
+def release_units_sent(bus: Bus, ids: Dict[bytes, int], repeats: int = RELEASE_REPEATS,
+                       max_voltage: float = p.VOLTAGE_MAX_V) -> None:
+    """Send ``repeats`` release frames per unit, 1 s apart, keeping logins fresh and the
+    floor setpoint going so the units come back at the floor, not their EEPROM default."""
+    setpoint = floor_setpoint(max_voltage)
+
     def release() -> None:
+        bus.send(setpoint)
         for serial, uid in sorted(ids.items()):
             bus.send(p.login(uid, serial))
             bus.send(p.release(uid))
@@ -509,13 +538,14 @@ def release_units_sent(bus: Bus, ids: Dict[bytes, int], repeats: int = RELEASE_R
     bus.run_for(1.0)
 
 
-def release_units(bus: Bus, target: str, discover_s: float = 3.0) -> str:
+def release_units(bus: Bus, target: str, discover_s: float = 3.0,
+                  max_voltage: float = p.VOLTAGE_MAX_V) -> str:
     ids = select_ids(target, discover(bus, discover_s))
     login_all(bus, ids, 1.0)
     bus.obs.park_acks.clear()
     bus.log("releasing {} unit(s): {}".format(
         len(ids), ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))))
-    release_units_sent(bus, ids)
+    release_units_sent(bus, ids, max_voltage=max_voltage)
     return "\n".join(["after release:"] + _unit_lines(bus, ids))
 
 
@@ -773,9 +803,10 @@ def _run(args: argparse.Namespace, bus: Bus, max_voltage: float,
     elif args.cmd == "sniff":
         sniff(bus, args.seconds, args.raw)
     elif args.cmd == "park":
-        print(park_units(bus, args.target, args.seconds, args.park_voltage))
+        print(park_units(bus, args.target, args.seconds, args.park_voltage,
+                         max_voltage=max_voltage))
     elif args.cmd == "release":
-        print(release_units(bus, args.target))
+        print(release_units(bus, args.target, max_voltage=max_voltage))
     elif args.cmd == "read-default-voltage":
         print(read_default_voltage(bus))
     elif args.cmd == "setpoint":
