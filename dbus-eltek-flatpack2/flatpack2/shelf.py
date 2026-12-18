@@ -20,7 +20,6 @@ for the caller to send.
 """
 import logging
 import math
-import statistics
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -99,6 +98,13 @@ LIFETIME_CAP = 100
 BLOCKED_LOG_S = 3600.0
 #: Minimum seconds between attempts to save a store that failed to save.
 SAVE_RETRY_S = 30.0
+
+
+def _median(values: List[float]) -> float:
+    """Median of a non-empty list. Venus OS's Python omits the statistics module."""
+    v = sorted(values)
+    mid = len(v) // 2
+    return v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2.0
 
 
 @dataclass
@@ -380,7 +386,7 @@ class ShelfManager:
             for u in units)
         online = [u for u in units if u.online]
         volts = [u.voltage_v for u in online if u.voltage_v is not None]
-        bus_v = statistics.median(volts) if volts else None
+        bus_v = _median(volts) if volts else None
         currents = [u.current_a for u in online if u.current_a is not None]
         power = None  # type: Optional[float]
         for u in online:
