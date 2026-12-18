@@ -20,11 +20,11 @@ def load_defaults():
 
 def test_defaults():
     cfg = load_defaults()
-    assert cfg.interface == "" and not cfg.readback
+    assert cfg.interface == "" and cfg.readback
     assert (cfg.limits.max_voltage_v, cfg.limits.max_current_a) == (53.5, 100.0)
     assert cfg.failsafe_v == 43.7
     assert cfg.shelf.failsafe_v == 43.7 and cfg.shelf.ovp_voltage_v == 55.5   # max + 2 V
-    assert cfg.shelf.max_voltage_v == 53.5 and not cfg.shelf.readback
+    assert cfg.shelf.max_voltage_v == 53.5 and cfg.shelf.readback
     assert cfg.limits.park_on_zero_current is False
 
 
@@ -75,6 +75,21 @@ def test_failsafe_off(tmp_path, value):
 def test_invalid_rejected(tmp_path, text, msg):
     with pytest.raises(config.ConfigError, match=msg):
         load_with(tmp_path, text)
+
+
+def test_stub_config_parses_to_defaults(tmp_path):
+    import re
+    sh = open(os.path.join(BASE, "install.sh")).read()
+    stub = re.search(r"<<'STUB'\n(.*?)\nSTUB\n", sh, re.S).group(1)
+    assert load_with(tmp_path, stub + "\n") == load_defaults()
+
+
+def test_keys_outside_a_section_are_a_clear_error(tmp_path):
+    with pytest.raises(config.ConfigError) as exc:
+        load_with(tmp_path, "# note\ninterface = vecan0\n")
+    msg = str(exc.value)
+    assert "config.ini" in msg and "line 2" in msg
+    assert "[can]" in msg and "[limits]" in msg and "[failsafe]" in msg
 
 
 def test_missing_explicit_file(tmp_path):

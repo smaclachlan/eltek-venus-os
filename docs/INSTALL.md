@@ -69,7 +69,7 @@ errors. Restart after editing.
 | `[limits] max_voltage_v` | 53.5 | Ceiling on any commanded voltage: your battery's max charge voltage. |
 | `[limits] park_on_zero_current` | false | Park when the requested current is ~0. Leave false: some BMSs (e.g. Pylontech) ask for 0 A when full and while balancing. |
 | `[failsafe] voltage` | off | What the rectifiers do when the driver stops: `off` (43.7 V, about 0 A) or a voltage in 43.7..`max_voltage_v` (charge at any hour). |
-| `[failsafe] readback` | false | Read each unit's EEPROM default before writing. Experimental; enable after the bench test. |
+| `[failsafe] readback` | true | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
 
 ```ini
 [can]
@@ -110,6 +110,11 @@ the driver sets 125 kbit/s on a port that is down).
 Services -> VE.Can port*, or the GX fights the driver for the bitrate. The
 driver sets 125 kbit/s itself. After the first start,
 `ip -details link show can1` must show `bitrate 125000` and `UP`.
+
+**Wiring the VE.Can port (bench-verified):** on the VE.Can RJ45, pin 7 is
+CAN-H and pin 8 is CAN-L. Swapped, the port shows tx-warning/bus-off with
+nothing ACKing. Connect the common negative (the rectifier's negative rail and
+the GX share one reference) and terminate the bus (120 ohm at each physical end).
 
 **External gs_usb adapter:** `interface = driver:gs_usb` selects it by kernel
 driver (also `driver:slcan`). Exactly one interface may match, otherwise the
@@ -197,7 +202,7 @@ link up), `--force`.
 | `set-default-voltage <V> --yes-i-understand [--readback] [--max-voltage V]` | Write the EEPROM default to all logged-in units. 43.7..57.6 V, and not above `max_voltage_v` unless `--max-voltage` is given. Recorded in the unit store. |
 | `setpoint --voltage V --current A [--seconds N] [--ovp V] [--max-voltage V] [--allow-43.5]` | Bench: log units in and broadcast the voltage and a TOTAL current limit (split per unit, floor 0.1 A each) every second, until Ctrl-C or N seconds. Same voltage ceiling rule as `set-default-voltage`; current 0..`max_current_a` (100 if unset); OVP defaults to ceiling + 2 V. Units revert to their EEPROM default ~13 s after it stops. |
 | `--allow-43.5` (on `setpoint` and `set-default-voltage`) | Bench only: lowers the 43.7 V floor to 43.5 V, the documented Flatpack2 minimum, to test whether a unit accepts it. The driver never uses it. |
-| `read-default-voltage` | Experimental: ask units for their EEPROM default. |
+| `read-default-voltage` | Ask units for their EEPROM default (verified on a Flatpack2 HE unit). |
 
 ## Simulation and the unit store
 

@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Any, Callable, List, Optional
 
 from .control import ControlPolicy, Decision
-from .guard import RateLimitedLog
+from .guard import RateLimitedLog, RepeatedCondition
 from .link import LinkConfigurator
 from .shelf import ShelfManager, ShelfSnapshot
 from .transport import CanTransport, SocketCanTransport, TransportError
@@ -121,6 +121,7 @@ class Driver:
         self.on_link_down = on_link_down
         self.executor = executor
         self._errors = RateLimitedLog(log)
+        self._link_lost = RepeatedCondition(log)
         self._recovering = False
         self.link_ok = True
         self.decision = None  # type: Optional[Decision]
@@ -132,7 +133,7 @@ class Driver:
 
     def _fail(self, exc: Exception) -> None:
         if self.link_ok:
-            log.error("CAN link lost: %s", exc)
+            self._link_lost.occurred("CAN link lost: %s", exc)
             self.link_ok = False
             if self.on_link_down is not None:
                 try:
@@ -158,6 +159,8 @@ class Driver:
         except TransportError as exc:
             self._fail(exc)
             return False
+        if frames:
+            self._link_lost.cleared("CAN link healthy again (frames received)")
         for frame in frames:
             for reply in self.shelf.on_frame(frame, now):
                 if not self._send(reply):
@@ -222,7 +225,7 @@ class Driver:
         # is nothing to recover, and reopening (then failing the poll again)
         # would flap and log "recovered" every attempt.
         if supervisor.is_up() and supervisor.reopen():  # type: ignore[union-attr]
-            log.info("CAN link recovered")
+            log.debug("CAN link reopened")
             self.link_ok = True
             if self.on_reopen is not None:
                 self.on_reopen()

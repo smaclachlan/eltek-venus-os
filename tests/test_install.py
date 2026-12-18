@@ -53,7 +53,14 @@ def test_install_creates_everything(env):
     res = env.run("install.sh")
     assert res.returncode == 0, res.stdout
     stub = (env.inst / "config.ini").read_text()
-    assert stub.startswith("# Local overrides") and "[can]\ninterface" not in stub
+    assert stub.startswith("# Local overrides")
+    # Section headers are live, keys are commented out.
+    assert "\n[can]\n# interface = vecan0\n" in stub
+    for header in ("[limits]", "[failsafe]"):
+        assert f"\n{header}\n" in stub
+    assert not [ln for ln in stub.splitlines()
+                if "=" in ln and not ln.lstrip().startswith("#")]
+    assert env.down.exists()   # commented keys count as unset
     assert env.link.is_symlink()
     assert os.path.realpath(env.link) == os.path.realpath(env.inst / "service")
     for rel in ("service/run", "service/log/run", "install.sh", "uninstall.sh", "restart.sh"):

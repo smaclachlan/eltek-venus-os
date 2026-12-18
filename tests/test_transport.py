@@ -212,3 +212,32 @@ def test_vcan_roundtrip():
     finally:
         a.close()
         b.close()
+
+
+def test_bus_off_logged_once_then_healthy_again(caplog):
+    import struct
+    now = [0.0]
+    busoff = struct.pack("=IB3x8s", t.CAN_ERR_FLAG | 0x040, 8, bytes(8))
+    good = t.pack_frame(Frame(0x05000000, b"\x01"))
+
+    class Sock:
+        def __init__(self):
+            self.queue = []
+
+        def recv(self, n):
+            if not self.queue:
+                raise BlockingIOError
+            return self.queue.pop(0)
+
+    sock = Sock()
+    tr = _tr_with(sock, lambda: now[0])
+    with caplog.at_level("INFO", logger=t.__name__):
+        for i in range(5):
+            now[0] = i * 30.0
+            sock.queue.append(busoff)
+            tr.recv_all()
+        assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 1
+        sock.queue.append(good)
+        assert len(tr.recv_all()) == 1
+        assert [r.levelname for r in caplog.records].count("INFO") == 1
+        assert "healthy again" in caplog.records[-1].getMessage()

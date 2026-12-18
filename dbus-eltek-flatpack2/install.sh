@@ -44,13 +44,19 @@ else
     cat > config.ini <<'STUB'
 # Local overrides for dbus-eltek-flatpack2.
 # Only keys set here override config.default.ini (which updates replace).
-# Copy the sections/keys you need from config.default.ini, for example:
-#
-# [can]
-# interface = <canX: NOT the BMS-Can port; see config.default.ini>
-#
-# [limits]
+# Uncomment a key to set it; keep it under its [section] header.
+# See config.default.ini for what each key does.
+
+[can]
+# interface = vecan0
+
+[limits]
+# max_current_a =
 # max_voltage_v = 53.5
+
+[failsafe]
+# voltage = off
+# readback = true
 STUB
     echo "Created config.ini (override stub); see config.default.ini for all keys."
 fi
@@ -161,7 +167,7 @@ Next steps:
   3. Set [limits] max_current_a to your DC cabling/fuse rating (A), check
      max_voltage_v and [failsafe], then do a dry run (docs/COMMISSIONING.md).
   4. Re-run $REAL_DIR/install.sh: it removes the down file and starts the service.
-Nothing here has been hardware-verified.
+Only partly hardware-verified so far (see the table in COMMISSIONING.md).
 
 Logs: tail -F /var/log/$NAME/current | tai64nlocal
 MSG
@@ -179,7 +185,7 @@ Before you power the rectifiers from a battery bank:
   * Make sure $IFACE is NOT the BMS-Can port (your battery BMS).
   * If you use the onboard VE.Can port, set its profile to "Disabled" in
     Settings -> Services -> VE.Can port (the driver sets 125 kbit/s itself).
-  * Follow docs/COMMISSIONING.md. Nothing here has been hardware-verified.
+  * Follow docs/COMMISSIONING.md. Only partly hardware-verified so far (see the table in COMMISSIONING.md).
 
 Logs: tail -F /var/log/$NAME/current | tai64nlocal
 MSG

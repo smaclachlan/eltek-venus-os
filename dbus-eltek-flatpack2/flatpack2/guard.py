@@ -41,6 +41,48 @@ class RateLimitedLog:
         return True
 
 
+class RepeatedCondition:
+    """Log a recurring condition (bus-off, link lost) without flooding.
+
+    The first occurrence is logged at ERROR. Repeats are counted and
+    summarised at most once per ``interval_s`` ("still ..., N occurrences
+    since ..."). ``cleared`` logs once at INFO and re-arms.
+    """
+
+    def __init__(self, logger: logging.Logger, interval_s: float = 600.0,
+                 clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time) -> None:
+        self._log = logger
+        self._interval = interval_s
+        self._clock = clock
+        self._wall = wall
+        self._since = None  # type: Any       # wall time of the first occurrence
+        self._last = 0.0                      # clock of the last log line
+        self._count = 0
+
+    @property
+    def active(self) -> bool:
+        return self._since is not None
+
+    def occurred(self, message: str, *args: Any) -> None:
+        now = self._clock()
+        if self._since is None:
+            self._since, self._last, self._count = self._wall(), now, 1
+            self._log.error(message, *args)
+            return
+        self._count += 1
+        if now - self._last >= self._interval:
+            self._last = now
+            since = time.strftime("%H:%M:%S", time.localtime(self._since))
+            self._log.error("still " + message + " (%d occurrences since %s)",
+                            *(args + (self._count, since)))
+
+    def cleared(self, message: str, *args: Any) -> None:
+        if self._since is not None:
+            self._since, self._count = None, 0
+            self._log.info(message, *args)
+
+
 def guarded(logger: RateLimitedLog, what: str, default: Any = None,
             ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Decorator: an exception in the wrapped callback is logged (rate-limited)

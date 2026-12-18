@@ -67,8 +67,8 @@ class Config:
     limits: Limits = Limits()
     #: EEPROM default the units fall back to without a controller (43.7 V = off).
     failsafe_v: float = protocol.VOLTAGE_MIN_V
-    #: Read the EEPROM default back before writing (experimental frame).
-    readback: bool = False
+    #: Read the EEPROM default back before writing (verified on a Flatpack2 HE).
+    readback: bool = True
 
     @property
     def shelf(self) -> ShelfConfig:
@@ -86,6 +86,10 @@ def _read(paths: List[str]) -> configparser.ConfigParser:
                 parser.read_file(fh)
         except OSError as exc:
             raise ConfigError(f"cannot read {path}: {exc}") from exc
+        except configparser.MissingSectionHeaderError as exc:
+            raise ConfigError(
+                f"{path}, line {exc.lineno}: key outside any section. Put keys under "
+                "their [can], [limits] or [failsafe] section header.") from exc
         except configparser.Error as exc:
             raise ConfigError(f"{path}: {exc}") from exc
     return parser

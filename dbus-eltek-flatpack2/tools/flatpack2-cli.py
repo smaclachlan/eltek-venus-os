@@ -7,7 +7,7 @@
     flatpack2-cli.py park <id|serial|all> [--seconds N] [--park-voltage V]
     flatpack2-cli.py release <id|serial|all>
     flatpack2-cli.py set-default-voltage <V> --yes-i-understand [--readback] [--max-voltage V]
-    flatpack2-cli.py read-default-voltage            (EXPERIMENTAL)
+    flatpack2-cli.py read-default-voltage
     flatpack2-cli.py setpoint --voltage V --current A [--seconds N] [--ovp V] [--max-voltage V]
 
 ``set-default-voltage`` and ``setpoint`` also take --allow-43.5 (bench only): it lowers the
@@ -26,7 +26,7 @@ while the service runs (unless --configure-link is also given).
 43.7..57.6 V and not above ``[limits] max_voltage_v`` unless --max-voltage is
 given (still <= 57.6 V). The write is sent only once every unit is online, has
 sent a status frame after our login, and has been logged in for the shelf's
-settle time. With --readback (experimental frame) every unit's current default
+settle time. With --readback every unit's current default
 is read first and nothing is written if they all already match. A successful
 write is recorded in the driver's unit store.
 
@@ -101,7 +101,7 @@ class Observer:
         self.identity = {}  # type: Dict[Tuple[int, int], bytes]
         self.bits = {}  # type: Dict[Tuple[int, str], int]
         self.park_acks = {}  # type: Dict[int, float]        # id -> acked park voltage
-        self.default_voltage = {}  # type: Dict[int, float]  # id -> EXPERIMENTAL readback
+        self.default_voltage = {}  # type: Dict[int, float]  # id -> EEPROM default
         self._assembler = p.IdentityAssembler()
 
     def feed(self, frame: Frame) -> Optional[object]:
@@ -369,6 +369,7 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float,
     if not units:
         raise CliError("no units answered; check wiring, termination and the interface")
     ids = allocate_ids(units)
+    bus.log(f"found {len(ids)} unit(s)")
     verify_write_preconditions(bus, ids)
     frame = p.write_default_voltage(volts, floor_v)
     bus.log("logged in {} unit(s): {}".format(
@@ -381,12 +382,14 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float,
             bus.log(f"every unit already holds {volts:.2f} V; not writing")
             frame, wrote = None, False
     if frame is not None:
+        bus.log("writing")
         bus.log("sending EEPROM default write: id=0x{:08X} data={}".format(
             frame.can_id, frame.data.hex(" ")))
         if not bus.send(frame):
             raise CliError("the write was not sent; nothing was recorded")
         # Keep the logins alive a little so the write is not racing a logout.
         login_all(bus, ids, 1.0)
+    bus.log("done")
     if store is not None:
         store.record_failsafe(list(ids), volts, wrote)
         if not store.healthy:
@@ -399,6 +402,7 @@ def verify_write_preconditions(bus: Bus, ids: Dict[bytes, int]) -> None:
     """Log all units in for the shelf's settle time, then require that each unit
     is online and has sent a status frame after our login. Raises CliError
     otherwise, before anything is written."""
+    bus.log(f"logging in and waiting ~{SETTLE_S + 0.5:.0f} s for the units to settle")
     bus.obs.status.clear()
     seen = {}  # type: Dict[int, float]      # unit id -> clock of the last status frame
 
@@ -516,7 +520,7 @@ def release_units(bus: Bus, target: str, discover_s: float = 3.0) -> str:
 
 
 def read_defaults(bus: Bus, ids: Dict[bytes, int]) -> Dict[int, float]:
-    """EXPERIMENTAL: broadcast the read and collect {unit id: volts} for 2 s."""
+    """Broadcast the read and collect {unit id: volts} for 2 s."""
     bus.obs.default_voltage.clear()
     bus.send(p.read_default_voltage())
     bus.run_for(2.0, refresh=lambda: [bus.send(p.login(u, s)) for s, u in sorted(ids.items())],
@@ -525,7 +529,7 @@ def read_defaults(bus: Bus, ids: Dict[bytes, int]) -> Dict[int, float]:
 
 
 def read_default_voltage(bus: Bus, discover_s: float = 3.0) -> str:
-    """EXPERIMENTAL (0x28 0x15 readback is unverified): log in, send the read, report."""
+    """Log in, send the read (0x28 0x15), report."""
     units = discover(bus, discover_s)
     if not units:
         raise CliError("no units answered; check wiring, termination and the interface")
@@ -534,7 +538,7 @@ def read_default_voltage(bus: Bus, discover_s: float = 3.0) -> str:
     held = read_defaults(bus, ids)
     if not held:
         return "no reply: readback not supported by this firmware"
-    return "\n".join(f"unit {uid}: EEPROM default {v:.2f} V (EXPERIMENTAL readback)"
+    return "\n".join(f"unit {uid}: EEPROM default {v:.2f} V"
                      for uid, v in sorted(held.items()))
 
 
@@ -679,7 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("volts", type=float)
     d.add_argument("--yes-i-understand", action="store_true", required=True)
     d.add_argument("--readback", action="store_true",
-                   help="EXPERIMENTAL: read each unit's default first; skip the write if "
+                   help="read each unit's default first; skip the write if "
                    "they all match")
     d.add_argument("--max-voltage", type=float,
                    help="refuse values above this (default: [limits] max_voltage_v; may be "
@@ -701,7 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl = sub.add_parser("release", help="release parked units")
     rl.add_argument("target", help="unit id, serial (12 hex digits) or 'all'")
     sub.add_parser("read-default-voltage",
-                   help="EXPERIMENTAL: ask units for their EEPROM default voltage")
+                   help="ask units for their EEPROM default voltage")
     return ap
 
 
@@ -773,7 +777,6 @@ def _run(args: argparse.Namespace, bus: Bus, max_voltage: float,
     elif args.cmd == "release":
         print(release_units(bus, args.target))
     elif args.cmd == "read-default-voltage":
-        print("EXPERIMENTAL: the read-back frame is unverified on hardware.")
         print(read_default_voltage(bus))
     elif args.cmd == "setpoint":
         print("BENCH: this commands the output voltage and current of ALL logged-in units.")

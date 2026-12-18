@@ -168,7 +168,7 @@ class ParkAck:
 
 @dataclass(frozen=True)
 class DefaultVoltage:
-    """Reply to read_default_voltage(). EXPERIMENTAL: unverified on hardware."""
+    """Reply to read_default_voltage(). Verified on a Flatpack2 HE unit."""
     unit_id: int
     voltage_v: float
 
@@ -319,11 +319,10 @@ def write_default_voltage(voltage_v: float, floor_v: float = VOLTAGE_MIN_V) -> F
 
 
 def read_default_voltage() -> Frame:
-    """EXPERIMENTAL, UNVERIFIED ON HARDWARE: read the EEPROM default voltage.
+    """Read the EEPROM default voltage (verified on a Flatpack2 HE unit).
 
-    0x05009C00, 28 15 00. Inferred from the grammar (read op = write op 0x29
-    minus 1, as 0x20/0x23 vs capability). The driver sends it only when
-    ``[failsafe] readback`` is on (before its one fail-safe write); the CLI
+    0x05009C00, 28 15 00 (read op = write op 0x29 minus 1). The driver sends it
+    when ``[failsafe] readback`` is on (before its one fail-safe write); the CLI
     sends it for read-default-voltage and ``--readback``.
     """
     return Frame(0x05009C00, b"\x28\x15\x00")
@@ -405,7 +404,7 @@ def _decode(frame: Frame) -> Optional[Message]:
     if not _valid_unit_field(uu):
         return None
 
-    # EXPERIMENTAL (unverified): default-voltage read reply 2B 15 00 <LE16 cV>.
+    # Verified on a Flatpack2 HE: default-voltage read reply 2B 15 00 <LE16 cV>.
     if fn == FN_CAPABILITY and n >= 5 and data[0] == 0x2B and data[1] == 0x15 \
             and data[2] == 0x00:
         return DefaultVoltage(uu, _le16(data, 3) / 100.0)

@@ -63,7 +63,7 @@ voltage = off
 - **`park_on_zero_current`**: leave false unless you have a reason. Some BMSs
   (Pylontech, for example) ask for 0 A when full and repeatedly while balancing;
   with the option on, the shelf would park and release over and over.
-- **`readback`**: leave false until item 8 of the table is checked.
+- **`readback`**: true by default; the read frame is verified on a Flatpack2 HE unit (item 8). Set false only if a unit misbehaves; a unit that does not answer falls back to the store.
 
 Outside the charge window (ESS scheduled-charge slots, or
 `/Control/Override`) the driver **parks** the rectifiers: output off, no AC
@@ -205,16 +205,20 @@ corrected.
 
 | # | Item | How | Result | Date |
 |---|------|-----|--------|------|
-| 1 | The 125 kbit/s setting persists with the VE.Can profile *Disabled* (venus-platform does not reset it); which interface (`vecan0`/`vecan1`) is the port | `ip -details link show vecan0` before and after a reboot and after 10 min | | |
+| 1 | The 125 kbit/s setting persists with the VE.Can profile *Disabled* (venus-platform does not reset it); which interface (`vecan0`/`vecan1`) is the port | `ip -details link show vecan0` before and after a reboot and after 10 min | Partly: the Cerbo GX (Venus OS 3.86) names `vecan0` = VE.Can (`sun4i_can`) and `vecan1` = BMS-Can, with no `/etc/venus/canbus_ports` and full iproute2 `ip`. The driver configured `vecan0` to 125 kbit/s with the profile *Disabled*. Persistence across a reboot is not yet checked. | 2026-12-18 |
 | 2 | VE.Can transceiver tolerates the Flatpack CAN reference (PSU negative = battery negative, shared with the GX) | measure the ground difference; run for hours | | |
 | 3 | DVCC writes `/Link/*` and distributes the CCL correctly with Quattro + MPPTs + the shelf | `dbus-spy`: `/Link/ChargeCurrent` is written; the total respects the BMS | | |
 | 4 | `/Units/*` telemetry matches PowerSuite or the front panel | compare V, I, temperatures, AC input | | |
 | 5 | Park behaviour: LEDs dark, current 0 A | `/Units/<n>/Parked`, front panel, meter | | |
 | 6 | Units accept 43.5 V as well as 43.7 V (driver floor is 43.7) | bench shelf, battery disconnected: set each as the default with PowerSuite and measure after the logout delay | | |
-| 7 | The EEPROM default persists across a power cycle | check `/Control/EepromWrites`, power cycle, measure | | |
-| 8 | The read-back frame (`0x28 0x15`) returns what was written | `flatpack2-cli.py read-default-voltage` after a write; then set `readback = true`, restart (no second write) | | |
+| 7 | The EEPROM default persists across a power cycle | check `/Control/EepromWrites`, power cycle, measure | Verified: wrote 48.0 V, power-cycled, the unit fell back to 48 V. | 2026-12-18 |
+| 8 | The read-back frame (`0x28 0x15`) returns what was written | `flatpack2-cli.py read-default-voltage` after a write; then set `readback = true`, restart (no second write) | Verified on a Flatpack2 HE unit: wrote 48.0 V, `read-default-voltage` returned 48.00 V. `readback` now defaults to true. | 2026-12-18 |
 | 9 | The actual current at the 0.1 A per-unit floor (a 0 A CCL from the BMS) | set the DVCC charge current limit to 0 with the window open; meter and `/Units/<n>/Current` | | |
 | 10 | The fail-safe voltage appears within about 15 s of the service stopping | section 9 stop test; measure | | |
 | 11 | Alarm bit order (which bit is which alarm) | provoke one (pull AC from a unit); compare `/Units/<n>/AlarmText` with the front panel | | |
 | 12 | MQTT override: `{"value": 2}` on `W/<portal-id>/alternator/<instance>/Control/Override` parks the shelf, `0` restores auto | publish; watch `/Control/Override` and `/Control/WindowReason` | | |
 | 13 | The GUI plugin loads via `vam`; the stock alternator page shows for ProductId 0xB091 | `install-gui.sh` output; pages in *Settings -> Devices* | | |
+| 14 | VE.Can wiring: RJ45 pin 7 = CAN-H, pin 8 = CAN-L | wire it; `ip -details -statistics link show vecan0` | Verified. Swapping them gives tx-warning/bus-off with no ACK. | 2026-12-18 |
+| 15 | Discovery and login of a real unit | `flatpack2-cli.py scan`, driver log | Verified: one unit found and logged in. | 2026-12-18 |
+| 16 | Venus Python lacks the `statistics` module | start the driver on Python 3.12.16 | Verified and fixed. | 2026-12-18 |
+| 17 | A parked unit reports "Low Output Voltage" | park a unit; read its alarm bits | Verified; it no longer raises a GX alarm. | 2026-12-18 |

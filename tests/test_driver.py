@@ -386,12 +386,12 @@ def test_no_recovery_is_reported_while_the_link_stays_down(caplog):
     rig.run(30.0)                       # six recovery attempts
     assert sup.recovers >= 5
     assert sup.reopens == 0 and rig.reopened == 0 and not rig.driver.link_ok
-    assert "CAN link recovered" not in caplog.text
+    assert "healthy again" not in caplog.text
     assert caplog.text.count("CAN link lost") == 1      # reported once, no flapping
     sup.up = True                                        # the interface comes back
     rig.run(6.0)
     assert rig.driver.link_ok and sup.reopens == 1 and rig.reopened == 1
-    assert caplog.text.count("CAN link recovered") == 1
+    assert caplog.text.count("CAN link healthy again") == 1
 
 
 def test_startup_recover_needs_the_link_up():
@@ -401,3 +401,23 @@ def test_startup_recover_needs_the_link_up():
     assert LinkSupervisor.recover(sup, 0.0) is False and sup.reopens == 0
     sup.up = True
     assert LinkSupervisor.recover(sup, 0.0) is True
+
+
+def test_repeated_link_loss_is_summarised_not_repeated(caplog):
+    import logging
+
+    from flatpack2.guard import RepeatedCondition
+    now = [0.0]
+    cond = RepeatedCondition(logging.getLogger("t"), 600.0, lambda: now[0], lambda: 0.0)
+    with caplog.at_level("INFO", logger="t"):
+        for i in range(21):                 # a bus-off cycle every 30 s for 10 min
+            now[0] = i * 30.0
+            cond.occurred("bus-off")
+        errors = [r for r in caplog.records if r.levelname == "ERROR"]
+        assert len(errors) == 2 and errors[0].getMessage() == "bus-off"
+        assert "still bus-off (21 occurrences since" in errors[1].getMessage()
+        cond.cleared("healthy")
+        cond.cleared("healthy")             # only once
+        assert [r.getMessage() for r in caplog.records if r.levelname == "INFO"] == ["healthy"]
+        cond.occurred("bus-off")            # re-armed: logged again at ERROR
+        assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 3

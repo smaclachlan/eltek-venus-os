@@ -560,6 +560,7 @@ def restart(path, desired=48.0, eeprom=None, **kw):
 def strict(path=None, **kw):
     """A plain ShelfManager with the strict (default) settle rules."""
     kw.setdefault("failsafe_v", 48.0)
+    kw.setdefault("readback", False)    # the store-only path; rb_shelf() turns it on
     store = UnitStore(path) if path else UnitStore()
     return ShelfManager(ShelfConfig(**kw), store)
 
@@ -818,3 +819,11 @@ def test_a_forgotten_unit_is_rediscovered_when_it_returns():
     m.tick(700.0, lambda f: True)
     assert m.units == {}
     assert m.on_frame(hello(S1), 800.0) == [p.login(1, S1)]
+
+
+def test_readback_is_on_by_default_and_a_silent_unit_falls_back_to_the_store():
+    assert ShelfConfig().readback
+    m = ShelfManager(ShelfConfig(failsafe_v=48.0), UnitStore())
+    m.on_frame(hello(S1), 0.0)
+    sent = drive(m, 0.0, 6.0)                           # the unit never answers the read
+    assert p.read_default_voltage() in sent and len(writes_of(sent)) == 1
