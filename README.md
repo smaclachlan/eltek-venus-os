@@ -35,7 +35,7 @@ they run. At any other time, and whenever something is uncertain, they are parke
   GUI alternator page shows Mode, State and Error.
 - Uses standard D-Bus paths, so it is visible over MQTT and to other GX services
   (how VRM displays it is not yet verified).
-- Optional gui-v2 pages (installed with `vam`): a shelf overview and one entry per rectifier.
+- Optional gui-v2 pages (installed by `install-gui.sh`: `vam` or `/data/apps`, by gui-v2 version): a shelf overview and one entry per rectifier.
 
 **Charge control**
 - Follows DVCC's charge voltage and current limits, clamped to your configured maxima.
@@ -81,7 +81,7 @@ Rules, frame details and the fail-safe are in [docs/ARCHITECTURE.md](docs/ARCHIT
 | Component | Requirement |
 |---|---|
 | GX device | Developed against a Cerbo GX on Venus OS v3.x. **Tested in simulation only.** |
-| GUI pages (optional) | Venus OS >= 3.70 and gui-v2 >= v1.4.4, with `vam` (venus-extension-manager). The plugin API is unofficial and may change; the driver is unaffected. |
+| GUI pages (optional) | Venus OS >= 3.70 and gui-v2 1.3.x (`/data/apps`) or >= v1.4.4 (with `vam`, venus-extension-manager). The plugin API is unofficial and may change; the driver is unaffected. |
 | CAN interface | The onboard VE.Can port with its profile set to *Disabled*, or a `gs_usb` USB adapter (e.g. a CANable with candlelight firmware). Never the BMS-Can port. |
 | Rectifiers | Eltek Flatpack2 48 V (HE) rectifiers, the units the upstream project was built on. Other Flatpack2 variants are untested. |
 | Battery | Any battery whose BMS drives DVCC (a managed battery on the GX, e.g. over BMS-Can). Developed against a Pylontech US3000C. |
