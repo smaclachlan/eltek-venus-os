@@ -68,7 +68,7 @@ def test_no_units():
     assert p["/Link/NetworkStatus"] == NETWORK_STANDALONE
     assert p["/Settings/BmsPresent"] == 0
     assert all(p[f"/Units/{n}/{f}"] is None for n in range(4) for f in ("Serial", "Voltage"))
-    assert p["/Alarms/HighTemperature"] == p["/Alarms/LowVoltage"] == 0
+    assert p["/Alarms/HighTemperature"] == p["/Alarms/HighVoltage"] == 0
     assert p["/Mgmt/Connection"] == "CAN can1 125k"
 
 
@@ -97,9 +97,9 @@ def test_dvcc_lost_state_and_error():
 
 
 @pytest.mark.parametrize("bit, path", [(5, "/Alarms/HighTemperature"),
-                                       (12, "/Alarms/LowVoltage"), (0, "/Alarms/HighVoltage")])
+                                       (0, "/Alarms/HighVoltage")])
 def test_alarm_mapping(bit, path):
-    others = {"/Alarms/HighTemperature", "/Alarms/LowVoltage", "/Alarms/HighVoltage"} - {path}
+    others = {"/Alarms/HighTemperature", "/Alarms/HighVoltage"} - {path}
     p = bp(snap([uv(1, warning_bits=1 << bit)], warning_bits=1 << bit), DVCC)
     assert p[path] == 1 and all(p[o] == 0 for o in others)
     s = snap([uv(1, alarm_bits=1 << bit)], alarm_bits=1 << bit, warning_bits=1 << bit)
@@ -110,7 +110,7 @@ def test_alarm_mapping(bit, path):
 def test_mains_bits_do_not_raise_victron_alarms():
     mains = (1 << 3) | (1 << 4)
     p = bp(snap([uv(1, alarm_bits=mains)], alarm_bits=mains), DVCC)
-    assert p["/Alarms/HighVoltage"] == p["/Alarms/LowVoltage"] == 0
+    assert p["/Alarms/HighVoltage"] == p["/Alarms/HighTemperature"] == 0
     assert "Hi Mains" in p["/Units/0/AlarmText"] and "Lo Mains" in p["/Units/0/AlarmText"]
 
 
@@ -529,3 +529,13 @@ def test_ess_monitor_against_fake_victron_services(tmp_path):
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "OK" in r.stdout
+
+
+def test_low_output_voltage_raises_no_victron_alarm():
+    # A parked shelf sits at the 43.7 V floor, so units set "Low Output Voltage".
+    # That must not raise a GX notification (it would beep every night).
+    low = 1 << 12
+    p = bp(snap([uv(1, warning_bits=low, alarm_bits=low)], warning_bits=low, alarm_bits=low), DVCC)
+    assert "/Alarms/LowVoltage" not in p
+    assert p["/Alarms/HighVoltage"] == p["/Alarms/HighTemperature"] == 0
+    assert "Low Output Voltage" in p["/Units/0/AlarmText"]
