@@ -187,6 +187,8 @@ link up), `--force`.
 | `park <id\|serial\|all> [--seconds N] [--park-voltage V]` | Park with keepalives (default 30 s), then release. |
 | `release <id\|serial\|all>` | Release parked units. |
 | `set-default-voltage <V> --yes-i-understand [--readback] [--max-voltage V]` | Write the EEPROM default to all logged-in units. 43.7..57.6 V, and not above `max_voltage_v` unless `--max-voltage` is given. Recorded in the unit store. |
+| `setpoint --voltage V --current A [--seconds N] [--ovp V] [--max-voltage V] [--allow-43.5]` | Bench: log units in and broadcast the voltage and a TOTAL current limit (split per unit, floor 0.1 A each) every second, until Ctrl-C or N seconds. Same voltage ceiling rule as `set-default-voltage`; current 0..`max_current_a` (100 if unset); OVP defaults to ceiling + 2 V. Units revert to their EEPROM default ~13 s after it stops. |
+| `--allow-43.5` (on `setpoint` and `set-default-voltage`) | Bench only: lowers the 43.7 V floor to 43.5 V, the documented Flatpack2 minimum, to test whether a unit accepts it. The driver never uses it. |
 | `read-default-voltage` | Experimental: ask units for their EEPROM default. |
 
 ## Simulation and the unit store

@@ -55,7 +55,8 @@ they run. At any other time, and whenever something is uncertain, they are parke
 - Runs as a daemontools service and is restored after firmware updates through `/data/rc.local`.
 - `--simulate N` runs the whole driver against N simulated rectifiers, with no CAN hardware.
 - A commissioning CLI (`flatpack2-cli.py`): `scan`, `info`, `sniff`, `park`, `release`,
-  `set-default-voltage`, `read-default-voltage`.
+  `set-default-voltage`, `read-default-voltage`, and a bench `setpoint` (hold a voltage and
+  current limit directly; `--allow-43.5` tests the 43.5 V minimum).
 
 ## How it fits together
 

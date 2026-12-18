@@ -370,3 +370,20 @@ def test_default_voltage_response_decodes_experimental():
     # wrong selector / short frames are not a DefaultVoltage
     assert p.decode(Frame(0x05019C00, h("2B 16 00 FE 10"))) is None
     assert p.decode(Frame(0x05019C00, h("2B 15 00 FE"))) is None
+
+
+def test_floor_v_override_on_setpoint_and_write_default():
+    with pytest.raises(ValueError):
+        p.setpoint(5.0, 43.5, 43.5, 55.0)
+    assert p.setpoint(5.0, 43.5, 43.5, 55.0, floor_v=43.5).data[2:6] == (4350).to_bytes(
+        2, "little") * 2
+    assert p.write_default_voltage(43.5, floor_v=43.5).data[3:] == (4350).to_bytes(2, "little")
+    with pytest.raises(ValueError):
+        p.write_default_voltage(43.5)
+    for bad in (43.4, float("nan")):
+        with pytest.raises(ValueError):
+            p.setpoint(5.0, 50.0, 50.0, 55.0, floor_v=bad)
+        with pytest.raises(ValueError):
+            p.write_default_voltage(50.0, floor_v=bad)
+    with pytest.raises(ValueError):
+        p.write_default_voltage(43.4, floor_v=43.5)
