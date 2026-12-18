@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Callable
 
+from flatpack2.guard import RepeatedCondition
 from flatpack2.protocol import Frame
 
 log = logging.getLogger(__name__)
@@ -71,6 +72,8 @@ _ERR_CTRL = 0x004
 
 #: Minimum interval between repeated log lines of the same kind (seconds).
 LOG_INTERVAL_S = 10.0
+#: Minimum interval between "still bus-off" summaries (seconds).
+BUS_OFF_SUMMARY_S = 600.0
 
 
 class TransportError(Exception):
@@ -195,6 +198,7 @@ class SocketCanTransport(CanTransport):
         self._sysfs_root = sysfs_root
         self._sock: socket.socket | None = None
         self._limiter = _RateLimiter(LOG_INTERVAL_S, clock)
+        self._bus_off = RepeatedCondition(log, BUS_OFF_SUMMARY_S, clock)
 
     def open(self) -> None:
         if self._sock is not None:
@@ -276,6 +280,8 @@ class SocketCanTransport(CanTransport):
             frame = unpack_frame(raw)
             if frame is not None:
                 frames.append(frame)
+        if frames:
+            self._bus_off.cleared("%s: CAN bus healthy again (frames received)", self.ifname)
         return frames
 
     def _log_error_frame(self, raw: bytes) -> None:
@@ -285,8 +291,7 @@ class SocketCanTransport(CanTransport):
             return
         names = describe_error_frame(can_id & CAN_ERR_MASK, data)
         if can_id & _ERR_BUSOFF:
-            if self._limiter.allow("bus-off"):
-                log.error("%s: CAN bus-off (%s)", self.ifname, ", ".join(names))
+            self._bus_off.occurred("%s: CAN bus-off (%s)", self.ifname, ", ".join(names))
         elif can_id & (_ERR_CTRL | _ERR_RESTARTED):
             if self._limiter.allow("controller"):
                 log.warning("%s: CAN controller: %s", self.ifname, ", ".join(names))
