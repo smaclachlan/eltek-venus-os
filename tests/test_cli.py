@@ -279,7 +279,7 @@ def test_read_default_voltage_reports_replies(rig):
     rig.units[0].eeprom_default_v = 52.0
     rig.units[1].eeprom_default_v = 43.5
     text = cli.read_default_voltage(rig.bus)
-    assert "52.00 V" in text and "43.50 V" in text and "EXPERIMENTAL" in text
+    assert "52.00 V" in text and "43.50 V" in text and "EXPERIMENTAL" not in text
 
 
 def test_read_default_voltage_no_reply():

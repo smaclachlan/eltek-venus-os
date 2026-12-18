@@ -354,14 +354,14 @@ def test_setpoint_raises_only_valueerror(i, vm, vt, vo):
     assert len(f.data) == 8 and f.can_id == 0x05FF4004
 
 
-# ------------------------------------------------ experimental default read
+# ------------------------------------------------ default read (verified on hardware)
 
-def test_read_default_voltage_frame_experimental():
+def test_read_default_voltage_frame():
     f = p.read_default_voltage()
     assert f == Frame(0x05009C00, h("28 15 00"))
 
 
-def test_default_voltage_response_decodes_experimental():
+def test_default_voltage_response_decodes():
     # 43.50 V = 4350 cV = 0x10FE
     m = p.decode(Frame(0x05019C00, h("2B 15 00 FE 10")))
     assert m == p.DefaultVoltage(1, 43.5)

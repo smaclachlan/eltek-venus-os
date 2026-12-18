@@ -118,8 +118,9 @@ Per unit, once per process, the driver:
 
 The one wear guard is a **lifetime cap of 100** driver writes per store. Past
 it, or with an unhealthy store, no write happens (`/Control/EepromBlocked` = 1;
-the CLI can still write deliberately). `readback` defaults to false because the
-read frame (`0x28 0x15`) is unverified.
+the CLI can still write deliberately). `readback` defaults to true: the read
+frame (`0x28 0x15`) is verified on a Flatpack2 HE unit. A unit that does not
+answer within the timeout falls back to the store record.
 
 **Store.** `/data/conf/dbus-eltek-flatpack2/units.json`, outside the program
 directory so updates keep it; `uninstall.sh --purge` deletes it. Healthy means
@@ -140,7 +141,7 @@ Unknown sections or keys are errors. `interface` and `max_current_a` must be set
 | `[limits] max_voltage_v` | 53.5 | Hard ceiling on any commanded voltage (<= 57.6). |
 | `[limits] park_on_zero_current` | false | Park when the decided current is ~0 (section 2). |
 | `[failsafe] voltage` | off | `off` or 43.7..`max_voltage_v`. |
-| `[failsafe] readback` | false | Read the EEPROM default before writing (experimental). |
+| `[failsafe] readback` | true | Read the EEPROM default before writing. |
 
 `--interface` and `--simulate` supply the interface themselves. Config errors
 and an unset interface log and wait 60 s before exiting, so daemontools does not

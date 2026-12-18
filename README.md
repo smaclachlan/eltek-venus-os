@@ -112,7 +112,7 @@ max_voltage_v = 53.2          ; your battery's max charge voltage
 | `[limits] max_voltage_v` | no | `53.5` | Ceiling on any commanded voltage (at most 57.6). |
 | `[limits] park_on_zero_current` | no | `false` | Park when the requested current is about 0. |
 | `[failsafe] voltage` | no | `off` | Voltage the rectifiers revert to when the driver stops: `off` (43.7 V, about 0 A) or 43.7..`max_voltage_v`. |
-| `[failsafe] readback` | no | `false` | Read each unit's EEPROM default before writing. Experimental. |
+| `[failsafe] readback` | no | `true` | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
 
 Re-run `install.sh`: it removes the hold and starts the service.
 Set the onboard VE.Can port's profile to *Disabled* first. Verify in `dbus-spy` by

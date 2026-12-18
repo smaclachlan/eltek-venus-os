@@ -20,11 +20,11 @@ def load_defaults():
 
 def test_defaults():
     cfg = load_defaults()
-    assert cfg.interface == "" and not cfg.readback
+    assert cfg.interface == "" and cfg.readback
     assert (cfg.limits.max_voltage_v, cfg.limits.max_current_a) == (53.5, 100.0)
     assert cfg.failsafe_v == 43.7
     assert cfg.shelf.failsafe_v == 43.7 and cfg.shelf.ovp_voltage_v == 55.5   # max + 2 V
-    assert cfg.shelf.max_voltage_v == 53.5 and not cfg.shelf.readback
+    assert cfg.shelf.max_voltage_v == 53.5 and cfg.shelf.readback
     assert cfg.limits.park_on_zero_current is False
 
 

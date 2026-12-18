@@ -67,8 +67,8 @@ class Config:
     limits: Limits = Limits()
     #: EEPROM default the units fall back to without a controller (43.7 V = off).
     failsafe_v: float = protocol.VOLTAGE_MIN_V
-    #: Read the EEPROM default back before writing (experimental frame).
-    readback: bool = False
+    #: Read the EEPROM default back before writing (verified on a Flatpack2 HE).
+    readback: bool = True
 
     @property
     def shelf(self) -> ShelfConfig:

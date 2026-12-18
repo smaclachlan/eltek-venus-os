@@ -63,7 +63,7 @@ voltage = off
 - **`park_on_zero_current`**: leave false unless you have a reason. Some BMSs
   (Pylontech, for example) ask for 0 A when full and repeatedly while balancing;
   with the option on, the shelf would park and release over and over.
-- **`readback`**: leave false until item 8 of the table is checked.
+- **`readback`**: true by default; the read frame is verified on a Flatpack2 HE unit (item 8). Set false only if a unit misbehaves; a unit that does not answer falls back to the store.
 
 Outside the charge window (ESS scheduled-charge slots, or
 `/Control/Override`) the driver **parks** the rectifiers: output off, no AC

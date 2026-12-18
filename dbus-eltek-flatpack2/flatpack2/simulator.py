@@ -88,7 +88,7 @@ class CmdWriteDefaultVoltage:
 
 @dataclass(frozen=True)
 class CmdReadDefaultVoltage:
-    """EXPERIMENTAL, unverified on hardware."""
+    """Read the EEPROM default voltage (verified on hardware)."""
 
 
 @dataclass(frozen=True)
@@ -139,7 +139,7 @@ def _decode_command(frame: Frame) -> Optional[Command]:
     if can_id == 0x0500BC02:
         return CmdEnumerate() if data == b"\x6D\x30\x00" else None
     if can_id == 0x05009C00 and n >= 3 and data[:3] == b"\x28\x15\x00":
-        return CmdReadDefaultVoltage()   # EXPERIMENTAL, unverified
+        return CmdReadDefaultVoltage()   # verified on hardware
     if can_id == 0x05009C00 and n >= 5 and data[:3] == b"\x29\x15\x00":
         return CmdWriteDefaultVoltage(_rd_le16(data, 3) / 100.0)
     if fn == p.FN_PARK and n >= 5 and data[:3] == b"\x7B\x04\x00" and uu <= p.UNIT_ID_MAX:
@@ -424,7 +424,7 @@ class SimulatedRectifier:
                 self.eeprom_default_v = cmd.voltage_v   # effective at next logout
             return []
         if isinstance(cmd, CmdReadDefaultVoltage):
-            # EXPERIMENTAL, unverified on hardware; only logged-in units answer.
+            # Verified on hardware; only logged-in units answer.
             if self.logged_in and self.unit_id:
                 return [self._reply(p.FN_CAPABILITY, b"\x2B\x15\x00"
                                     + _le16(round(self.eeprom_default_v * 100)))]

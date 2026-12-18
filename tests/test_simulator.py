@@ -435,7 +435,7 @@ def test_battery_model_standalone():
     assert bat.soc > 0.5
 
 
-def test_experimental_read_default_voltage_replies_when_logged_in():
+def test_read_default_voltage_replies_when_logged_in():
     u = SimulatedRectifier(SERIAL, eeprom_default_v=43.5)
     b = Bench(units=[u])
     b.send(p.read_default_voltage())

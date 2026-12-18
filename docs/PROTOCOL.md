@@ -109,10 +109,11 @@ disappears. Example 48.00 V: `29 15 00 C0 12`. Flash wear: do not repeat in a
 loop (the driver writes once per unit, at most 100 times per store). The lowest
 value the driver or CLI writes is 43.7 V (upstream's `voltage_min`), not 43.5 V.
 
-### Read EEPROM default voltage (experimental)
+### Read EEPROM default voltage
     ID 0x05009C00   28 15 00
-**Unverified on hardware.** Inferred from the grammar (read op = write op - 1).
-The driver sends it only with `[failsafe] readback = true`, and the CLI for
+Response `2B 15 00 <LE16 centivolts>`. **Verified on a Flatpack2 HE unit**
+(2026-12-18: wrote 48.0 V, read back 48.00 V). The driver sends it with
+`[failsafe] readback = true` (the default), and the CLI for
 `read-default-voltage` and `set-default-voltage --readback`.
 
 ### Read available max current (per unit)

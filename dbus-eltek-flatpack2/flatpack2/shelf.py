@@ -114,8 +114,8 @@ class ShelfConfig:
     ovp_voltage_v: float = 55.5
     #: EEPROM fail-safe voltage the units fall back to; None: never written.
     failsafe_v: Optional[float] = None
-    #: Read the EEPROM default back before writing (experimental frame).
-    readback: bool = False
+    #: Read the EEPROM default back before writing (verified on a Flatpack2 HE).
+    readback: bool = True
     max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
 
 
