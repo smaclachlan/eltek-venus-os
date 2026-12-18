@@ -453,3 +453,89 @@ def test_precondition_status_must_follow_our_login(rig):
     rig.bus.obs.status[99] = object()
     cli.verify_write_preconditions(rig.bus, ids)
     assert 99 not in rig.bus.obs.status
+
+
+# --- bench setpoint --------------------------------------------------------
+
+def test_setpoint_drives_units_with_split_current(rig):
+    cli.bench_setpoint(rig.bus, 50.0, 10.0, MAX_V, seconds=5, discover_s=1.0)
+    assert [u.target_v for u in rig.units] == [50.0, 50.0]
+    assert [u.limit_a for u in rig.units] == [5.0, 5.0]       # 10 A total over 2 units
+    assert all(u.ovp_v == 55.5 for u in rig.units)             # ceiling 53.5 + 2
+    status_lines = [ln for ln in rig.lines if ln.startswith("t=")]
+    assert len(status_lines) == 5 and "id 1 " in status_lines[-1] and " V " in status_lines[-1]
+
+
+def test_setpoint_current_floor_and_custom_ovp(rig):
+    cli.bench_setpoint(rig.bus, 50.0, 0.0, MAX_V, ovp=54.0, seconds=2, discover_s=1.0)
+    assert [u.limit_a for u in rig.units] == [p.CURRENT_MIN_A] * 2
+    assert rig.units[0].ovp_v == 54.0
+
+
+def test_setpoint_keeps_logins_and_stops_after_seconds(rig):
+    cli.bench_setpoint(rig.bus, 50.0, 4.0, MAX_V, seconds=30, discover_s=1.0)
+    assert all(u.logged_in for u in rig.units)                 # refreshed across 30 s
+    assert rig.lines[-1] == cli.REVERT_NOTE
+    assert 30 <= len([ln for ln in rig.lines if ln.startswith("t=")]) <= 31
+    for _ in range(200):                                       # then stop sending: revert
+        rig.clock.sleep(0.1)
+        rig.shelf.step(rig.clock.now)
+    assert all(not u.logged_in and u.target_v == u.eeprom_default_v for u in rig.units)
+
+
+def test_setpoint_ctrl_c_stops_cleanly(rig):
+    calls = []
+
+    def pump():
+        rig.shelf.step(rig.clock.now)
+        calls.append(1)
+        if rig.clock.now > 110:
+            raise KeyboardInterrupt
+    rig.bus.pump = pump
+    cli.bench_setpoint(rig.bus, 50.0, 4.0, MAX_V, discover_s=1.0)
+    assert rig.lines[-1] == cli.REVERT_NOTE
+
+
+@pytest.mark.parametrize("volts,amps,ovp,seconds", [
+    (43.5, 5, None, None), (54.0, 5, None, None), (57.7, 5, None, None),
+    (50.0, -1, None, None), (50.0, 101, None, None), (50.0, 5, 50.5, None),
+    (50.0, 5, None, 0)])
+def test_setpoint_refuses_out_of_range(rig, volts, amps, ovp, seconds):
+    with pytest.raises(cli.CliError):
+        cli.bench_setpoint(rig.bus, volts, amps, MAX_V, ovp=ovp, seconds=seconds)
+    assert rig.pair.simulator.recv_all() == []                  # nothing was sent
+
+
+def test_setpoint_allow_low_permits_43_5(rig):
+    cli.bench_setpoint(rig.bus, 43.5, 4.0, MAX_V, seconds=2, floor_v=p.VOLTAGE_ABS_MIN_V,
+                       discover_s=1.0)
+    assert [u.target_v for u in rig.units] == [43.5, 43.5]
+
+
+def test_set_default_voltage_allow_low(rig):
+    with pytest.raises(cli.CliError, match="outside"):
+        cli.set_default_voltage(rig.bus, 43.5, MAX_V)
+    cli.set_default_voltage(rig.bus, 43.5, MAX_V, floor_v=p.VOLTAGE_ABS_MIN_V)
+    assert [u.eeprom_default_v for u in rig.units] == [43.5, 43.5]
+
+
+def test_main_setpoint_checks_and_allow_low(tmp_path, monkeypatch, capsys):
+    cfg = tmp_path / "config.ini"
+    cfg.write_text("[limits]\nmax_voltage_v = 52.5\nmax_current_a = 20\n")
+    _main_stops_at_transport(monkeypatch)
+    base = ["--config", str(cfg), "--interface", "vcan0", "setpoint"]
+
+    def run(*a, runner=DOWN):
+        return cli.main(base + list(a), runner=runner)
+    assert run("--voltage", "50", "--current", "10") == 7
+    assert run("--voltage", "53", "--current", "10") == 2       # above config ceiling
+    assert run("--voltage", "53", "--current", "10", "--max-voltage", "54") == 7
+    assert run("--voltage", "50", "--current", "21") == 2       # above max_current_a
+    assert run("--voltage", "43.5", "--current", "10") == 2
+    assert run("--voltage", "43.5", "--current", "10", "--allow-43.5") == 7
+    assert run("--voltage", "50", "--current", "10", runner=UP) == 2
+    assert "second controller" in capsys.readouterr().err
+    set_default = ["--config", str(cfg), "--interface", "vcan0", "set-default-voltage",
+                   "--yes-i-understand", "43.5"]
+    assert cli.main(set_default, runner=DOWN) == 2
+    assert cli.main(set_default + ["--allow-43.5"], runner=DOWN) == 7

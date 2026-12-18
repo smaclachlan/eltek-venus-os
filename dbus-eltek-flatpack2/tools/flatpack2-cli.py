@@ -8,6 +8,10 @@
     flatpack2-cli.py release <id|serial|all>
     flatpack2-cli.py set-default-voltage <V> --yes-i-understand [--readback] [--max-voltage V]
     flatpack2-cli.py read-default-voltage            (EXPERIMENTAL)
+    flatpack2-cli.py setpoint --voltage V --current A [--seconds N] [--ovp V] [--max-voltage V]
+
+``set-default-voltage`` and ``setpoint`` also take --allow-43.5 (bench only): it lowers the
+43.7 V floor to 43.5 V, the documented Flatpack2 minimum, to test whether a unit accepts it.
 
 Settings come from the driver's config (config.default.ini plus config.ini, or
 --config); --interface overrides ``[can] interface``.
@@ -26,6 +30,10 @@ settle time. With --readback (experimental frame) every unit's current default
 is read first and nothing is written if they all already match. A successful
 write is recorded in the driver's unit store.
 
+``setpoint`` logs the units in and broadcasts a voltage and a TOTAL current limit (split
+across the units) every second until Ctrl-C or --seconds, like the driver does. Afterwards
+the units revert to their EEPROM default voltage after ~13 s. Bench use only.
+
 All logic lives in functions that take an injectable ``Bus`` (transport,
 clock, sleep, pump) so tests can run it against the simulator.
 
@@ -33,6 +41,7 @@ Python 3.8+ syntax only.
 """
 import argparse
 import dataclasses
+import math
 import os
 import re
 import sys
@@ -58,6 +67,7 @@ from flatpack2.shelf import (  # noqa: E402
     PARK_KEEPALIVE_S,
     PARK_VOLTAGE_V,
     RELEASE_REPEATS,
+    SETPOINT_INTERVAL_S,
     SETTLE_S,
     STALE_S,
 )
@@ -197,8 +207,9 @@ def check_service_not_running(force: bool, runner: Runner = default_runner) -> N
             f"again (svc -u {SERVICE_PATH}). Use --force to override.", 2)
 
 
-def validate_default_voltage(volts: float, max_voltage: float) -> None:
-    lo, hi = p.VOLTAGE_MIN_V, p.VOLTAGE_MAX_V
+def validate_default_voltage(volts: float, max_voltage: float,
+                             floor_v: float = p.VOLTAGE_MIN_V) -> None:
+    lo, hi = floor_v, p.VOLTAGE_MAX_V
     if not (lo <= volts <= hi):
         raise CliError(f"{volts:.2f} V is outside the allowed range {lo}..{hi} V", 2)
     if max_voltage > hi:
@@ -344,7 +355,8 @@ def info(bus: Bus, target: str, seconds: float = 2.0) -> str:
 
 def set_default_voltage(bus: Bus, volts: float, max_voltage: float,
                         store: Optional[UnitStore] = None, discover_s: float = 3.0,
-                        readback: bool = False) -> Tuple[Optional[Frame], int]:
+                        readback: bool = False,
+                        floor_v: float = p.VOLTAGE_MIN_V) -> Tuple[Optional[Frame], int]:
     """Log in all units and write the EEPROM default voltage. Returns (frame, unit
     count); the frame is None when ``readback`` found every unit already holding
     ``volts`` (nothing written).
@@ -352,13 +364,13 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float,
     ``store`` (the driver's unit store) learns what the units now hold, and only
     after the write was sent; a write also counts toward its lifetime cap.
     Without it the driver would keep believing the previous value."""
-    validate_default_voltage(volts, max_voltage)
+    validate_default_voltage(volts, max_voltage, floor_v)
     units = discover(bus, discover_s)
     if not units:
         raise CliError("no units answered; check wiring, termination and the interface")
     ids = allocate_ids(units)
     verify_write_preconditions(bus, ids)
-    frame = p.write_default_voltage(volts)
+    frame = p.write_default_voltage(volts, floor_v)
     bus.log("logged in {} unit(s): {}".format(
         len(ids), ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))))
     wrote = True
@@ -527,6 +539,77 @@ def read_default_voltage(bus: Bus, discover_s: float = 3.0) -> str:
 
 
 # ---------------------------------------------------------------------------
+# setpoint (bench)
+# ---------------------------------------------------------------------------
+
+REVERT_NOTE = "Stopped. Units will revert to their EEPROM default voltage in ~13 s."
+OVP_MARGIN_V = 2.0
+
+
+def check_setpoint_args(volts: float, amps: float, ovp: Optional[float], max_voltage: float,
+                        max_current: float, floor_v: float = p.VOLTAGE_MIN_V,
+                        seconds: Optional[float] = None) -> float:
+    """Validate before touching the bus; returns the OVP to send."""
+    validate_default_voltage(volts, max_voltage, floor_v)
+    if math.isnan(amps) or not (0.0 <= amps <= max_current):
+        raise CliError(f"--current {amps} A is outside 0..{max_current:g} A "
+                       "([limits] max_current_a in config, else 100)", 2)
+    if seconds is not None and not (seconds > 0):
+        raise CliError("--seconds must be > 0", 2)
+    if ovp is None:
+        ovp = min(max_voltage, p.VOLTAGE_MAX_V) + OVP_MARGIN_V
+    if not (ovp >= volts + 1.0) or ovp > 65.0:
+        raise CliError(f"--ovp {ovp:g} V must be between voltage + 1 V and 65 V", 2)
+    return ovp
+
+
+def bench_setpoint(bus: Bus, volts: float, amps: float, max_voltage: float,
+                   max_current: float = 100.0, ovp: Optional[float] = None,
+                   seconds: Optional[float] = None, floor_v: float = p.VOLTAGE_MIN_V,
+                   discover_s: float = 3.0) -> None:
+    """Log the units in and broadcast the setpoint every second until Ctrl-C or ``seconds``.
+
+    ``amps`` is the TOTAL current limit, split evenly over the logged-in units (the
+    encoder floors the per-unit value at 0.1 A). Prints one status line per second."""
+    ovp = check_setpoint_args(volts, amps, ovp, max_voltage, max_current, floor_v, seconds)
+    units = discover(bus, discover_s)
+    if not units:
+        raise CliError("no units answered; check wiring, termination and the interface")
+    ids = allocate_ids(units)
+    login_all(bus, ids, 1.0)
+    per_unit = amps / len(ids)
+    bus.log("setpoint {:.2f} V, {:.1f} A total ({:.2f} A per unit, floor {:.1f} A), "
+            "OVP {:.1f} V, {} unit(s): {}. Ctrl-C to stop.".format(
+                volts, amps, per_unit, p.CURRENT_MIN_A, ovp, len(ids),
+                ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))))
+    start = bus.clock()
+    last_login = start
+
+    def tick() -> None:
+        nonlocal last_login
+        if bus.clock() - last_login >= LOGIN_REFRESH_S:
+            for serial, uid in sorted(ids.items()):
+                bus.send(p.login(uid, serial))
+            last_login = bus.clock()
+        bus.send(p.setpoint(per_unit, volts, volts, ovp, floor_v))
+
+    try:
+        while seconds is None or bus.clock() - start < seconds:
+            bus.run_for(SETPOINT_INTERVAL_S, refresh=tick, refresh_every=SETPOINT_INTERVAL_S)
+            parts = []
+            for _serial, uid in sorted(ids.items()):
+                st = bus.obs.status.get(uid)
+                v = "?" if st is None or st.voltage_v is None else f"{st.voltage_v:.2f}"
+                a = "?" if st is None or st.current_a is None else f"{st.current_a:.1f}"
+                parts.append("id {} {} V {} A {}".format(
+                    uid, v, a, "?" if st is None else state_name(st.state)))
+            bus.log(f"t={bus.clock() - start:3.0f}s  " + " | ".join(parts))
+    except KeyboardInterrupt:
+        pass
+    bus.log(REVERT_NOTE)
+
+
+# ---------------------------------------------------------------------------
 # sniff
 # ---------------------------------------------------------------------------
 
@@ -567,6 +650,12 @@ def sniff(bus: Bus, seconds: Optional[float], raw: bool = False,
 # argument parsing and main
 # ---------------------------------------------------------------------------
 
+def _add_allow_low(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--allow-43.5", dest="allow_low", action="store_true",
+                    help=f"BENCH ONLY: permit down to {p.VOLTAGE_ABS_MIN_V} V instead of "
+                    f"{p.VOLTAGE_MIN_V} V (the documented range minimum, unverified)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="flatpack2-cli.py", description="Flatpack2 commissioning and diagnostics")
@@ -595,6 +684,16 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--max-voltage", type=float,
                    help="refuse values above this (default: [limits] max_voltage_v; may be "
                    f"higher than the config but never above {p.VOLTAGE_MAX_V})")
+    _add_allow_low(d)
+    sp = sub.add_parser("setpoint", help="BENCH: hold a voltage and total current limit")
+    sp.add_argument("--voltage", type=float, required=True)
+    sp.add_argument("--current", type=float, required=True,
+                    help="TOTAL current limit in A, split across the units (min 0.1 A each)")
+    sp.add_argument("--seconds", type=float, help="stop after N seconds (default: Ctrl-C)")
+    sp.add_argument("--ovp", type=float, help="over-voltage trip (default: ceiling + 2 V)")
+    sp.add_argument("--max-voltage", type=float,
+                    help="as for set-default-voltage (default: [limits] max_voltage_v)")
+    _add_allow_low(sp)
     pk = sub.add_parser("park", help="park units (output off) with keepalives, then release")
     pk.add_argument("target", help="unit id, serial (12 hex digits) or 'all'")
     pk.add_argument("--seconds", type=float, default=30.0, help="how long to hold (default 30)")
@@ -631,8 +730,12 @@ def main(argv: Optional[List[str]] = None, runner: Runner = default_runner) -> i
         # Cheap argument checks before touching the bus.
         max_voltage = args.max_voltage if getattr(args, "max_voltage", None) is not None \
             else cfg.limits.max_voltage_v
+        floor_v = p.VOLTAGE_ABS_MIN_V if getattr(args, "allow_low", False) else p.VOLTAGE_MIN_V
         if args.cmd == "set-default-voltage":
-            validate_default_voltage(args.volts, max_voltage)
+            validate_default_voltage(args.volts, max_voltage, floor_v)
+        if args.cmd == "setpoint":
+            args.ovp = check_setpoint_args(args.voltage, args.current, args.ovp, max_voltage,
+                                           cfg.limits.max_current_a, floor_v, args.seconds)
         if args.cmd == "info" or (args.cmd in ("park", "release")
                                   and args.target.strip().lower() != "all"):
             parse_target(args.target)
@@ -643,7 +746,7 @@ def main(argv: Optional[List[str]] = None, runner: Runner = default_runner) -> i
 
         transport = open_transport(cfg.interface, args.configure_link)
         try:
-            return _run(args, Bus(transport), max_voltage)
+            return _run(args, Bus(transport), max_voltage, cfg.limits.max_current_a)
         except KeyboardInterrupt:
             return 0
         finally:
@@ -653,7 +756,12 @@ def main(argv: Optional[List[str]] = None, runner: Runner = default_runner) -> i
         return getattr(exc, "code", 2 if isinstance(exc, config.ConfigError) else 1)
 
 
-def _run(args: argparse.Namespace, bus: Bus, max_voltage: float) -> int:
+def _run(args: argparse.Namespace, bus: Bus, max_voltage: float,
+         max_current: float = 100.0) -> int:
+    floor_v = p.VOLTAGE_ABS_MIN_V if getattr(args, "allow_low", False) else p.VOLTAGE_MIN_V
+    if floor_v < p.VOLTAGE_MIN_V:
+        print(f"WARNING: --allow-43.5 is bench only: allowing down to {floor_v} V, below "
+              f"the {p.VOLTAGE_MIN_V} V the driver uses.")
     if args.cmd == "scan":
         print(format_scan(scan(bus, args.seconds)))
     elif args.cmd == "info":
@@ -667,10 +775,15 @@ def _run(args: argparse.Namespace, bus: Bus, max_voltage: float) -> int:
     elif args.cmd == "read-default-voltage":
         print("EXPERIMENTAL: the read-back frame is unverified on hardware.")
         print(read_default_voltage(bus))
+    elif args.cmd == "setpoint":
+        print("BENCH: this commands the output voltage and current of ALL logged-in units.")
+        bench_setpoint(bus, args.voltage, args.current, max_voltage, max_current, args.ovp,
+                       args.seconds, floor_v)
     elif args.cmd == "set-default-voltage":
         print("This changes the EEPROM default voltage of ALL logged-in rectifiers.")
         frame, n = set_default_voltage(bus, args.volts, max_voltage,
-                                       UnitStore(DEFAULT_STORE_PATH), readback=args.readback)
+                                       UnitStore(DEFAULT_STORE_PATH), readback=args.readback,
+                                       floor_v=floor_v)
         if frame is None:
             print("Every unit already holds that default; nothing was written.")
             return 0

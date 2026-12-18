@@ -67,6 +67,10 @@ SEL_BUILD_DAY = 0x1C
 # import this constant.
 VOLTAGE_MIN_V = 43.7
 VOLTAGE_MAX_V = 57.6
+# Documented Flatpack2 range minimum. Reachable only through the ``floor_v`` argument
+# of setpoint() / write_default_voltage(), which the CLI exposes as a bench-only
+# override (--allow-43.5); the driver never passes it.
+VOLTAGE_ABS_MIN_V = 43.5
 # Per-unit current floor in the setpoint frame. Upstream never sends 0 A or
 # FF FF; behaviour at 0 is undocumented, so "no output" is expressed as 0.1 A
 # (and, in the driver, by parking).
@@ -238,8 +242,15 @@ def login(unit_id: int, serial: bytes) -> Frame:
     return Frame(0x05004800 | (unit_id << 2), serial + b"\x00\x00")
 
 
+def _check_floor(floor_v: float) -> float:
+    f = _num(floor_v, "floor_v")
+    if f < VOLTAGE_ABS_MIN_V:
+        raise ValueError(f"floor_v {floor_v!r} is below {VOLTAGE_ABS_MIN_V}")
+    return f
+
+
 def setpoint(current_a: Optional[float], measured_v: float, target_v: float,
-             ovp_v: float) -> Frame:
+             ovp_v: float, floor_v: float = VOLTAGE_MIN_V) -> Frame:
     """Broadcast setpoint 0x05FF4004, all fields LE16.
 
     current_a is the *per rectifier* limit in amps; None encodes FF FF
@@ -249,14 +260,18 @@ def setpoint(current_a: Optional[float], measured_v: float, target_v: float,
 
     ``measured_v`` (field 2) must carry the *target* voltage, exactly as the
     reference YAML does; callers must not pass the units' own output here.
+
+    Both voltages must be >= ``floor_v``. ``floor_v`` (>= 43.5) is
+    a bench-only override; the driver never passes it.
     """
+    floor_v = _check_floor(floor_v)
     if current_a is None:
         i10 = 0xFFFF
     else:
         i10 = _scaled(current_a, "current_a", 10, 0.0, 6553.4)
         i10 = max(i10, int(round(CURRENT_MIN_A * 10)))
-    vm = _scaled(measured_v, "measured_v", 100, 0.0, 655.35)
-    vt = _scaled(target_v, "target_v", 100, 0.0, 655.35)
+    vm = _scaled(measured_v, "measured_v", 100, floor_v, 655.35)
+    vt = _scaled(target_v, "target_v", 100, floor_v, 655.35)
     vo = _scaled(ovp_v, "ovp_v", 100, 0.0, 655.35)
     data = bytes([i10 & 0xFF, i10 >> 8, vm & 0xFF, vm >> 8,
                   vt & 0xFF, vt >> 8, vo & 0xFF, vo >> 8])
@@ -293,12 +308,13 @@ def read_alarms(unit_id: int) -> Frame:
     return Frame(_addr(unit_id, FN_ALARMS), b"\x08\x08\x00")
 
 
-def write_default_voltage(voltage_v: float) -> Frame:
+def write_default_voltage(voltage_v: float, floor_v: float = VOLTAGE_MIN_V) -> Frame:
     """Write the EEPROM default voltage: 0x05009C00, 29 15 00 <V*100 LE>.
 
-    Unit byte is 0, so it reaches every logged-in rectifier. Range VOLTAGE_MIN_V (43.7)..57.6 V.
+    Unit byte is 0, so it reaches every logged-in rectifier. Range VOLTAGE_MIN_V (43.7)..57.6 V;
+    ``floor_v`` (>= 43.5) is a bench-only override of the lower bound.
     """
-    cv = _scaled(voltage_v, "voltage_v", 100, VOLTAGE_MIN_V, VOLTAGE_MAX_V)
+    cv = _scaled(voltage_v, "voltage_v", 100, _check_floor(floor_v), VOLTAGE_MAX_V)
     return Frame(0x05009C00, bytes([0x29, 0x15, 0x00, cv & 0xFF, cv >> 8]))
 
 
