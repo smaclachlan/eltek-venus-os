@@ -29,7 +29,8 @@ they run. At any other time, and whenever something is uncertain, they are parke
 **Victron integration**
 - Appears as a DVCC alternator service with ProductId `0xB091`, so the stock
   GUI alternator page shows Mode, State and Error.
-- Visible in VRM and over MQTT through standard D-Bus paths.
+- Uses standard D-Bus paths, so it is visible over MQTT and to other GX services
+  (how VRM displays it is not yet verified).
 - Optional gui-v2 pages (installed with `vam`): a shelf overview and one entry per rectifier.
 
 **Charge control**
@@ -38,8 +39,8 @@ they run. At any other time, and whenever something is uncertain, they are parke
 - A force-on / force-off override (`/Control/Override`) with an optional timeout,
   writable from MQTT or the GUI.
 - Optional `park_on_zero_current`: park when the requested current is about 0.
-  Off by default, because a Pylontech BMS requests 0 A when full and during
-  balancing, which would make the shelf park and resume about once a minute.
+  Off by default, because a Pylontech BMS requests 0 A when full and repeatedly
+  during balancing, which would make the shelf park and resume over and over.
 
 **Safety**
 - A hard voltage ceiling (`max_voltage_v`) and a **required** current limit (`max_current_a`).
@@ -77,9 +78,9 @@ Rules, frame details and the fail-safe are in [docs/ARCHITECTURE.md](docs/ARCHIT
 | GX device | Developed against a Cerbo GX on Venus OS v3.x. **Tested in simulation only.** |
 | GUI pages (optional) | Venus OS >= 3.70 and gui-v2 >= v1.4.4, with `vam` (venus-extension-manager). The plugin API is unofficial and may change; the driver is unaffected. |
 | CAN interface | The onboard VE.Can port with its profile set to *Disabled*, or a `gs_usb` USB adapter (e.g. a CANable with candlelight firmware). Never the BMS-Can port. |
-| Rectifiers | Flatpack2 48 V HE, as in the upstream project. |
+| Rectifiers | Eltek Flatpack2 48 V (HE) rectifiers, the units the upstream project was built on. Other Flatpack2 variants are untested. |
 | Battery | Any BMS that drives DVCC. Developed against a Pylontech US3000C. |
-| Python | 3.8+ (the version on the GX). |
+| Python | 3.8 or newer, as shipped on the GX. No extra packages. |
 
 ## Quick start
 
@@ -143,6 +144,8 @@ The override is a plain D-Bus path, so Venus OS's MQTT bridge can write it:
 mosquitto_pub -h <gx-ip> -t 'W/<portal-id>/alternator/<instance>/Control/Override' -m '{"value": 1}'
 ```
 
+Check the exact topic with an MQTT explorer first (`<instance>` is the DeviceInstance, 40 by default).
+
 The override is not kept across a driver restart. Force-on only opens the window;
 DVCC must still be writing. A Home Assistant example is in [docs/INSTALL.md](docs/INSTALL.md);
 the full path list is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 6.
@@ -163,14 +166,17 @@ pip install pytest hypothesis ruff
 ruff check . && pytest -q
 ```
 
-Try the whole driver without hardware:
+Try the whole driver without hardware, on a private D-Bus (needs dbus-python
+and PyGObject; on a GX, stop the service first):
 
 ```sh
-cd dbus-eltek-flatpack2 && python3 dbus-eltek-flatpack2.py --simulate 3
+cd dbus-eltek-flatpack2 && dbus-run-session -- python3 dbus-eltek-flatpack2.py --simulate 3
 ```
 
-CI runs the tests on Python 3.8 and 3.12. Nothing below `flatpack2/dbusservice.py`
-imports dbus, so the control logic is testable on any machine.
+CI runs the tests on Python 3.8 and 3.12. The core of the `flatpack2` package
+(protocol, transport, link, shelf, store, control, window, simulator) has no Venus OS
+or D-Bus dependency, so it is testable on any machine and reusable for a plain Linux
+controller; only `dbusservice.py` and the entry script are Venus-specific.
 
 ## Contributing
 
