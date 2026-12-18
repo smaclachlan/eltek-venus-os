@@ -245,8 +245,8 @@ def test_park_broadcasts_floor_setpoint_every_second_alongside_park_keepalives(r
     parks = [t for t, f in held if (f.can_id & 0xFFFF) == 0xAC02 and t < 12.0
              and f.data[3:5] != b"\x00\x00"]
     unit_parks = sorted(set(parks))
-    assert 3 <= len(unit_parks) <= 4 and unit_parks[0] == 0
-    assert all(3.5 <= b - a <= 5.0 for a, b in zip(unit_parks, unit_parks[1:]))
+    assert 4 <= len(unit_parks) <= 5 and unit_parks[0] == 0
+    assert all(2.9 <= b - a <= 3.2 for a, b in zip(unit_parks, unit_parks[1:]))
 
 
 def test_release_keeps_floor_setpoint_going(rig):

@@ -30,7 +30,7 @@ settle time. With --readback every unit's current default
 is read first and nothing is written if they all already match. A successful
 write is recorded in the driver's unit store.
 
-``park`` holds units off like the driver: login + park every PARK_KEEPALIVE_S and the floor
+``park`` holds units off like the driver: login + park every 3 s and the floor
 setpoint (43.7 V, 0.1 A) every second. Without the setpoint a parked unit wakes after ~20 s
 and re-parks. ``release`` and the end of ``park`` keep the floor setpoint going while the
 units resume.
@@ -69,7 +69,6 @@ from flatpack2.protocol import Frame  # noqa: E402
 from flatpack2.shelf import (  # noqa: E402
     FAILSAFE_TOLERANCE_V,
     LOGIN_REFRESH_S,
-    PARK_KEEPALIVE_S,
     PARK_VOLTAGE_V,
     RELEASE_REPEATS,
     SETPOINT_INTERVAL_S,
@@ -492,7 +491,7 @@ def park_units(bus: Bus, target: str, seconds: float = 30.0,
                max_voltage: float = p.VOLTAGE_MAX_V) -> str:
     """Log the target units in, park them for ``seconds``, then release.
 
-    Like the driver: login + park every PARK_KEEPALIVE_S and the floor setpoint every second
+    Like the driver: login + park every 3 s and the floor setpoint every second
     (without it a parked unit wakes after ~20 s, then re-parks, cycling).
 
     Returns a report: acks and output current while parked, and after release.
@@ -505,16 +504,17 @@ def park_units(bus: Bus, target: str, seconds: float = 30.0,
     bus.log(f"parking {len(ids)} unit(s) at {park_voltage:.1f} V for {seconds:g} s: {listing}")
 
     setpoint = floor_setpoint(max_voltage)
-    last_park = None  # type: Optional[float]
+    ticks = 0
 
     def tick() -> None:
-        nonlocal last_park
-        now = bus.clock()
-        if last_park is None or now - last_park >= PARK_KEEPALIVE_S:
+        # 1 s ticks; login + park every 3rd tick (3 s), inside the driver's 3.5 s
+        # and the unit's ~5 s resume time without relying on timer rounding.
+        nonlocal ticks
+        if ticks % 3 == 0:
             for serial, uid in sorted(ids.items()):
                 bus.send(p.login(uid, serial))
                 bus.send(p.park(uid, park_voltage))
-            last_park = now
+        ticks += 1
         bus.send(setpoint)
     bus.run_for(seconds, refresh=tick, refresh_every=SETPOINT_INTERVAL_S)
     report = ["while parked:"] + _unit_lines(bus, ids)
