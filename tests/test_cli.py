@@ -225,6 +225,37 @@ def test_park_holds_units_then_releases(rig):
     assert "park ack: 45.6" not in after                         # acks cleared by the release
 
 
+def _sent_frames(bus):
+    sent = []
+    orig = bus.send
+    bus.send = lambda frame: (sent.append((bus.clock(), frame)), orig(frame))[1]
+    return sent
+
+
+def test_park_broadcasts_floor_setpoint_every_second_alongside_park_keepalives(rig):
+    sent = _sent_frames(rig.bus)
+    cli.park_units(rig.bus, "all", seconds=12.0, max_voltage=MAX_V)
+    t0 = next(t for t, f in sent if (f.can_id & 0xFFFF) == 0xAC02 and f.data[3:5] != b"\x00\x00")
+    held = [(t - t0, f) for t, f in sent if t >= t0]
+    setpoints = [t for t, f in held if f.can_id == 0x05FF4004 and t < 12.0]
+    assert len(setpoints) in (12, 13)
+    assert all(0.99 <= b - a <= 1.1 for a, b in zip(setpoints, setpoints[1:]))
+    assert next(f for _, f in held if f.can_id == 0x05FF4004) == p.setpoint(
+        p.CURRENT_MIN_A, p.VOLTAGE_MIN_V, p.VOLTAGE_MIN_V, MAX_V + cli.OVP_MARGIN_V)
+    parks = [t for t, f in held if (f.can_id & 0xFFFF) == 0xAC02 and t < 12.0
+             and f.data[3:5] != b"\x00\x00"]
+    unit_parks = sorted(set(parks))
+    assert 4 <= len(unit_parks) <= 5 and unit_parks[0] == 0
+    assert all(2.9 <= b - a <= 3.2 for a, b in zip(unit_parks, unit_parks[1:]))
+
+
+def test_release_keeps_floor_setpoint_going(rig):
+    sent = _sent_frames(rig.bus)
+    cli.release_units(rig.bus, "all", max_voltage=MAX_V)
+    assert sum(1 for _, f in sent if f.can_id == 0x05FF4004) >= 3
+    assert all(u.target_v == p.VOLTAGE_MIN_V for u in rig.units)
+
+
 def test_park_reports_zero_current_while_parked(rig):
     # A 12 s hold outlasts the simulator's 5 s park timeout, so ~0 A at the end
     # of the hold proves the keepalives were sent. Unparked units would be

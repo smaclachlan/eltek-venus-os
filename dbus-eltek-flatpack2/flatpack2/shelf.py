@@ -585,6 +585,9 @@ class ShelfManager:
     # -- tick candidates -------------------------------------------------------
 
     def _setpoint_candidate(self, now: float):
+        # Setpoints continue while units are parked, ON PURPOSE. Hardware (2026-12-18): without
+        # the 1 Hz setpoint broadcast a parked unit wakes after ~20 s; and if a park lapses
+        # the unit then regulates at the floor rather than its EEPROM default.
         cfg = self.cfg
         if not self._have_output or self._target_v is None:
             return None
