@@ -132,7 +132,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True,
             "[can] interface is not set. Choose the CAN port the Flatpack2 bus is "
             "connected to and set it in config.ini (see docs/INSTALL.md). Find ports with "
             "'cat /etc/venus/canbus_ports' and 'ip -details link show type can'. "
-            "Never use the BMS-Can (Pylontech) port.")
+            "Never use the BMS-Can port (your battery BMS).")
 
     if require_current and not raw.get("limits", {}).get("max_current_a", ""):
         raise ConfigError(

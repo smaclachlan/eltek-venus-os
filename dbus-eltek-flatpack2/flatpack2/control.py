@@ -57,8 +57,8 @@ class Limits:
     link_timeout_s: float = 90.0
     #: After start, wait this long for DVCC's first write before reporting a fault.
     startup_grace_s: float = 60.0
-    #: Off by default. A DVCC limit of ~0 A (a Pylontech BMS asks for it at full
-    #: and repeatedly while balancing) is then passed on, and the shelf's 0.1 A
+    #: Off by default. A DVCC limit of ~0 A (some BMSs, e.g. Pylontech, ask for it
+    #: at full and repeatedly while balancing) is then passed on, and the shelf's 0.1 A
     #: per-unit floor keeps the rectifiers in regulation. When on, a decision
     #: whose total current is <= park_below_a for park_hold_s parks the shelf; it
     #: is released once the decision is >= release_above_a and the shelf has been
