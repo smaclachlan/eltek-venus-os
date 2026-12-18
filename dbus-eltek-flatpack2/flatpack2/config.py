@@ -86,6 +86,10 @@ def _read(paths: List[str]) -> configparser.ConfigParser:
                 parser.read_file(fh)
         except OSError as exc:
             raise ConfigError(f"cannot read {path}: {exc}") from exc
+        except configparser.MissingSectionHeaderError as exc:
+            raise ConfigError(
+                f"{path}, line {exc.lineno}: key outside any section. Put keys under "
+                "their [can], [limits] or [failsafe] section header.") from exc
         except configparser.Error as exc:
             raise ConfigError(f"{path}: {exc}") from exc
     return parser

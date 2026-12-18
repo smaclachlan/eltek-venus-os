@@ -44,13 +44,19 @@ else
     cat > config.ini <<'STUB'
 # Local overrides for dbus-eltek-flatpack2.
 # Only keys set here override config.default.ini (which updates replace).
-# Copy the sections/keys you need from config.default.ini, for example:
-#
-# [can]
-# interface = <canX: NOT the BMS-Can port; see config.default.ini>
-#
-# [limits]
+# Uncomment a key to set it; keep it under its [section] header.
+# See config.default.ini for what each key does.
+
+[can]
+# interface = vecan0
+
+[limits]
+# max_current_a =
 # max_voltage_v = 53.5
+
+[failsafe]
+# voltage = off
+# readback = true
 STUB
     echo "Created config.ini (override stub); see config.default.ini for all keys."
 fi
