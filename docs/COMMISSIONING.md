@@ -144,6 +144,29 @@ effect at each unit's next logout (about 15 s), and records the write in the
 store. `--readback` skips the write when every unit already holds the value.
 Flash has limited write cycles: do not script this.
 
+### Bench testing with `setpoint` (no battery)
+
+With no battery there is no BMS, so no DVCC: the driver has no `/Link/ChargeVoltage`
+and parks the units. To exercise the units, stop the service and use the CLI, or keep the
+driver running and write `/Link/ChargeVoltage` and `/Link/ChargeCurrent` by hand every few
+seconds (they go stale after about 90 s). The CLI holds the setpoint until Ctrl-C:
+
+```sh
+tools/flatpack2-cli.py --interface <canX> setpoint --voltage 50 --current 20 --seconds 60
+```
+
+- [ ] **Voltage tracking:** repeat at 44, 48, 52 V; each status line should settle at the
+  target (units walk in slowly after login). Add `--max-voltage` for anything above
+  `max_voltage_v`.
+- [ ] **Current limit (needs a resistive load):** the current is the **total**, divided by
+  the number of logged-in units. Load the output and check each unit's A ~ total / units.
+- [ ] **0.1 A floor:** `--current 0` sends 0.1 A per unit; note the output current.
+- [ ] **43.5 V acceptance:** `setpoint --voltage 43.5 --current 5 --allow-43.5`: does the
+  output reach 43.5 V, or stay at 43.7 or alarm? Then, only if wanted, the EEPROM default:
+  `set-default-voltage 43.5 --yes-i-understand --allow-43.5`, stop, and check the units
+  output 43.5 V ~13 s later. Write it back to 43.7 afterwards.
+- [ ] **Stopping:** the CLI says the units revert to the EEPROM default in ~13 s; confirm.
+
 ## 7. First power-up with a low current limit
 
 1. `max_current_a = 5` (one unit's worth or less). Start the service:
