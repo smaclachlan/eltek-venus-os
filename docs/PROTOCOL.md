@@ -100,6 +100,11 @@ Example, 12.5 A, 53.50 V measured and target, OVP 59.50 V:
 - A parked unit reports state `0x10`/`0x04` alternating at 0.0 A; use output
   current to detect parking.
 - Park level is the unit's Rectifier_Standby_Voltage (45.6 V on the bench).
+- Observed 2026-12-18 (bench): with park frames every 3.5 s but no setpoint
+  broadcast, a unit goes dark, wakes about 20 s later (output voltage jumps back
+  up) and is parked again, cycling. With the 1 Hz setpoint broadcast kept going
+  at the floor (43.7 V, 0.1 A) the unit stays parked. The driver and the CLI
+  therefore keep sending the setpoint while parked.
 
 ### Write EEPROM default voltage
     ID 0x05009C00   29 15 00 <V*100 LE16>

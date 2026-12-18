@@ -125,6 +125,7 @@ class Driver:
         self._recovering = False
         self.link_ok = True
         self.decision = None  # type: Optional[Decision]
+        self._last_park = None  # type: Optional[bool]    # for the transition log
         self.window_state = None  # type: Optional[WindowState]
         self._last_publish = None  # type: Optional[float]
         self._next_recover = 0.0
@@ -193,6 +194,10 @@ class Driver:
         self.decision = self.policy.decide(now, self.user_limit(),
                                            window=state)
         self.shelf.set_output(self.decision.voltage_v, self.decision.current_a)
+        if self.decision.park != self._last_park:
+            log.info("%s: %s", "parked" if self.decision.park else "released",
+                     self.decision.source)
+            self._last_park = self.decision.park
         self.shelf.set_parked(self.decision.park)
         if self.link_ok:
             self.shelf.tick(now, self._send)

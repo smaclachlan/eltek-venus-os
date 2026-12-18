@@ -209,7 +209,7 @@ corrected.
 | 2 | VE.Can transceiver tolerates the Flatpack CAN reference (PSU negative = battery negative, shared with the GX) | measure the ground difference; run for hours | | |
 | 3 | DVCC writes `/Link/*` and distributes the CCL correctly with Quattro + MPPTs + the shelf | `dbus-spy`: `/Link/ChargeCurrent` is written; the total respects the BMS | | |
 | 4 | `/Units/*` telemetry matches PowerSuite or the front panel | compare V, I, temperatures, AC input | | |
-| 5 | Park behaviour: LEDs dark, current 0 A | `/Units/<n>/Parked`, front panel, meter | | |
+| 5 | Park behaviour: LEDs dark, current 0 A | `/Units/<n>/Parked`, front panel, meter | Partly: the driver holds a unit off indefinitely. The CLI `park` without the 1 Hz floor setpoint cycled (dark, wakes after ~20 s, re-parks); fixed by sending it. | 2026-12-18 |
 | 6 | Units accept 43.5 V as well as 43.7 V (driver floor is 43.7) | bench shelf, battery disconnected: set each as the default with PowerSuite and measure after the logout delay | | |
 | 7 | The EEPROM default persists across a power cycle | check `/Control/EepromWrites`, power cycle, measure | Verified: wrote 48.0 V, power-cycled, the unit fell back to 48 V. | 2026-12-18 |
 | 8 | The read-back frame (`0x28 0x15`) returns what was written | `flatpack2-cli.py read-default-voltage` after a write; then set `readback = true`, restart (no second write) | Verified on a Flatpack2 HE unit: wrote 48.0 V, `read-default-voltage` returned 48.00 V. `readback` now defaults to true. | 2026-12-18 |

@@ -375,6 +375,20 @@ def test_run_inline_executor_turns_worker_errors_into_failure():
     assert got == [False, True]
 
 
+def test_park_transitions_are_logged_once_with_the_reason(caplog):
+    caplog.set_level("INFO")
+    rig = Rig()
+    rig.run(5.0)
+    rig.driver.window.set_override(2)            # park
+    rig.run(5.0)
+    rig.driver.window.set_override(1)            # open again
+    rig.run(5.0)
+    msgs = [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith(("parked", "released"))]
+    assert len(msgs) == 3 and msgs[0].startswith("released") and msgs[1].startswith("parked")
+    assert msgs[2].startswith("released") and "dvcc" in msgs[2]
+
+
 def test_no_recovery_is_reported_while_the_link_stays_down(caplog):
     caplog.set_level("INFO")
     sup = FakeSupervisor()
