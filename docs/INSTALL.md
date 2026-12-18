@@ -88,9 +88,17 @@ How the keys behave, and the fail-safe write, are in
 There is no default. Find out which port is which:
 
 ```sh
-cat /etc/venus/canbus_ports
-ip -details link show type can
+ls /sys/class/net                          # Venus 3.x on a Cerbo GX: vecan0, vecan1
+ip -details -statistics link show vecan0   # state, bitrate, controller, traffic
+ip -details -statistics link show vecan1
 ```
+
+On Venus 3.x the onboard ports are named by function: on a Cerbo GX `vecan0`
+is the VE.Can port (controller `sun4i_can`) and `vecan1` is the BMS-Can port.
+Older GX images use `can0`/`can1`. The BMS port is the one at 500000 with RX
+traffic climbing; the VE.Can port, once its profile is *Disabled*, shows
+`state DOWN`/`STOPPED` (still listing its old 250000 bitrate, which is fine:
+the driver sets 125 kbit/s on a port that is down).
 
 > **Never use the BMS-Can port.** The driver would reconfigure it to
 > 125 kbit/s. As a second defence it refuses to touch an interface that is

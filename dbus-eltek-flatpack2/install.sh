@@ -88,6 +88,20 @@ fi
 ln -sfn "$INSTALL_DIR/service" "$SERVICE_LINK"
 echo "Linked $SERVICE_LINK -> $INSTALL_DIR/service"
 
+# A down file only matters when svscan first sees the service, so removing it
+# later does not start a service that was held. Tell daemontools explicitly.
+# svscan may need a few seconds to pick up a new link, so retry briefly.
+STARTED=0
+if [ "$HOLD" = 0 ]; then
+    i=0
+    while [ $i -lt 10 ]; do
+        if svc -u "$SERVICE_LINK" 2>/dev/null; then STARTED=1; break; fi
+        i=$((i + 1)); sleep 1
+    done
+else
+    svc -d "$SERVICE_LINK" 2>/dev/null || true
+fi
+
 # rc.local block: re-create the symlink after a firmware update.
 mkdir -p "$ROOT/data"
 if [ ! -f "$RCLOCAL" ]; then
@@ -135,30 +149,34 @@ Installed, but the service is NOT started: [can] interface and/or
 (daemontools: $REAL_DIR/service/down exists.)
 
 Next steps:
-  1. Find the right CAN port. NEVER use the BMS-Can (Pylontech) port:
-       cat /etc/venus/canbus_ports
-       ip -details link show type can
+  1. Find the right CAN port. NEVER use the BMS-Can port (your battery BMS):
+       ls /sys/class/net                 Venus 3.x: vecan0 = VE.Can, vecan1 = BMS-Can
+       ip -details -statistics link show <name>
+     The BMS port runs at 500000 with RX traffic climbing; don't use it.
   2. Set it in $REAL_DIR/config.ini:
        [can]
-       interface = canX
+       interface = vecan0
      If you use the onboard VE.Can port, set its profile to "Disabled" in
      Settings -> Services -> VE.Can port (the driver sets 125 kbit/s itself).
   3. Set [limits] max_current_a to your DC cabling/fuse rating (A), check
      max_voltage_v and [failsafe], then do a dry run (docs/COMMISSIONING.md).
-  4. Re-run $REAL_DIR/install.sh (it removes the down file), then start:
-       svc -u /service/$NAME
+  4. Re-run $REAL_DIR/install.sh: it removes the down file and starts the service.
 Nothing here has been hardware-verified.
 
 Logs: tail -F /var/log/$NAME/current | tai64nlocal
 MSG
 else
+    if [ "$STARTED" = 1 ]; then
+        START_MSG="was started (check: svstat /service/$NAME)."
+    else
+        START_MSG="could not be started yet; run: svc -u /service/$NAME"
+    fi
     cat <<MSG
 
-Installed. The service is enabled (interface: $IFACE) and daemontools starts
-it within a few seconds.
+Installed. The service is enabled (interface: $IFACE) and $START_MSG
 
 Before you power the rectifiers from a battery bank:
-  * Make sure $IFACE is NOT the BMS-Can (Pylontech) port.
+  * Make sure $IFACE is NOT the BMS-Can port (your battery BMS).
   * If you use the onboard VE.Can port, set its profile to "Disabled" in
     Settings -> Services -> VE.Can port (the driver sets 125 kbit/s itself).
   * Follow docs/COMMISSIONING.md. Nothing here has been hardware-verified.

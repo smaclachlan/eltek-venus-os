@@ -93,13 +93,13 @@ scp -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/
 ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/install.sh     # service stays down
 ```
 
-Find your CAN port with `cat /etc/venus/canbus_ports` and
-`ip -details link show type can`, then put only what you change in
+Find your CAN port with `ls /sys/class/net` (on Venus 3.x a Cerbo GX has
+`vecan0` = VE.Can and `vecan1` = BMS-Can) and `ip -details -statistics link show <name>`, then put only what you change in
 `/data/etc/dbus-eltek-flatpack2/config.ini`:
 
 ```ini
 [can]
-interface = can1              ; EXAMPLE only; never the BMS-Can port
+interface = vecan0            ; VE.Can port (profile Disabled); never the BMS-Can port
 [limits]
 max_current_a = 40            ; lowest rating of your DC cabling or fuse
 max_voltage_v = 53.2          ; your battery's max charge voltage
@@ -114,7 +114,7 @@ max_voltage_v = 53.2          ; your battery's max charge voltage
 | `[failsafe] voltage` | no | `off` | Voltage the rectifiers revert to when the driver stops: `off` (43.7 V, about 0 A) or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | no | `false` | Read each unit's EEPROM default before writing. Experimental. |
 
-Re-run `install.sh`, then start the service with `svc -u /service/dbus-eltek-flatpack2`.
+Re-run `install.sh`: it removes the hold and starts the service.
 Set the onboard VE.Can port's profile to *Disabled* first. Verify in `dbus-spy` by
 looking for `com.victronenergy.alternator.eltek_<ifname>`: `/Connected` is 1 once a
 rectifier has logged in, and `/Control/Source` says what the shelf is doing.

@@ -14,7 +14,7 @@ hardware; treat every step as a test. Installation is in [INSTALL.md](INSTALL.md
   41.7 A, input-limited (about 25 A at 117 VAC).
 - [ ] A fuse or breaker between shelf and battery, rated for cable and shelf.
 - [ ] If using the onboard VE.Can port: its profile is **Disabled**, and you know
-  it is not the BMS-Can port (`cat /etc/venus/canbus_ports`).
+  it is not the BMS-Can port (`ls /sys/class/net`: on Venus 3.x `vecan0` = VE.Can, `vecan1` = BMS-Can).
 
 ## 2. Wiring
 
@@ -205,7 +205,7 @@ corrected.
 
 | # | Item | How | Result | Date |
 |---|------|-----|--------|------|
-| 1 | The 125 kbit/s setting persists with the VE.Can profile *Disabled* (venus-platform does not reset it); which `canX` is the port | `ip -details link show canX` before and after a reboot and after 10 min; `cat /etc/venus/canbus_ports` | | |
+| 1 | The 125 kbit/s setting persists with the VE.Can profile *Disabled* (venus-platform does not reset it); which interface (`vecan0`/`vecan1`) is the port | `ip -details link show vecan0` before and after a reboot and after 10 min | | |
 | 2 | VE.Can transceiver tolerates the Flatpack CAN reference (PSU negative = battery negative, shared with the GX) | measure the ground difference; run for hours | | |
 | 3 | DVCC writes `/Link/*` and distributes the CCL correctly with Quattro + MPPTs + the shelf | `dbus-spy`: `/Link/ChargeCurrent` is written; the total respects the BMS | | |
 | 4 | `/Units/*` telemetry matches PowerSuite or the front panel | compare V, I, temperatures, AC input | | |
