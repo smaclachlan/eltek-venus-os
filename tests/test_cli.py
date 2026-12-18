@@ -125,6 +125,10 @@ def test_set_default_voltage_changes_eeprom(rig):
     assert frame == p.write_default_voltage(52.0)
     assert [u.eeprom_default_v for u in rig.units] == [52.0, 52.0]
     assert any("EEPROM default write" in line for line in rig.lines)
+    # progress lines, in order, so a long settle wait does not look hung
+    marks = ["found 2 unit(s)", "waiting ~10 s", "writing", "done"]
+    idx = [next(i for i, ln in enumerate(rig.lines) if m in ln) for m in marks]
+    assert idx == sorted(idx)
     # takes effect at the next logout: stop talking and let the logins expire
     for _ in range(300):
         rig.clock.sleep(0.1)

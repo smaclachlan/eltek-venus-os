@@ -369,6 +369,7 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float,
     if not units:
         raise CliError("no units answered; check wiring, termination and the interface")
     ids = allocate_ids(units)
+    bus.log(f"found {len(ids)} unit(s)")
     verify_write_preconditions(bus, ids)
     frame = p.write_default_voltage(volts, floor_v)
     bus.log("logged in {} unit(s): {}".format(
@@ -381,12 +382,14 @@ def set_default_voltage(bus: Bus, volts: float, max_voltage: float,
             bus.log(f"every unit already holds {volts:.2f} V; not writing")
             frame, wrote = None, False
     if frame is not None:
+        bus.log("writing")
         bus.log("sending EEPROM default write: id=0x{:08X} data={}".format(
             frame.can_id, frame.data.hex(" ")))
         if not bus.send(frame):
             raise CliError("the write was not sent; nothing was recorded")
         # Keep the logins alive a little so the write is not racing a logout.
         login_all(bus, ids, 1.0)
+    bus.log("done")
     if store is not None:
         store.record_failsafe(list(ids), volts, wrote)
         if not store.healthy:
@@ -399,6 +402,7 @@ def verify_write_preconditions(bus: Bus, ids: Dict[bytes, int]) -> None:
     """Log all units in for the shelf's settle time, then require that each unit
     is online and has sent a status frame after our login. Raises CliError
     otherwise, before anything is written."""
+    bus.log(f"logging in and waiting ~{SETTLE_S + 0.5:.0f} s for the units to settle")
     bus.obs.status.clear()
     seen = {}  # type: Dict[int, float]      # unit id -> clock of the last status frame
 
