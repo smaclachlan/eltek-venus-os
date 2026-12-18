@@ -1,62 +1,194 @@
-# eltek-venus-os
+# Eltek Flatpack2 for Venus OS
 
-A Venus OS (Victron GX) driver for **Eltek Flatpack2** rectifier shelves over CAN.
+Drive an Eltek Flatpack2 rectifier shelf as a DVCC-managed charger on a Victron GX device.
 
-The shelf appears as a DVCC-managed charger (`com.victronenergy.alternator`).
-Your BMS's charge voltage and current limits steer the rectifiers, an ESS
-charge schedule decides when they may run, and anything uncertain parks them.
+[![CI](https://github.com/smaclachlan/eltek-venus-os/actions/workflows/ci.yml/badge.svg)](https://github.com/smaclachlan/eltek-venus-os/actions/workflows/ci.yml)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
+![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)
+![Venus OS 3.x](https://img.shields.io/badge/Venus%20OS-3.x-1c75bc.svg)
+![hardware: unverified](https://img.shields.io/badge/hardware-unverified-orange.svg)
 
-> Status: **not hardware-verified.** Do not connect it to a battery bank until
-> you have worked through [docs/COMMISSIONING.md](docs/COMMISSIONING.md).
+## What it does
 
-## Origin
+`dbus-eltek-flatpack2` turns a shelf of Eltek Flatpack2 rectifiers into a native
+charger on a Victron GX. It publishes one `com.victronenergy.alternator` service,
+so DVCC treats the shelf like any other charge source: the battery BMS's charge
+voltage and current limits steer the rectifiers. An ESS scheduled-charge window
+(or an external override, for example Home Assistant over MQTT) decides *when*
+they run. At any other time, and whenever something is uncertain, they are parked.
 
-A Python port, for Venus OS, of
-[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome)
-(ESP32/ESPHome, MIT). The protocol reverse-engineering, CAN behaviour and
-controller logic (discovery, login, setpoint, parking) come from that project,
-and [docs/PROTOCOL.md](docs/PROTOCOL.md) is derived from its notes. Its licence
-notice is in [NOTICE](NOTICE). Many thanks to its author and contributors.
+> [!WARNING]
+> **Not yet verified on hardware.** The code is tested against a simulated shelf
+> and bus only. This drives a mains-powered, high-current charger connected to a
+> battery. Work through [docs/COMMISSIONING.md](docs/COMMISSIONING.md) before
+> connecting it to a battery bank, with a DC isolator you can open. It comes with
+> no warranty (see [LICENSE](LICENSE)); you are responsible for your installation.
+
+## Features
+
+**Victron integration**
+- Appears as a DVCC alternator service with ProductId `0xB091`, so the stock
+  GUI alternator page shows Mode, State and Error.
+- Visible in VRM and over MQTT through standard D-Bus paths.
+- Optional gui-v2 pages (installed with `vam`): a shelf overview and one entry per rectifier.
+
+**Charge control**
+- Follows DVCC's charge voltage and current limits, clamped to your configured maxima.
+- Charges inside the ESS scheduled-charge slots; parks outside them.
+- A force-on / force-off override (`/Control/Override`) with an optional timeout,
+  writable from MQTT or the GUI.
+- Optional `park_on_zero_current`: park when the requested current is about 0.
+  Off by default, because a Pylontech BMS requests 0 A when full and during
+  balancing, which would make the shelf park and resume about once a minute.
+
+**Safety**
+- A hard voltage ceiling (`max_voltage_v`) and a **required** current limit (`max_current_a`).
+- The rectifier over-voltage shutdown is set 2 V above the ceiling.
+- Losing DVCC, an unreadable schedule or an invalid clock parks the shelf; there is no fallback voltage.
+- The comms-failure default voltage in each unit's EEPROM is written once, never
+  per charge window, with an optional read-back and a lifetime cap of 100 writes.
+- Refuses to start without an explicit CAN interface, and will not reconfigure
+  an interface that is already UP at another bitrate (such as the BMS-Can port).
+
+**Operations**
+- Runs as a daemontools service and is restored after firmware updates through `/data/rc.local`.
+- `--simulate N` runs the whole driver against N simulated rectifiers, with no CAN hardware.
+- A commissioning CLI (`flatpack2-cli.py`): `scan`, `info`, `sniff`, `park`, `release`,
+  `set-default-voltage`, `read-default-voltage`.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+    BMS["Pylontech BMS"] -- "BMS-Can" --> SC["GX systemcalc<br/>(DVCC)"]
+    SC -- "/Link/ChargeVoltage<br/>/Link/ChargeCurrent" --> D["dbus-eltek-flatpack2"]
+    ESS["ESS schedule<br/>(localsettings)"] --> D
+    OVR["Override<br/>(MQTT / GUI)"] --> D
+    D -- "CAN 125 kbit/s<br/>VE.Can port or USB-CAN" --> SHELF["Flatpack2 shelf"]
+    SHELF --> BUS["DC bus / battery"]
+```
+
+Rules, frame details and the fail-safe are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Compatibility and requirements
+
+| Component | Requirement |
+|---|---|
+| GX device | Developed against a Cerbo GX on Venus OS v3.x. **Tested in simulation only.** |
+| GUI pages (optional) | Venus OS >= 3.70 and gui-v2 >= v1.4.4, with `vam` (venus-extension-manager). The plugin API is unofficial and may change; the driver is unaffected. |
+| CAN interface | The onboard VE.Can port with its profile set to *Disabled*, or a `gs_usb` USB adapter (e.g. a CANable with candlelight firmware). Never the BMS-Can port. |
+| Rectifiers | Flatpack2 48 V HE, as in the upstream project. |
+| Battery | Any BMS that drives DVCC. Developed against a Pylontech US3000C. |
+| Python | 3.8+ (the version on the GX). |
 
 ## Quick start
 
 The service installs **stopped** and stays down until `[can] interface` and
-`[limits] max_current_a` are set. Never use the BMS-Can port.
+`[limits] max_current_a` are set.
 
 ```sh
 scp -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/
 ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/install.sh     # service stays down
 ```
 
-Then in `/data/etc/dbus-eltek-flatpack2/config.ini` (find the port with
-`cat /etc/venus/canbus_ports` and `ip -details link show type can`):
+Find your CAN port with `cat /etc/venus/canbus_ports` and
+`ip -details link show type can`, then put only what you change in
+`/data/etc/dbus-eltek-flatpack2/config.ini`:
 
 ```ini
 [can]
-interface = can1              ; required; EXAMPLE only
+interface = can1              ; EXAMPLE only; never the BMS-Can port
 [limits]
-max_current_a = 40            ; required; your DC cabling or fuse rating
-max_voltage_v = 53.2          ; default 53.5
-park_on_zero_current = false  ; default
-[failsafe]
-voltage = off                 ; default; or a voltage to charge at if the driver stops
-readback = false              ; default
+max_current_a = 40            ; lowest rating of your DC cabling or fuse
+max_voltage_v = 53.2          ; your battery's max charge voltage
 ```
 
-Re-run `install.sh`, then `svc -u /service/dbus-eltek-flatpack2`. Set the
-onboard VE.Can port's profile to *Disabled*.
+| Key | Required | Default | Meaning |
+|---|---|---|---|
+| `[can] interface` | yes | empty | `canX`, or `driver:gs_usb` / `driver:slcan` to select an adapter by driver. |
+| `[limits] max_current_a` | yes | empty | Lowest rating of the DC cabling, fuse or busbar. |
+| `[limits] max_voltage_v` | no | `53.5` | Ceiling on any commanded voltage (at most 57.6). |
+| `[limits] park_on_zero_current` | no | `false` | Park when the requested current is about 0. |
+| `[failsafe] voltage` | no | `off` | Voltage the rectifiers revert to when the driver stops: `off` (43.7 V, about 0 A) or 43.7..`max_voltage_v`. |
+| `[failsafe] readback` | no | `false` | Read each unit's EEPROM default before writing. Experimental. |
 
-## Docs
+Re-run `install.sh`, then start the service with `svc -u /service/dbus-eltek-flatpack2`.
+Set the onboard VE.Can port's profile to *Disabled* first. Verify in `dbus-spy` by
+looking for `com.victronenergy.alternator.eltek_<ifname>`: `/Connected` is 1 once a
+rectifier has logged in, and `/Control/Source` says what the shelf is doing.
 
-- [INSTALL.md](docs/INSTALL.md): install, configure, run, CLI, GUI pages
+Full steps, including the CLI and the GUI pages, are in
+[docs/INSTALL.md](docs/INSTALL.md); do the bring-up checks in
+[docs/COMMISSIONING.md](docs/COMMISSIONING.md) before connecting a battery.
+
+## D-Bus at a glance
+
+Service name: `com.victronenergy.alternator.eltek_<ifname>`.
+
+| Path | Meaning |
+|---|---|
+| `/Control/Source` | What the shelf is doing: `dvcc`, `startup`, `dvcc_lost`, `zero_current`, or a window reason such as `schedule_closed`. |
+| `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` | The charge window. |
+| `/Control/Override` | Writable: 0 auto, 1 force on, 2 force off. |
+| `/Control/OverrideTimeout` | Writable: seconds, 0 = until changed. Set it before the override. |
+| `/Control/TargetVoltage`, `/Control/TargetCurrent` | What the driver is commanding. |
+| `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power` | Shelf output. |
+| `/State` | 252 while charging, 2 on `dvcc_lost`, 0 otherwise. |
+| `/Control/EepromWrites`, `/Control/EepromBlocked` | EEPROM write count; 1 if writes are blocked (lifetime cap or unhealthy store). |
+| `/Units/<n>/...` | Per-rectifier telemetry (first four units). |
+
+The override is a plain D-Bus path, so Venus OS's MQTT bridge can write it:
+
+```sh
+mosquitto_pub -h <gx-ip> -t 'W/<portal-id>/alternator/<instance>/Control/Override' -m '{"value": 1}'
+```
+
+The override is not kept across a driver restart. Force-on only opens the window;
+DVCC must still be writing. A Home Assistant example is in [docs/INSTALL.md](docs/INSTALL.md);
+the full path list is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 6.
+
+## Documentation
+
+- [INSTALL.md](docs/INSTALL.md): install, configure, run, MQTT override, CLI, GUI pages
 - [COMMISSIONING.md](docs/COMMISSIONING.md): safe bring-up checklist and hardware verification table
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md): modules, control rules, fail-safe, D-Bus paths
-- [PROTOCOL.md](docs/PROTOCOL.md): the CAN protocol
+- [PROTOCOL.md](docs/PROTOCOL.md): the Flatpack2 CAN protocol
 
 ## Development
 
 ```sh
 git clone --recurse-submodules https://github.com/smaclachlan/eltek-venus-os
+cd eltek-venus-os
 pip install pytest hypothesis ruff
 ruff check . && pytest -q
 ```
+
+Try the whole driver without hardware:
+
+```sh
+cd dbus-eltek-flatpack2 && python3 dbus-eltek-flatpack2.py --simulate 3
+```
+
+CI runs the tests on Python 3.8 and 3.12. Nothing below `flatpack2/dbusservice.py`
+imports dbus, so the control logic is testable on any machine.
+
+## Contributing
+
+Issues and pull requests are welcome. **Hardware test reports are the most
+valuable contribution**: the open questions are listed in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 8, and results go in the table
+in [docs/COMMISSIONING.md](docs/COMMISSIONING.md).
+
+## Acknowledgements
+
+A Python port, for Venus OS, of
+[ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome)
+(ESP32/ESPHome, MIT). The protocol reverse-engineering and controller behaviour
+(discovery, login, setpoint, parking) come from that project; its licence notice
+is in [NOTICE](NOTICE). Thanks to its author and contributors. The D-Bus plumbing
+uses Victron's [velib_python](https://github.com/victronenergy/velib_python).
+
+## Licence
+
+[MIT](LICENSE). This project is not affiliated with or endorsed by Victron Energy
+or Eltek. Victron, Venus OS, Eltek and Flatpack are trademarks of their respective owners.
