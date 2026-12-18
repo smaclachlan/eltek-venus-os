@@ -224,10 +224,20 @@ Two pages on the GX's local display, under *Settings -> Devices -> Flatpack2
 shelf*: **Flatpack2** (source, window, targets, bus V/A/W, fail-safe, EEPROM
 state, override and timeout) and **Flatpack2 units** (one entry per rectifier).
 
-- **`vam` (venus-extension-manager) is required.** `install-gui.sh` fails
-  rather than fall back. Needs Venus OS >= 3.70 and gui-v2 >= v1.4.4.
+- `install-gui.sh` picks the route from the installed gui-v2 (`opkg list-installed
+  gui-v2`) and prints which one it used:
+  - **gui-v2 1.3.x** (Venus OS 3.86 ships 1.3.29, no `vam`): the 1.3 build goes
+    to `/data/apps/available/dbus-eltek-flatpack2/gui-v2/`, linked from
+    `/data/apps/enabled/`. That folder holds only this one JSON, because gui-v2 1.3
+    loads every `*.json` in it.
+  - **gui-v2 >= 1.4** (newer firmware): `vam` adds and enables `EltekVenus.gxa`
+    (Venus OS >= 3.70, gui-v2 >= v1.4.4). The script fails if `vam` is missing.
+  - Version unreadable: `vam` on PATH selects the vam route, else an existing
+    `/data/apps/enabled` the 1.3 route. `--vam` / `--legacy-apps-dir` force one.
+- The 1.3 pages are untested on hardware until confirmed on a GX.
 - The gui-v2 plugin API is unofficial and may change; the driver is unaffected
-  if it breaks. Pages show on the local display only.
+  if it breaks. Pages show on the GX's local display only (not Remote Console
+  or VRM), under the Flatpack2 device in the device list.
 - Changing the override needs the Installer access level.
 
 ```sh
@@ -235,12 +245,11 @@ scp -r gui-v2-plugin root@<gx-ip>:/data/etc/dbus-eltek-flatpack2/
 ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/gui-v2-plugin/install-gui.sh
 ```
 
-It runs `vam remove EltekVenus` (errors ignored), `vam add EltekVenus.gxa`,
-`vam enable EltekVenus`. Restart the GUI or reboot. `--legacy-apps-dir` is an
-opt-in for images that load plugins from `/data/apps`. `uninstall-gui.sh`
-reverses both. To rebuild after editing the QML (needs Qt `rcc`, `lupdate`,
-`lrelease` on a workstation with a gui-v2 checkout):
-`COMPILER=<gui-v2>/tools/gui-v2-plugin-compiler.py gui-v2-plugin/build-plugin.sh`.
+Restart the GUI or reboot afterwards. `uninstall-gui.sh` reverses both routes.
+To rebuild after editing the QML (needs Qt `rcc`, `lupdate`, `lrelease` and a
+gui-v2 checkout; use the v1.3.x checkout for the 1.3 build):
+`COMPILER=<gui-v2>/tools/gui-v2-plugin-compiler.py gui-v2-plugin/build-plugin.sh [1.4|1.3]`.
+The 1.3 pages (`qml-1.3/`) mirror `qml/`; keep the two in step.
 
 ## Firmware updates and uninstall
 
