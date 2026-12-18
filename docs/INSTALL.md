@@ -111,6 +111,11 @@ Services -> VE.Can port*, or the GX fights the driver for the bitrate. The
 driver sets 125 kbit/s itself. After the first start,
 `ip -details link show can1` must show `bitrate 125000` and `UP`.
 
+**Wiring the VE.Can port (bench-verified):** on the VE.Can RJ45, pin 7 is
+CAN-H and pin 8 is CAN-L. Swapped, the port shows tx-warning/bus-off with
+nothing ACKing. Connect the common negative (the rectifier's negative rail and
+the GX share one reference) and terminate the bus (120 ohm at each physical end).
+
 **External gs_usb adapter:** `interface = driver:gs_usb` selects it by kernel
 driver (also `driver:slcan`). Exactly one interface may match, otherwise the
 driver stops with an error; use the literal name then.

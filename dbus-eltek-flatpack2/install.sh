@@ -167,7 +167,7 @@ Next steps:
   3. Set [limits] max_current_a to your DC cabling/fuse rating (A), check
      max_voltage_v and [failsafe], then do a dry run (docs/COMMISSIONING.md).
   4. Re-run $REAL_DIR/install.sh: it removes the down file and starts the service.
-Nothing here has been hardware-verified.
+Only partly hardware-verified so far (see the table in COMMISSIONING.md).
 
 Logs: tail -F /var/log/$NAME/current | tai64nlocal
 MSG
@@ -185,7 +185,7 @@ Before you power the rectifiers from a battery bank:
   * Make sure $IFACE is NOT the BMS-Can port (your battery BMS).
   * If you use the onboard VE.Can port, set its profile to "Disabled" in
     Settings -> Services -> VE.Can port (the driver sets 125 kbit/s itself).
-  * Follow docs/COMMISSIONING.md. Nothing here has been hardware-verified.
+  * Follow docs/COMMISSIONING.md. Only partly hardware-verified so far (see the table in COMMISSIONING.md).
 
 Logs: tail -F /var/log/$NAME/current | tai64nlocal
 MSG

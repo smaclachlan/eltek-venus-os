@@ -6,7 +6,7 @@ Drive an Eltek Flatpack2 rectifier shelf as a DVCC-managed charger on a Victron 
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue.svg)](LICENSE)
 ![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)
 ![Venus OS 3.x](https://img.shields.io/badge/Venus%20OS-3.x-1c75bc.svg)
-![hardware: unverified](https://img.shields.io/badge/hardware-unverified-orange.svg)
+![hardware: partly verified](https://img.shields.io/badge/hardware-partly%20verified-orange.svg)
 
 ## What it does
 
@@ -18,8 +18,12 @@ voltage and current limits steer the rectifiers. An ESS scheduled-charge window
 they run. At any other time, and whenever something is uncertain, they are parked.
 
 > [!WARNING]
-> **Not yet verified on hardware.** The code is tested against a simulated shelf
-> and bus only. This drives a mains-powered, high-current charger connected to a
+> **Only partly verified on hardware.** A first bench test (2026-12-18, Cerbo GX,
+> Venus OS 3.86, one Flatpack2 HE unit) confirmed CAN wiring, discovery and
+> login, the fail-safe EEPROM write with read-back and power-cycle fallback.
+> Charging under DVCC, parking, alarms and the GUI are not yet verified: see the
+> [verification table](docs/COMMISSIONING.md#hardware-verification-items). The
+> rest is tested against a simulated shelf and bus only. This drives a mains-powered, high-current charger connected to a
 > battery. Work through [docs/COMMISSIONING.md](docs/COMMISSIONING.md) before
 > connecting it to a battery bank, with a DC isolator you can open. It comes with
 > no warranty (see [LICENSE](LICENSE)); you are responsible for your installation.
