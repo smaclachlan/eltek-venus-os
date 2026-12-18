@@ -19,7 +19,7 @@
 
 The service installs **stopped** and stays down until both `[can] interface` and
 `[limits] max_current_a` are set, so a mistake cannot reconfigure the wrong port
-(for example the BMS-Can port your Pylontech uses).
+(for example the BMS-Can port your battery's BMS uses).
 
 1. Copy the files to the GX.
 2. Run `install.sh` (the service stays down).
@@ -67,7 +67,7 @@ errors. Restart after editing.
 | `[can] interface` | empty | **Required.** `canX` or `driver:gs_usb`. |
 | `[limits] max_current_a` | empty | **Required.** Lowest rating of the DC cabling, fuse or busbar. |
 | `[limits] max_voltage_v` | 53.5 | Ceiling on any commanded voltage: your battery's max charge voltage. |
-| `[limits] park_on_zero_current` | false | Park when the requested current is ~0. Leave false with a Pylontech BMS, which asks for 0 A when full and while balancing. |
+| `[limits] park_on_zero_current` | false | Park when the requested current is ~0. Leave false: some BMSs (e.g. Pylontech) ask for 0 A when full and while balancing. |
 | `[failsafe] voltage` | off | What the rectifiers do when the driver stops: `off` (43.7 V, about 0 A) or a voltage in 43.7..`max_voltage_v` (charge at any hour). |
 | `[failsafe] readback` | false | Read each unit's EEPROM default before writing. Experimental; enable after the bench test. |
 

@@ -69,9 +69,9 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
      below 0.5 A for 10 s parks (`zero_current`); it is released at 1.0 A or
      more, after at least 60 s parked.
 
-**Why `park_on_zero_current` defaults to off.** A Pylontech US3000C sets its
-CCL to 0 A when full and repeatedly during top-of-charge balancing, and DVCC
-passes that on. With the option off the rectifiers stay in regulation at DVCC's
+**Why `park_on_zero_current` defaults to off.** Some BMSs set their CCL to
+0 A when full and repeatedly during top-of-charge balancing (observed on the
+Pylontech US3000C), and DVCC passes that on. With the option off the rectifiers stay in regulation at DVCC's
 voltage with the 0.1 A per-unit floor (as Victron chargers do) and resume when
 the limit rises. With it on, balancing makes the shelf cycle park/unpark about
 once a minute.

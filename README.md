@@ -39,8 +39,8 @@ they run. At any other time, and whenever something is uncertain, they are parke
 - A force-on / force-off override (`/Control/Override`) with an optional timeout,
   writable from MQTT or the GUI.
 - Optional `park_on_zero_current`: park when the requested current is about 0.
-  Off by default, because a Pylontech BMS requests 0 A when full and repeatedly
-  during balancing, which would make the shelf park and resume over and over.
+  Off by default, because some BMSs (Pylontech, for example) request 0 A when full
+  and repeatedly while balancing, which would make the shelf park and resume over and over.
 
 **Safety**
 - A hard voltage ceiling (`max_voltage_v`) and a **required** current limit (`max_current_a`).
@@ -61,7 +61,7 @@ they run. At any other time, and whenever something is uncertain, they are parke
 
 ```mermaid
 flowchart LR
-    BMS["Pylontech BMS"] -- "BMS-Can" --> SC["GX systemcalc<br/>(DVCC)"]
+    BMS["Battery BMS"] -- "BMS-Can" --> SC["GX systemcalc<br/>(DVCC)"]
     SC -- "/Link/ChargeVoltage<br/>/Link/ChargeCurrent" --> D["dbus-eltek-flatpack2"]
     ESS["ESS schedule<br/>(localsettings)"] --> D
     OVR["Override<br/>(MQTT / GUI)"] --> D
@@ -79,7 +79,7 @@ Rules, frame details and the fail-safe are in [docs/ARCHITECTURE.md](docs/ARCHIT
 | GUI pages (optional) | Venus OS >= 3.70 and gui-v2 >= v1.4.4, with `vam` (venus-extension-manager). The plugin API is unofficial and may change; the driver is unaffected. |
 | CAN interface | The onboard VE.Can port with its profile set to *Disabled*, or a `gs_usb` USB adapter (e.g. a CANable with candlelight firmware). Never the BMS-Can port. |
 | Rectifiers | Eltek Flatpack2 48 V (HE) rectifiers, the units the upstream project was built on. Other Flatpack2 variants are untested. |
-| Battery | Any BMS that drives DVCC. Developed against a Pylontech US3000C. |
+| Battery | Any battery whose BMS drives DVCC (a managed battery on the GX, e.g. over BMS-Can). Developed against a Pylontech US3000C. |
 | Python | 3.8 or newer, as shipped on the GX. No extra packages. |
 
 ## Quick start

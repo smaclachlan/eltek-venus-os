@@ -60,9 +60,9 @@ voltage = off
     be enforced then.
   The driver writes it once per unit (never per charge window), only when the
   unit's stored or read-back value differs, and at most 100 times per store.
-- **`park_on_zero_current`**: leave false with a Pylontech US3000C. It asks for
-  0 A when full and repeatedly while balancing; with the option on, the shelf
-  would park and release every minute or so.
+- **`park_on_zero_current`**: leave false unless you have a reason. Some BMSs
+  (Pylontech, for example) ask for 0 A when full and repeatedly while balancing;
+  with the option on, the shelf would park and release over and over.
 - **`readback`**: leave false until item 8 of the table is checked.
 
 Outside the charge window (ESS scheduled-charge slots, or
