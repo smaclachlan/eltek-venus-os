@@ -167,7 +167,7 @@ Read-only:
 /State /ErrorCode
 /Dc/0/Voltage /Dc/0/Current /Dc/0/Power /Dc/0/Temperature
 /History/EnergyOut
-/Alarms/HighTemperature /Alarms/LowVoltage /Alarms/HighVoltage
+/Alarms/HighTemperature /Alarms/HighVoltage
 /Link/NetworkStatus /Settings/BmsPresent /Settings/DeviceFunction /Settings/OutputBattery
 /Control/Source /Control/TargetVoltage /Control/TargetCurrent
 /Control/WindowOpen /Control/WindowReason /Control/NextChange

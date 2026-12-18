@@ -61,16 +61,18 @@ NETWORK_SLAVE = 0x01
 NETWORK_STANDALONE = 0x04
 
 # Flatpack2 alarm bits (protocol.ALARM_BIT_NAMES) mapped onto the Victron
-# alternator alarms (0 ok, 1 warning, 2 alarm). Venus' LowVoltage/HighVoltage
-# refer to the DC output; the closest Flatpack2 conditions are:
+# alternator alarms (0 ok, 1 warning, 2 alarm), which raise GX notifications:
 #   /Alarms/HighTemperature <- bit 5  "Hi Temp"
-#   /Alarms/LowVoltage      <- bit 12 "Low Output Voltage"
 #   /Alarms/HighVoltage     <- bit 0  "OVS Lockout" (over-voltage shutdown)
-# The Flatpack2 warning word gives 1, the alarm word gives 2. (Hi/Lo Mains are
-# AC-side and deliberately not mapped; they are visible in /Units/<n>/AlarmText.)
+# The Flatpack2 warning word gives 1, the alarm word gives 2.
+# Deliberately NOT mapped (visible in /Units/<n>/Warnings and AlarmText only):
+#   bit 12 "Low Output Voltage": a parked shelf is commanded the 43.7 V floor,
+#     so the unit sets this bit every time it parks (every night outside the
+#     charge window). Victron's /Alarms/LowVoltage means low *battery* voltage,
+#     which the battery monitor already reports.
+#   Hi/Lo Mains: AC-side conditions.
 ALARM_MAP = {
     "/Alarms/HighTemperature": 5,
-    "/Alarms/LowVoltage": 12,
     "/Alarms/HighVoltage": 0,
 }
 
