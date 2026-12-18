@@ -63,13 +63,13 @@ def test_install_creates_everything(env):
     assert os.access(env.rc, os.X_OK)
     assert rc.count(BEGIN) == 1
     assert "ln -sfn /data/etc/dbus-eltek-flatpack2/service /service/dbus-eltek-flatpack2" in rc
-    assert "NOT started" in res.stdout and "canbus_ports" in res.stdout
+    assert "NOT started" in res.stdout and "/sys/class/net" in res.stdout
 
 
 def test_install_holds_service_down_without_interface(env):
     assert env.run("install.sh").returncode == 0
     assert env.down.exists()
-    assert "svc -u /service/dbus-eltek-flatpack2" in env.run("install.sh").stdout
+    assert "Re-run" in env.run("install.sh").stdout
     assert env.down.exists()
 
 

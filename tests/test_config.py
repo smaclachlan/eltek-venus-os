@@ -36,7 +36,7 @@ def test_park_on_zero_current_option(tmp_path):
 
 
 def test_empty_interface_is_a_specific_error():
-    with pytest.raises(config.InterfaceNotSetError, match=r"canbus_ports.*BMS-Can"):
+    with pytest.raises(config.InterfaceNotSetError, match=r"sys/class/net.*BMS-Can"):
         config.load(base_dir=BASE)
 
 
