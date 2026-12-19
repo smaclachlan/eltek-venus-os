@@ -21,7 +21,8 @@ they run. At any other time, and whenever something is uncertain, they are parke
 > **Only partly verified on hardware.** A first bench test (2026-12-18, Cerbo GX,
 > Venus OS 3.86, one Flatpack2 HE unit) confirmed CAN wiring, discovery and
 > login, the fail-safe EEPROM write with read-back and power-cycle fallback.
-> Charging under DVCC, parking, alarms and the GUI are not yet verified: see the
+> A second bench test (2026-12-19) verified the driver's park and the GUI pages on the
+> GX local display. Charging under DVCC and alarms are not yet verified: see the
 > [verification table](docs/COMMISSIONING.md#hardware-verification-items). The
 > rest is tested against a simulated shelf and bus only. This drives a mains-powered, high-current charger connected to a
 > battery. Work through [docs/COMMISSIONING.md](docs/COMMISSIONING.md) before
