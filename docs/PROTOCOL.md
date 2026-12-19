@@ -100,11 +100,24 @@ Example, 12.5 A, 53.50 V measured and target, OVP 59.50 V:
 - A parked unit reports state `0x10`/`0x04` alternating at 0.0 A; use output
   current to detect parking.
 - Park level is the unit's Rectifier_Standby_Voltage (45.6 V on the bench).
-- Observed 2026-12-18 (bench): with park frames every 3.5 s but no setpoint
-  broadcast, a unit goes dark, wakes about 20 s later (output voltage jumps back
-  up) and is parked again, cycling. With the 1 Hz setpoint broadcast kept going
-  at the floor (43.7 V, 0.1 A) the unit stays parked. The driver and the CLI
-  therefore keep sending the setpoint while parked.
+- Observed 2026-12-19 (bench, one unit, no load or battery on the output):
+  - **Confirmed:** the driver holds a running unit parked for the whole 150 s
+    capture. Parked output just bleeds down (45 V to 23 V at ~0.18 V/s: nothing
+    loads it), the state stays "walk-in" (`0x10`), the Low Output Voltage alarm
+    bit is set, and the unit never alarms, dumps its output or restarts.
+  - **Confirmed:** a bare CLI loop (login + park every 3 s, floor setpoint every
+    1 s, nothing else after discovery) cycles: ~62 s after the first park the
+    unit goes to state "alarm" (`0x0C`), dumps its output to ~9 V, restarts ~15 s
+    later at the 45.6 V park voltage, and repeats. The driver sends the same
+    frames plus the 30 s enumeration prompt, capability, warning/alarm and
+    identity reads.
+  - **Hypothesis (unconfirmed):** the unit resets after ~60 s without the
+    controller's periodic traffic, most likely the 30 s enumeration prompt
+    and/or the reads. The setpoint broadcast is not the factor (an earlier note
+    here said it was; that was wrong). The driver still sends it while parked as
+    a harmless safety net: if a park lapses the unit regulates at the floor.
+  - The CLI `park` and `release` now run the driver's own `ShelfManager`, so
+    they send exactly the driver's frames.
 
 ### Write EEPROM default voltage
     ID 0x05009C00   29 15 00 <V*100 LE16>

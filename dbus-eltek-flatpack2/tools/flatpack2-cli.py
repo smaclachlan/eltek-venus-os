@@ -4,8 +4,8 @@
     flatpack2-cli.py scan [--seconds N]
     flatpack2-cli.py info <serial-hex|id>
     flatpack2-cli.py sniff [--raw] [--seconds N]
-    flatpack2-cli.py park <id|serial|all> [--seconds N] [--park-voltage V]
-    flatpack2-cli.py release <id|serial|all>
+    flatpack2-cli.py park [--seconds N]
+    flatpack2-cli.py release
     flatpack2-cli.py set-default-voltage <V> --yes-i-understand [--readback] [--max-voltage V]
     flatpack2-cli.py read-default-voltage
     flatpack2-cli.py setpoint --voltage V --current A [--seconds N] [--ovp V] [--max-voltage V]
@@ -30,10 +30,11 @@ settle time. With --readback every unit's current default
 is read first and nothing is written if they all already match. A successful
 write is recorded in the driver's unit store.
 
-``park`` holds units off like the driver: login + park every 3 s and the floor
-setpoint (43.7 V, 0.1 A) every second. Without the setpoint a parked unit wakes after ~20 s
-and re-parks. ``release`` and the end of ``park`` keep the floor setpoint going while the
-units resume.
+``park`` and ``release`` drive the bus with the driver's own state machine
+(``flatpack2.shelf.ShelfManager``, ticked every 100 ms, EEPROM fail-safe off), so they send
+exactly the frames the driver sends (logins, park keepalives, floor setpoint, enumeration
+prompts, polls) and cannot drift from it. They act on every unit on the bus, as the driver
+does. ``park`` holds for --seconds, then releases.
 
 ``setpoint`` logs the units in and broadcasts a voltage and a TOTAL current limit (split
 across the units) every second until Ctrl-C or --seconds, like the driver does. Afterwards
@@ -67,13 +68,16 @@ from flatpack2.link import (  # noqa: E402
 )
 from flatpack2.protocol import Frame  # noqa: E402
 from flatpack2.shelf import (  # noqa: E402
+    ENUM_DELAY_S,
     FAILSAFE_TOLERANCE_V,
     LOGIN_REFRESH_S,
-    PARK_VOLTAGE_V,
     RELEASE_REPEATS,
+    RELEASE_SPACING_S,
     SETPOINT_INTERVAL_S,
     SETTLE_S,
     STALE_S,
+    ShelfConfig,
+    ShelfManager,
 )
 from flatpack2.simulator import decode_command  # noqa: E402
 from flatpack2.store import DEFAULT_STORE_PATH, UnitStore  # noqa: E402
@@ -470,83 +474,91 @@ def _unit_lines(bus: Bus, ids: Dict[bytes, int]) -> List[str]:
     return lines
 
 
-def check_park_args(seconds: float, park_voltage: float) -> None:
+#: The driver ticks its shelf this often (TICK_MS in dbus-eltek-flatpack2.py).
+TICK_S = 0.1
+
+
+def drive_shelf(bus: Bus, shelf: ShelfManager, seconds: float) -> None:
+    """Run the driver's loop for ``seconds``: feed received frames to the shelf, send its
+    replies, and tick it every TICK_S."""
+    def on_frame(frame: Frame) -> None:
+        for reply in shelf.on_frame(frame, bus.clock()):
+            bus.send(reply)
+    bus.run_for(seconds, on_frame=on_frame, refresh=lambda: shelf.tick(bus.clock(), bus.send),
+                refresh_every=TICK_S)
+
+
+def make_shelf(cfg: ShelfConfig, store: UnitStore, parked: bool) -> ShelfManager:
+    """The driver's shelf, commanding the floor voltage and no current, with no EEPROM writes."""
+    shelf = ShelfManager(dataclasses.replace(cfg, failsafe_v=None), store)
+    shelf.set_output(p.VOLTAGE_MIN_V, 0.0)      # what the driver commands when parked
+    shelf.set_parked(parked)
+    return shelf
+
+
+def release_shelf(shelf: ShelfManager) -> None:
+    """Release every unit, including ones that were never parked by this process."""
+    shelf.set_parked(False)
+    for unit in shelf.units.values():
+        unit.release_left = RELEASE_REPEATS
+
+
+def _unit_lines(bus: Bus, shelf: ShelfManager) -> List[str]:
+    lines = []
+    for unit in sorted(shelf.units.values(), key=lambda u: u.unit_id or 0):
+        uid = unit.unit_id
+        st = bus.obs.status.get(uid)
+        ack = bus.obs.park_acks.get(uid)
+        cur = "?" if st is None or st.current_a is None else f"{st.current_a:.1f} A"
+        volt = "?" if st is None or st.voltage_v is None else f"{st.voltage_v:.2f} V"
+        state = "?" if st is None else state_name(st.state)
+        lines.append("  id {:>2} {}  {:<8} {:>8} {:>9}  park ack: {}".format(
+            uid, unit.serial.hex(), state, volt, cur,
+            "none" if ack is None else f"{ack:.1f} V"))
+    return lines
+
+
+def _release_and_report(bus: Bus, shelf: ShelfManager) -> List[str]:
+    release_shelf(shelf)
+    bus.obs.park_acks.clear()
+    drive_shelf(bus, shelf, (RELEASE_REPEATS - 1) * RELEASE_SPACING_S + 1.0)
+    return ["after release:"] + _unit_lines(bus, shelf)
+
+
+def _require_units(shelf: ShelfManager) -> None:
+    if not shelf.units:
+        raise CliError("no units answered; check wiring, termination and the interface")
+
+
+def park_units(bus: Bus, cfg: ShelfConfig, store: UnitStore, seconds: float = 30.0,
+               discover_s: float = ENUM_DELAY_S + 1.0) -> str:
+    """Park every unit for ``seconds`` with the driver's state machine, then release.
+
+    ``discover_s`` is how long units get to answer the shelf's first enumeration prompt;
+    the hold time starts after it. Returns a report: acks and output current while
+    parked, and after release.
+    """
     if seconds <= 0:
         raise CliError("--seconds must be > 0", 2)
-    try:
-        p.park(1, park_voltage)   # range check before touching the bus
-    except ValueError as exc:
-        raise CliError(f"--park-voltage: {exc}", 2) from exc
+    shelf = make_shelf(cfg, store, parked=True)
+    drive_shelf(bus, shelf, discover_s)
+    _require_units(shelf)
+    bus.log("parking {} unit(s) for {:g} s: {}".format(
+        len(shelf.units), seconds,
+        ", ".join(f"{u.unit_id}={u.serial.hex()}" for u in shelf.units.values())))
+    drive_shelf(bus, shelf, seconds)
+    return "\n".join(["while parked:"] + _unit_lines(bus, shelf) + _release_and_report(bus, shelf))
 
 
-def floor_setpoint(max_voltage: float) -> Frame:
-    """The setpoint the driver broadcasts while parked: protocol floor voltage and current,
-    OVP as for the ``setpoint`` command."""
-    ovp = check_setpoint_args(p.VOLTAGE_MIN_V, p.CURRENT_MIN_A, None, max_voltage, 100.0)
-    return p.setpoint(p.CURRENT_MIN_A, p.VOLTAGE_MIN_V, p.VOLTAGE_MIN_V, ovp)
-
-
-def park_units(bus: Bus, target: str, seconds: float = 30.0,
-               park_voltage: float = PARK_VOLTAGE_V, discover_s: float = 3.0,
-               max_voltage: float = p.VOLTAGE_MAX_V) -> str:
-    """Log the target units in, park them for ``seconds``, then release.
-
-    Like the driver: login + park every 3 s and the floor setpoint every second
-    (without it a parked unit wakes after ~20 s, then re-parks, cycling).
-
-    Returns a report: acks and output current while parked, and after release.
-    """
-    check_park_args(seconds, park_voltage)
-    ids = select_ids(target, discover(bus, discover_s))
-    login_all(bus, ids, 1.5)
-    bus.obs.park_acks.clear()
-    listing = ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))
-    bus.log(f"parking {len(ids)} unit(s) at {park_voltage:.1f} V for {seconds:g} s: {listing}")
-
-    setpoint = floor_setpoint(max_voltage)
-    ticks = 0
-
-    def tick() -> None:
-        # 1 s ticks; login + park every 3rd tick (3 s), inside the driver's 3.5 s
-        # and the unit's ~5 s resume time without relying on timer rounding.
-        nonlocal ticks
-        if ticks % 3 == 0:
-            for serial, uid in sorted(ids.items()):
-                bus.send(p.login(uid, serial))
-                bus.send(p.park(uid, park_voltage))
-        ticks += 1
-        bus.send(setpoint)
-    bus.run_for(seconds, refresh=tick, refresh_every=SETPOINT_INTERVAL_S)
-    report = ["while parked:"] + _unit_lines(bus, ids)
-    release_units_sent(bus, ids, max_voltage=max_voltage)
-    report += ["after release:"] + _unit_lines(bus, ids)
-    return "\n".join(report)
-
-
-def release_units_sent(bus: Bus, ids: Dict[bytes, int], repeats: int = RELEASE_REPEATS,
-                       max_voltage: float = p.VOLTAGE_MAX_V) -> None:
-    """Send ``repeats`` release frames per unit, 1 s apart, keeping logins fresh and the
-    floor setpoint going so the units come back at the floor, not their EEPROM default."""
-    setpoint = floor_setpoint(max_voltage)
-
-    def release() -> None:
-        bus.send(setpoint)
-        for serial, uid in sorted(ids.items()):
-            bus.send(p.login(uid, serial))
-            bus.send(p.release(uid))
-    bus.run_for(float(repeats), refresh=release, refresh_every=1.0)
-    bus.run_for(1.0)
-
-
-def release_units(bus: Bus, target: str, discover_s: float = 3.0,
-                  max_voltage: float = p.VOLTAGE_MAX_V) -> str:
-    ids = select_ids(target, discover(bus, discover_s))
-    login_all(bus, ids, 1.0)
-    bus.obs.park_acks.clear()
+def release_units(bus: Bus, cfg: ShelfConfig, store: UnitStore,
+                  discover_s: float = ENUM_DELAY_S + 1.0) -> str:
+    """Send the release frames to every unit, driven by the driver's state machine."""
+    shelf = make_shelf(cfg, store, parked=False)
+    drive_shelf(bus, shelf, discover_s)
+    _require_units(shelf)
     bus.log("releasing {} unit(s): {}".format(
-        len(ids), ", ".join(f"{i}={s.hex()}" for s, i in sorted(ids.items()))))
-    release_units_sent(bus, ids, max_voltage=max_voltage)
-    return "\n".join(["after release:"] + _unit_lines(bus, ids))
+        len(shelf.units), ", ".join(f"{u.unit_id}={u.serial.hex()}" for u in shelf.units.values())))
+    return "\n".join(_release_and_report(bus, shelf))
 
 
 def read_defaults(bus: Bus, ids: Dict[bytes, int]) -> Dict[int, float]:
@@ -728,12 +740,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--max-voltage", type=float,
                     help="as for set-default-voltage (default: [limits] max_voltage_v)")
     _add_allow_low(sp)
-    pk = sub.add_parser("park", help="park units (output off) with keepalives, then release")
-    pk.add_argument("target", help="unit id, serial (12 hex digits) or 'all'")
+    pk = sub.add_parser("park", help="park all units like the driver does, then release")
     pk.add_argument("--seconds", type=float, default=30.0, help="how long to hold (default 30)")
-    pk.add_argument("--park-voltage", type=float, default=PARK_VOLTAGE_V)
-    rl = sub.add_parser("release", help="release parked units")
-    rl.add_argument("target", help="unit id, serial (12 hex digits) or 'all'")
+    sub.add_parser("release", help="release all units")
     sub.add_parser("read-default-voltage",
                    help="ask units for their EEPROM default voltage")
     return ap
@@ -770,17 +779,16 @@ def main(argv: Optional[List[str]] = None, runner: Runner = default_runner) -> i
         if args.cmd == "setpoint":
             args.ovp = check_setpoint_args(args.voltage, args.current, args.ovp, max_voltage,
                                            cfg.limits.max_current_a, floor_v, args.seconds)
-        if args.cmd == "info" or (args.cmd in ("park", "release")
-                                  and args.target.strip().lower() != "all"):
+        if args.cmd == "info":
             parse_target(args.target)
-        if args.cmd == "park":
-            check_park_args(args.seconds, args.park_voltage)
+        if args.cmd == "park" and args.seconds <= 0:
+            raise CliError("--seconds must be > 0", 2)
         if args.cmd != "sniff" or args.configure_link:
             check_service_not_running(args.force, runner)
 
         transport = open_transport(cfg.interface, args.configure_link)
         try:
-            return _run(args, Bus(transport), max_voltage, cfg.limits.max_current_a)
+            return _run(args, Bus(transport), max_voltage, cfg.limits.max_current_a, cfg.shelf)
         except KeyboardInterrupt:
             return 0
         finally:
@@ -790,8 +798,8 @@ def main(argv: Optional[List[str]] = None, runner: Runner = default_runner) -> i
         return getattr(exc, "code", 2 if isinstance(exc, config.ConfigError) else 1)
 
 
-def _run(args: argparse.Namespace, bus: Bus, max_voltage: float,
-         max_current: float = 100.0) -> int:
+def _run(args: argparse.Namespace, bus: Bus, max_voltage: float, max_current: float,
+         shelf_cfg: ShelfConfig) -> int:
     floor_v = p.VOLTAGE_ABS_MIN_V if getattr(args, "allow_low", False) else p.VOLTAGE_MIN_V
     if floor_v < p.VOLTAGE_MIN_V:
         print(f"WARNING: --allow-43.5 is bench only: allowing down to {floor_v} V, below "
@@ -803,10 +811,9 @@ def _run(args: argparse.Namespace, bus: Bus, max_voltage: float,
     elif args.cmd == "sniff":
         sniff(bus, args.seconds, args.raw)
     elif args.cmd == "park":
-        print(park_units(bus, args.target, args.seconds, args.park_voltage,
-                         max_voltage=max_voltage))
+        print(park_units(bus, shelf_cfg, UnitStore(DEFAULT_STORE_PATH), args.seconds))
     elif args.cmd == "release":
-        print(release_units(bus, args.target, max_voltage=max_voltage))
+        print(release_units(bus, shelf_cfg, UnitStore(DEFAULT_STORE_PATH)))
     elif args.cmd == "read-default-voltage":
         print(read_default_voltage(bus))
     elif args.cmd == "setpoint":

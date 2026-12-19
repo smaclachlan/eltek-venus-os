@@ -30,13 +30,24 @@ The service installs **stopped** and stays down until both `[can] interface` and
 ## Copy the files
 
 `/data` survives reboots and firmware updates. The package must live in
-`/data/etc/dbus-eltek-flatpack2`:
+`/data/etc/dbus-eltek-flatpack2`. From the root of a clone of this repository:
 
 ```sh
-scp -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/
+scp -O -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/
 ```
 
-If the GX refuses SFTP (`subsystem request failed`), use `scp -O -r ...`.
+`-O` selects the legacy protocol: without it the GX may refuse with
+`subsystem request failed`.
+
+**Updating:** run the same command from the clone root. It overwrites the package
+files and keeps your `config.ini` (not in the repository). Do not give the existing
+package directory as the destination
+(`scp -O -r dbus-eltek-flatpack2 root@<gx-ip>:/data/etc/dbus-eltek-flatpack2/`): that nests a second
+copy inside it. Then restart the service:
+
+```sh
+ssh root@<gx-ip> svc -t /service/dbus-eltek-flatpack2
+```
 
 ## Install the service
 
@@ -197,8 +208,8 @@ link up), `--force`.
 | `scan [--seconds N]` | List units on the bus. |
 | `info <serial\|id>` | Identity, capability, warnings, alarms. |
 | `sniff [--raw] [--seconds N]` | Decoded live bus view. Listen-only, so allowed while the service runs (unless `--configure-link`). |
-| `park <id\|serial\|all> [--seconds N] [--park-voltage V]` | Park with keepalives (default 30 s), then release. |
-| `release <id\|serial\|all>` | Release parked units. |
+| `park [--seconds N]` | Park all units with the driver's own state machine (default 30 s after discovery), then release. |
+| `release` | Release all units. |
 | `set-default-voltage <V> --yes-i-understand [--readback] [--max-voltage V]` | Write the EEPROM default to all logged-in units. 43.7..57.6 V, and not above `max_voltage_v` unless `--max-voltage` is given. Recorded in the unit store. |
 | `setpoint --voltage V --current A [--seconds N] [--ovp V] [--max-voltage V] [--allow-43.5]` | Bench: log units in and broadcast the voltage and a TOTAL current limit (split per unit, floor 0.1 A each) every second, until Ctrl-C or N seconds. Same voltage ceiling rule as `set-default-voltage`; current 0..`max_current_a` (100 if unset); OVP defaults to ceiling + 2 V. Units revert to their EEPROM default ~13 s after it stops. |
 | `--allow-43.5` (on `setpoint` and `set-default-voltage`) | Bench only: lowers the 43.7 V floor to 43.5 V, the documented Flatpack2 minimum, to test whether a unit accepts it. The driver never uses it. |
@@ -234,14 +245,14 @@ state, override and timeout) and **Flatpack2 units** (one entry per rectifier).
     (Venus OS >= 3.70, gui-v2 >= v1.4.4). The script fails if `vam` is missing.
   - Version unreadable: `vam` on PATH selects the vam route, else an existing
     `/data/apps/enabled` the 1.3 route. `--vam` / `--legacy-apps-dir` force one.
-- The 1.3 pages are untested on hardware until confirmed on a GX.
+- The 1.3 pages are verified on hardware (Venus 3.86, gui-v2 1.3.29, 2026-12-19).
 - The gui-v2 plugin API is unofficial and may change; the driver is unaffected
   if it breaks. Pages show on the GX's local display only (not Remote Console
   or VRM), under the Flatpack2 device in the device list.
 - Changing the override needs the Installer access level.
 
 ```sh
-scp -r gui-v2-plugin root@<gx-ip>:/data/etc/dbus-eltek-flatpack2/
+scp -O -r gui-v2-plugin root@<gx-ip>:/data/etc/dbus-eltek-flatpack2/
 ssh root@<gx-ip> /data/etc/dbus-eltek-flatpack2/gui-v2-plugin/install-gui.sh
 ```
 

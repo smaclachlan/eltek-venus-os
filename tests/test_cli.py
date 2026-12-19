@@ -5,7 +5,7 @@ import os
 import pytest
 from flatpack2 import protocol as p
 from flatpack2.link import CommandResult
-from flatpack2.shelf import SETTLE_S
+from flatpack2.shelf import ENUM_INTERVAL_S, PARK_KEEPALIVE_S, SETTLE_S, ShelfConfig
 from flatpack2.simulator import (
     BatteryModel,
     CmdReadDefaultVoltage,
@@ -13,6 +13,7 @@ from flatpack2.simulator import (
     decode_command,
     make_units,
 )
+from flatpack2.store import UnitStore
 from flatpack2.transport import LoopbackPair
 
 _PATH = os.path.join(os.path.dirname(__file__), os.pardir, "dbus-eltek-flatpack2",
@@ -214,8 +215,28 @@ def test_format_frame_unknown_and_command():
 
 # --- park / release / read-default-voltage -------------------------------------
 
+def _sent_frames(bus):
+    sent = []
+    orig = bus.send
+    bus.send = lambda frame: (sent.append((bus.clock(), frame)), orig(frame))[1]
+    return sent
+
+
+def _park(rig, seconds, **kwargs):
+    return cli.park_units(rig.bus, ShelfConfig(max_voltage_v=MAX_V, ovp_voltage_v=MAX_V + 2),
+                          UnitStore(), seconds, **kwargs)
+
+
+def _is_park(frame):
+    return (frame.can_id & 0xFFFF) == 0xAC02 and frame.data[3:5] != b"\x00\x00"
+
+
+def _is_release(frame):
+    return (frame.can_id & 0xFFFF) == 0xAC02 and frame.data[3:5] == b"\x00\x00"
+
+
 def test_park_holds_units_then_releases(rig):
-    report = cli.park_units(rig.bus, "all", seconds=10.0)
+    report = _park(rig, 10.0)
     assert "while parked:" in report and "after release:" in report
     while_parked, after = report.split("after release:")
     assert while_parked.count("park ack: 45.6 V") == 2           # both acked, at the park voltage
@@ -225,72 +246,41 @@ def test_park_holds_units_then_releases(rig):
     assert "park ack: 45.6" not in after                         # acks cleared by the release
 
 
-def _sent_frames(bus):
-    sent = []
-    orig = bus.send
-    bus.send = lambda frame: (sent.append((bus.clock(), frame)), orig(frame))[1]
-    return sent
-
-
-def test_park_broadcasts_floor_setpoint_every_second_alongside_park_keepalives(rig):
+def test_park_sends_the_drivers_frames_and_no_eeprom_write(rig):
     sent = _sent_frames(rig.bus)
-    cli.park_units(rig.bus, "all", seconds=12.0, max_voltage=MAX_V)
-    t0 = next(t for t, f in sent if (f.can_id & 0xFFFF) == 0xAC02 and f.data[3:5] != b"\x00\x00")
-    held = [(t - t0, f) for t, f in sent if t >= t0]
-    setpoints = [t for t, f in held if f.can_id == 0x05FF4004 and t < 12.0]
-    assert len(setpoints) in (12, 13)
-    assert all(0.99 <= b - a <= 1.1 for a, b in zip(setpoints, setpoints[1:]))
-    assert next(f for _, f in held if f.can_id == 0x05FF4004) == p.setpoint(
-        p.CURRENT_MIN_A, p.VOLTAGE_MIN_V, p.VOLTAGE_MIN_V, MAX_V + cli.OVP_MARGIN_V)
-    parks = [t for t, f in held if (f.can_id & 0xFFFF) == 0xAC02 and t < 12.0
-             and f.data[3:5] != b"\x00\x00"]
-    unit_parks = sorted(set(parks))
-    assert 4 <= len(unit_parks) <= 5 and unit_parks[0] == 0
-    assert all(2.9 <= b - a <= 3.2 for a, b in zip(unit_parks, unit_parks[1:]))
-
-
-def test_release_keeps_floor_setpoint_going(rig):
-    sent = _sent_frames(rig.bus)
-    cli.release_units(rig.bus, "all", max_voltage=MAX_V)
-    assert sum(1 for _, f in sent if f.can_id == 0x05FF4004) >= 3
-    assert all(u.target_v == p.VOLTAGE_MIN_V for u in rig.units)
+    _park(rig, 70.0)
+    frames = [(t, f) for t, f in sent]
+    prompts = [t for t, f in frames if f == p.enumeration_prompt()]
+    assert len(prompts) >= 5 and all(b - a <= ENUM_INTERVAL_S + 0.2
+                                     for a, b in zip(prompts[3:], prompts[4:]))
+    parks = sorted({t for t, f in frames if _is_park(f)})
+    assert all(b - a <= PARK_KEEPALIVE_S + 0.2 for a, b in zip(parks, parks[1:]))
+    setpoints = [(t, f) for t, f in frames if f.can_id == 0x05FF4004]
+    assert {f for _, f in setpoints} == {p.setpoint(p.CURRENT_MIN_A, p.VOLTAGE_MIN_V,
+                                                    p.VOLTAGE_MIN_V, MAX_V + 2)}
+    assert len(setpoints) >= 70
+    assert all(0.9 <= b[0] - a[0] <= 1.2 for a, b in zip(setpoints, setpoints[1:]))
+    releases = [f for _, f in frames if _is_release(f)]
+    assert len(releases) == 2 * cli.RELEASE_REPEATS
+    assert max(t for t, f in frames if _is_park(f)) < min(t for t, f in frames if _is_release(f))
+    assert not any(f.can_id == 0x05009C00 for _, f in frames)    # no EEPROM default write
 
 
 def test_park_reports_zero_current_while_parked(rig):
     # A 12 s hold outlasts the simulator's 5 s park timeout, so ~0 A at the end
     # of the hold proves the keepalives were sent. Unparked units would be
     # charging the 51 V battery from their 53.5 V factory default.
-    report = cli.park_units(rig.bus, "all", seconds=12.0)
+    report = _park(rig, 12.0)
     while_parked = report.split("after release:")[0]
     assert while_parked.count(" 0.0 A") == 2, report
 
 
-def test_park_selects_one_unit_by_serial_and_id(rig):
-    serial = rig.units[1].serial
-    report = cli.park_units(rig.bus, serial.hex(), seconds=5.0)
-    assert report.split("after release:")[0].count("park ack") == 1
-    assert serial.hex() in report and rig.units[0].serial.hex() not in report
-    assert rig.units[1].logged_in and not rig.units[0].logged_in
-    r = Rig(2)
-    for i, u in enumerate(r.units):
-        u.unit_id = i + 1
-    report = cli.park_units(r.bus, "2", seconds=5.0)
-    assert r.units[1].serial.hex() in report and r.units[0].serial.hex() not in report
-    r.pair.close()
-
-
 def test_park_refusals(rig):
     with pytest.raises(cli.CliError, match="seconds"):
-        cli.park_units(rig.bus, "all", seconds=0)
-    with pytest.raises(cli.CliError):
-        cli.park_units(rig.bus, "all", seconds=5, park_voltage=10.0)
-    with pytest.raises(cli.CliError, match="no unit with serial"):
-        cli.park_units(rig.bus, "aabbccddeeff", seconds=5)
-    with pytest.raises(cli.CliError, match="no unit with id"):
-        cli.park_units(rig.bus, "9", seconds=5)
+        _park(rig, 0)
     r = Rig(0)
     with pytest.raises(cli.CliError, match="no units"):
-        cli.park_units(r.bus, "all", seconds=5, discover_s=1.0)
+        _park(r, 5, discover_s=1.0)
     r.pair.close()
 
 
@@ -301,9 +291,12 @@ def test_release_unparks_units(rig):
         rig.bus.send(p.park(uid, 45.6))
     rig.bus.run_for(0.5)
     assert all(u.parked for u in rig.units)
-    text = cli.release_units(rig.bus, "all")
+    sent = _sent_frames(rig.bus)
+    text = cli.release_units(rig.bus, ShelfConfig(), UnitStore())
     assert "after release:" in text and "releasing 2 unit(s)" in "\n".join(rig.lines)
     assert not any(u.parked for u in rig.units)
+    assert sum(1 for _, f in sent if _is_release(f)) == 2 * cli.RELEASE_REPEATS
+    assert not any(f.can_id == 0x05009C00 for _, f in sent)
 
 
 def test_read_default_voltage_reports_replies(rig):
@@ -327,23 +320,18 @@ def test_read_default_voltage_no_reply():
 
 
 def test_main_new_commands_refuse_while_service_up(capsys):
-    for argv in (["park", "all"], ["release", "all"], ["read-default-voltage"]):
+    for argv in (["park"], ["release"], ["read-default-voltage"]):
         assert cli.main(["--interface", "vcan0"] + argv, runner=UP) == 2
         assert "second controller" in capsys.readouterr().err
 
 
 def test_main_park_argument_checks(capsys):
     base = ["--interface", "vcan0"]
-    assert cli.main(base + ["park", "all", "--seconds", "0"], runner=DOWN) == 2
-    assert cli.main(base + ["park", "all", "--park-voltage", "10"], runner=DOWN) == 2
-    assert cli.main(base + ["park", "zz"], runner=DOWN) == 2
-    assert cli.main(base + ["release", "99"], runner=DOWN) == 2
-    err = capsys.readouterr().err
-    assert "--seconds" in err and "--park-voltage" in err and "cannot parse" in err
+    assert cli.main(base + ["park", "--seconds", "0"], runner=DOWN) == 2
+    assert "--seconds" in capsys.readouterr().err
 
 
 def _store(tmp_path):
-    from flatpack2.store import UnitStore
     return UnitStore(str(tmp_path / "units.json"))
 
 
@@ -375,7 +363,6 @@ def test_nothing_recorded_when_the_write_is_not_sent(rig, tmp_path):
 
 
 def test_store_write_failure_does_not_fail_command(rig, tmp_path):
-    from flatpack2.store import UnitStore
     blocker = tmp_path / "file"
     blocker.write_text("")
     store = UnitStore(str(blocker / "units.json"))        # parent is a file: unwritable
