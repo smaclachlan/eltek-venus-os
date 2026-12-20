@@ -23,6 +23,7 @@ from typing import Callable, List, Optional, Tuple, Union
 
 from flatpack2 import protocol as p
 from flatpack2.protocol import Frame
+from flatpack2.soc import SocInputs
 
 log = logging.getLogger(__name__)
 
@@ -468,17 +469,23 @@ class SimulatedRectifier:
 
 
 class BatteryModel:
-    """A battery with open-circuit voltage, internal resistance and a DC load.
+    """A battery with open-circuit voltage, internal resistance and a DC bus.
 
     Rectifiers are constant-voltage sources with current limits. bus V =
-    ocv + I_batt * r_int, where I_batt = I_rectifiers - load_a.
+    ocv + I_batt * r_int, where I_batt = I_rectifiers + pv_a + vebus_a - load_a.
+    ``pv_a`` is DC-coupled PV, ``vebus_a`` the Quattro's DC current (+ charging
+    the battery, - inverting); both are set by the test or scenario.
     """
 
     def __init__(self, ocv: float = 51.0, r_int: float = 0.01, load_a: float = 0.0,
-                 capacity_ah: Optional[float] = None, soc: float = 0.5) -> None:
+                 capacity_ah: Optional[float] = None, soc: float = 0.5,
+                 pv_a: float = 0.0, vebus_a: float = 0.0, min_soc: float = 10.0) -> None:
         self.ocv = ocv
         self.r_int = r_int
         self.load_a = load_a
+        self.pv_a = pv_a
+        self.vebus_a = vebus_a
+        self.min_soc = min_soc      # % (ESS minimum SOC), reported by inputs()
         self.capacity_ah = capacity_ah
         self.soc = soc              # 0..1, integrated only if capacity_ah is set
         self.bus_v = ocv
@@ -494,14 +501,23 @@ class BatteryModel:
         total_limit = sum(lim for (_, lim) in live)
         if live and self.r_int > 0:
             v_t = min(v for (v, _) in live)
-            needed = (v_t - self.ocv) / self.r_int + self.load_a
+            needed = (v_t - self.ocv) / self.r_int + self._drain_a()
             i_rect = max(0.0, min(needed, total_limit))
         else:
             i_rect = 0.0
         self.rectifier_a = i_rect
-        self.battery_a = i_rect - self.load_a
+        self.battery_a = i_rect - self._drain_a()
         self.bus_v = max(0.0, self.ocv + self.battery_a * self.r_int)
         return self.bus_v, i_rect
+
+    def _drain_a(self) -> float:
+        """Net current the rectifiers must make up (load less the other sources)."""
+        return self.load_a - self.pv_a - self.vebus_a
+
+    def inputs(self) -> SocInputs:
+        """What Venus's system service would report (SOC in %)."""
+        return SocInputs(soc=self.soc * 100.0, battery_current_a=self.battery_a,
+                         vebus_current_a=self.vebus_a, min_soc=self.min_soc)
 
     def integrate(self, dt: float) -> None:
         if self.capacity_ah and dt > 0:

@@ -47,6 +47,7 @@ ERROR_SLEEP_S = 60
 
 TICK_MS = 100
 SIM_TICK_MS = 10
+SIM_CAPACITY_AH = 100.0       # simulated battery, so its SOC moves when charging
 
 
 class IoWatch:
@@ -227,7 +228,8 @@ def main(argv=None, sleep=None):
         transport = pair.driver
         transport.open()
         pair.simulator.open()
-        sim = SimulatedShelf(pair.simulator, make_units(args.simulate), BatteryModel())
+        sim = SimulatedShelf(pair.simulator, make_units(args.simulate),
+                             BatteryModel(capacity_ah=SIM_CAPACITY_AH))
         cfg = config_mod.replace_interface(cfg, "sim")
     else:
         try:
@@ -261,7 +263,8 @@ def main(argv=None, sleep=None):
 
     soc = {}
     if cfg.soc_enabled:
-        soc = make_soc_args(service, SocInputMonitor())
+        # A simulation feeds the SOC inputs from its battery model, not from D-Bus.
+        soc = make_soc_args(service, sim.battery if sim else SocInputMonitor())
     driver = Driver(transport, shelf, policy, service.publish, WindowController(),
                     supervisor=supervisor, **soc,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
