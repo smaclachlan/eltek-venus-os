@@ -33,6 +33,7 @@ from .guard import RateLimitedLog, guarded
 from .shelf import ShelfSnapshot
 from .window import (
     DAY_EVERY,
+    DEFAULT_SOC,
     OVERRIDE_AUTO,
     OVERRIDE_OFF,
     OVERRIDE_ON,
@@ -218,7 +219,7 @@ _SCHEDULE_BASE = "/Settings/CGwacs/BatteryLife/Schedule/Charge"
 
 def schedule_paths() -> List[str]:
     return [f"{_SCHEDULE_BASE}/{n}/{f}" for n in range(ESS_SLOTS)
-            for f in ("Day", "Start", "Duration")]
+            for f in ("Day", "Start", "Duration", "Soc", "AllowDischarge")]
 
 
 def _int_or_none(v: Any) -> Optional[int]:
@@ -232,7 +233,8 @@ def slots_from_values(values: Dict[str, Any]) -> Optional[List[ScheduleSlot]]:
 
     ``None`` means the schedule is *unavailable*: any Day/Start/Duration of any
     of the five slots is missing or not a number (localsettings absent or
-    restarting). The caller must park, not treat it as "no schedule". A negative
+    restarting). The caller must park, not treat it as "no schedule". Soc and
+    AllowDischarge are optional (default 100 / 0). A negative
     Day is Victron's "disabled" and drops the slot. ``Start`` is kept raw; the
     window takes it modulo 24 h, as Victron's schedule.py does.
     """
@@ -244,7 +246,11 @@ def slots_from_values(values: Dict[str, Any]) -> Optional[List[ScheduleSlot]]:
             return None
         if day < 0:
             continue
-        slots.append(ScheduleSlot(day, start, dur))
+        # Soc/AllowDischarge may be absent (older Venus OS): default, never unavailable.
+        soc = _int_or_none(values.get(f"{_SCHEDULE_BASE}/{n}/Soc"))
+        allow = _int_or_none(values.get(f"{_SCHEDULE_BASE}/{n}/AllowDischarge"))
+        slots.append(ScheduleSlot(day, start, dur, DEFAULT_SOC if soc is None else soc,
+                                  0 if allow is None else allow))
     return slots
 
 

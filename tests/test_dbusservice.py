@@ -19,6 +19,7 @@ from flatpack2.dbusservice import (
     parse_instance,
     parse_sim_schedule,
     sanitize_ifname,
+    schedule_paths,
     slots_from_values,
 )
 from flatpack2.shelf import ShelfSnapshot, UnitView
@@ -210,12 +211,24 @@ def test_slots_from_values():
          f"{PFX}/2/Day": 8, f"{PFX}/2/Start": 82800.0, f"{PFX}/2/Duration": 7200,  # float
          f"{PFX}/3/Day": 11, f"{PFX}/3/Start": 0, f"{PFX}/3/Duration": 60,         # monthly
          f"{PFX}/4/Day": -1, f"{PFX}/4/Start": 0, f"{PFX}/4/Duration": 0}
-    # Day 11 is kept (the window warns and disables it); -ve days are dropped.
+    # Day 11 (monthly) is kept; -ve days are dropped. Soc/AllowDischarge default.
     assert slots_from_values(v) == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 82800, 7200),
                                     ScheduleSlot(11, 0, 60)]
     assert slots_from_values({}) is None                 # nothing readable: unavailable
     assert slots_from_values({f"{PFX}/0/Day": True, f"{PFX}/0/Start": 0,
                               f"{PFX}/0/Duration": 1}) is None
+
+
+def test_slots_from_values_soc_and_allow_discharge():
+    v = {f"{PFX}/{n}/{f}": x for n in range(5)
+         for f, x in (("Day", -7), ("Start", 0), ("Duration", 60))}
+    v.update({f"{PFX}/0/Day": 7, f"{PFX}/0/Soc": 80, f"{PFX}/0/AllowDischarge": 1,
+              f"{PFX}/1/Day": 7, f"{PFX}/1/Soc": 55.0,            # float, no AllowDischarge
+              f"{PFX}/2/Day": 7, f"{PFX}/2/Soc": "x", f"{PFX}/2/AllowDischarge": None,
+              f"{PFX}/3/Day": 7})                                  # both absent
+    assert slots_from_values(v) == [ScheduleSlot(7, 0, 60, 80, 1), ScheduleSlot(7, 0, 60, 55, 0),
+                                    ScheduleSlot(7, 0, 60, 100, 0), ScheduleSlot(7, 0, 60, 100, 0)]
+    assert f"{PFX}/0/Soc" in schedule_paths() and f"{PFX}/4/AllowDischarge" in schedule_paths()
 
 
 def test_parse_sim_schedule():
