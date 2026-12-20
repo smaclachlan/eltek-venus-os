@@ -139,12 +139,30 @@ def test_p3_invalid_current_still_charges_and_parks(bad):
     assert ev(SocController(), closed(), inp(soc=50.0, batt=bad)).action == s.ACTION_PARK
 
 
+def test_p3_soc_lost_mid_partial_window_charges_for_the_window():
+    ctl = SocController()
+    assert ev(ctl, sched(80), inp(soc=70.0)).state == s.STATE_SCHEDULED_CHARGING
+    d = ev(ctl, sched(80), inp(soc=None), now=1.0)
+    assert (d.action, d.state, d.reason) == (
+        s.ACTION_LEGACY, s.STATE_FAIL_SAFE, s.REASON_SOC_INVALID)
+    assert d.target_soc == 80.0                  # the window stays open: legacy charges
+
+
+def test_p3_soc_lost_during_min_soc_maintenance_parks():
+    ctl = SocController()
+    assert ev(ctl, closed(), inp(soc=21.0, min_soc=20.0), MAINT).maintaining
+    d = ev(ctl, closed(), inp(soc=None, min_soc=20.0), MAINT, now=1.0)
+    assert (d.action, d.state, d.reason) == (
+        s.ACTION_LEGACY, s.STATE_FAIL_SAFE, s.REASON_SOC_INVALID)
+    assert not d.maintaining and not ctl._reg.active    # window closed: legacy parks
+
+
 def test_p3_failsafe_on_closed_window_too():
     assert ev(SocController(), closed(), inp(soc=None)).state == s.STATE_FAIL_SAFE
 
 
 def test_p3_nonfinite_time_maintain_holds_by_soc():
-    d = ev(SocController(), sched(80), inp(soc=90.0), MAINT, now=float("nan"))
+    d = ev(SocController(), sched(80), inp(soc=82.0), MAINT, now=float("nan"))
     assert (d.action, d.reason) == (s.ACTION_PARK, s.REASON_CURRENT_INVALID)
     d = ev(SocController(), sched(80), inp(soc=50.0), MAINT, now=float("nan"))
     assert d.action == s.ACTION_CHARGE
@@ -173,14 +191,14 @@ def test_keep_charged_loses_to_override_on():
 
 def test_keep_charged_resets_regulator():
     ctl = SocController()
-    assert ev(ctl, sched(80), inp(soc=90.0, batt=5.0), MAINT).action == s.ACTION_MAINTAIN
-    ev(ctl, sched(80), inp(soc=90.0, keep=True), MAINT, now=1.0)
+    assert ev(ctl, sched(80), inp(soc=82.0, batt=5.0), MAINT).action == s.ACTION_MAINTAIN
+    ev(ctl, sched(80), inp(soc=82.0, keep=True), MAINT, now=1.0)
     assert not ctl._reg.active
 
 
 def test_failsafe_resets_regulator():
     ctl = SocController()
-    assert ev(ctl, sched(80), inp(soc=90.0, batt=5.0), MAINT).action == s.ACTION_MAINTAIN
+    assert ev(ctl, sched(80), inp(soc=82.0, batt=5.0), MAINT).action == s.ACTION_MAINTAIN
     assert ctl._reg.active
     ev(ctl, sched(80), inp(soc=None), MAINT, now=1.0)
     assert not ctl._reg.active
@@ -219,7 +237,7 @@ def test_p4_reached_stop_parks():
 
 
 def test_p4_reached_maintain_regulates():
-    d = ev(SocController(), sched(80), inp(soc=85.0, batt=0.0, eltek=7.0), MAINT)
+    d = ev(SocController(), sched(80), inp(soc=82.0, batt=0.0, eltek=7.0), MAINT)
     assert (d.action, d.state, d.reason) == (
         s.ACTION_MAINTAIN, s.STATE_MAX_SOC_MAINTENANCE, s.REASON_MAINTAIN_DC_LOADS)
     assert d.maintaining and d.target_net_current_a == 0.0
@@ -245,12 +263,52 @@ def test_p4_custom_hysteresis():
     assert ev(ctl, sched(80), inp(soc=78.0), cfg).state == s.STATE_SCHEDULED_CHARGING
 
 
-def test_p4_maintain_never_stops_when_renewables_exceed_target():
+def test_p4_maintain_above_the_band_parks_and_resumes_inside_it():
     ctl = SocController()
-    ev(ctl, sched(80), inp(soc=80.0), MAINT, now=0.0)
-    for i, soc in enumerate((85.0, 95.0, 100.0), start=1):
-        d = ev(ctl, sched(80), inp(soc=soc), MAINT, now=float(i))
-        assert d.state == s.STATE_MAX_SOC_MAINTENANCE
+    d = ev(ctl, sched(80), inp(soc=80.0), MAINT, now=0.0)
+    assert d.action == s.ACTION_MAINTAIN
+    d = ev(ctl, sched(80), inp(soc=85.0), MAINT, now=1.0)          # target + 5 %
+    assert (d.action, d.state, d.reason) == (
+        s.ACTION_PARK, s.STATE_MAX_SOC_MAINTENANCE, s.REASON_SOC_ABOVE_BAND)
+    assert not d.maintaining and not ctl._reg.active
+    d = ev(ctl, sched(80), inp(soc=100.0), MAINT, now=2.0)
+    assert d.reason == s.REASON_SOC_ABOVE_BAND
+    d = ev(ctl, sched(80), inp(soc=84.9), MAINT, now=3.0)           # back inside the band
+    assert d.action == s.ACTION_MAINTAIN
+    d = ev(ctl, sched(80), inp(soc=76.0), MAINT, now=4.0)
+    assert d.action == s.ACTION_MAINTAIN
+    assert ev(ctl, sched(80), inp(soc=75.0), MAINT, now=5.0).state == s.STATE_SCHEDULED_CHARGING
+
+
+def test_p4_band_follows_the_scheduled_hysteresis():
+    cfg = SocSettings(scheduled_mode=1, scheduled_hysteresis=2.0)
+    ctl = SocController()
+    ev(ctl, sched(80), inp(soc=80.0), cfg)
+    assert ev(ctl, sched(80), inp(soc=81.9), cfg, now=1.0).action == s.ACTION_MAINTAIN
+    assert ev(ctl, sched(80), inp(soc=82.0), cfg, now=2.0).reason == s.REASON_SOC_ABOVE_BAND
+
+
+def test_p4_stop_mode_has_no_band():
+    d = ev(SocController(), sched(80), inp(soc=99.0), STOP)
+    assert d.reason == s.REASON_TARGET_REACHED
+
+
+def test_p4_frozen_battery_current_cannot_push_soc_above_the_band():
+    """The battery current reads -10 A for ever although the real load is gone:
+    the regulator keeps raising the command, the SOC rises, and the band parks."""
+    capacity_ah, load_a, dt = 20.0, 0.0, 0.1
+    soc, eltek, now = 80.0, 0.0, 0.0
+    ctl = SocController()
+    peak_cmd, peak_soc = 0.0, soc
+    for _ in range(int(3600 / dt)):
+        d = ctl.evaluate(now, sched(80), inp(soc=soc, batt=-10.0, eltek=eltek), MAINT, CAP)
+        eltek = d.current_a if d.action == s.ACTION_MAINTAIN else 0.0
+        soc += (eltek - load_a) * dt / 3600.0 / capacity_ah * 100.0
+        peak_cmd, peak_soc = max(peak_cmd, eltek), max(peak_soc, soc)
+        now += dt
+    assert peak_cmd > 5.0                       # the regulator did ramp up
+    assert peak_soc < 80.0 + 5.0 + 0.1          # but the SOC stopped at the band
+    assert d.reason == s.REASON_SOC_ABOVE_BAND and eltek == 0.0
 
 
 def test_p4_window_reopen_clears_latch():
@@ -285,7 +343,7 @@ def test_p4_target_change_clears_latch():
 
 def test_p4_leaving_maintain_resets_regulator():
     ctl = SocController()
-    ev(ctl, sched(80), inp(soc=85.0, eltek=5.0), MAINT)
+    ev(ctl, sched(80), inp(soc=82.0, eltek=5.0), MAINT)
     assert ctl._reg.active
     ev(ctl, sched(80), inp(soc=60.0), MAINT, now=1.0)
     assert not ctl._reg.active
@@ -327,38 +385,58 @@ def test_p5_restored_stop_rearms_only_below_hysteresis():
     assert ev(ctl, closed(), inp(soc=16.0, min_soc=20.0)).state == s.STATE_MIN_SOC_RECOVERY
 
 
-def test_p5_restored_maintain_regulates_then_exits_with_margin():
+@pytest.mark.parametrize("soc,state,reason", [
+    (19.9, s.STATE_MIN_SOC_RECOVERY, s.REASON_MIN_SOC_RECOVERY),
+    (20.0, s.STATE_MIN_SOC_MAINTENANCE, s.REASON_MAINTAIN_DC_LOADS),
+    (22.9, s.STATE_MIN_SOC_MAINTENANCE, s.REASON_MAINTAIN_DC_LOADS),
+    (23.0, s.STATE_PARKED, w.REASON_SCHEDULE_CLOSED),
+    (80.0, s.STATE_PARKED, w.REASON_SCHEDULE_CLOSED),
+])
+def test_p5_maintain_is_stateless_and_works_on_a_fresh_controller(soc, state, reason):
+    d = ev(SocController(), closed(), inp(soc=soc, min_soc=20.0, eltek=4.0), MAINT)
+    assert (d.state, d.reason) == (state, reason)
+    assert d.maintaining == (state == s.STATE_MIN_SOC_MAINTENANCE)
+    if d.maintaining:
+        assert d.current_a == 4.0 and d.action == s.ACTION_MAINTAIN
+
+
+def test_p5_maintain_falling_from_above_enters_maintenance_at_min_without_a_dip():
     ctl = SocController()
-    ev(ctl, closed(), inp(soc=10.0, min_soc=20.0), MAINT, now=0.0)
-    d = ev(ctl, closed(), inp(soc=20.0, min_soc=20.0, eltek=4.0), MAINT, now=1.0)
-    assert (d.action, d.state, d.reason) == (
-        s.ACTION_MAINTAIN, s.STATE_MIN_SOC_MAINTENANCE, s.REASON_MAINTAIN_DC_LOADS)
-    assert d.current_a == 4.0 and d.maintaining
-    assert ev(ctl, closed(), inp(soc=22.9, min_soc=20.0), MAINT, now=2.0).state == \
-        s.STATE_MIN_SOC_MAINTENANCE
-    d = ev(ctl, closed(), inp(soc=23.0, min_soc=20.0), MAINT, now=3.0)
-    assert (d.action, d.state, d.reason) == (
-        s.ACTION_PARK, s.STATE_PARKED, w.REASON_SCHEDULE_CLOSED)
-    assert not ctl._reg.active
-    # stays parked until below min - hysteresis
-    assert ev(ctl, closed(), inp(soc=19.0, min_soc=20.0), MAINT, now=4.0).action == s.ACTION_PARK
+    seen = []
+    for i, soc in enumerate((30.0, 23.0, 22.0, 21.0, 20.0, 19.9)):
+        seen.append(ev(ctl, closed(), inp(soc=soc, min_soc=20.0), MAINT, now=float(i)).state)
+    assert seen == [s.STATE_PARKED] * 2 + [s.STATE_MIN_SOC_MAINTENANCE] * 3 + [
+        s.STATE_MIN_SOC_RECOVERY]
+    # no entry hysteresis: recovery starts the moment SOC is below the minimum
+    assert ev(ctl, closed(), inp(soc=19.9, min_soc=20.0), MAINT, now=9.0).action == s.ACTION_CHARGE
 
 
-def test_p5_maintain_falls_back_to_recovery():
+def test_p5_maintain_leaves_no_stop_latch_behind():
     ctl = SocController()
-    ev(ctl, closed(), inp(soc=10.0, min_soc=20.0), MAINT)
-    ev(ctl, closed(), inp(soc=20.0, min_soc=20.0), MAINT, now=1.0)
-    d = ev(ctl, closed(), inp(soc=16.0, min_soc=20.0), MAINT, now=2.0)
-    assert d.state == s.STATE_MIN_SOC_RECOVERY and not ctl._reg.active
+    ev(ctl, closed(), inp(soc=10.0, min_soc=20.0), STOP)
+    ev(ctl, closed(), inp(soc=20.0, min_soc=20.0), STOP, now=1.0)       # Stop: restored
+    ev(ctl, closed(), inp(soc=30.0, min_soc=20.0), MAINT, now=2.0)
+    assert ev(ctl, closed(), inp(soc=19.0, min_soc=20.0), STOP, now=3.0).action == s.ACTION_PARK
 
 
-def test_p5_custom_hysteresis_and_margin():
+def test_p5_stop_keeps_its_hysteresis():
     ctl = SocController()
-    cfg = SocSettings(min_soc_mode=1, min_soc_hysteresis=10.0, min_soc_exit_margin=1.0)
-    assert ev(ctl, closed(), inp(soc=11.0, min_soc=20.0), cfg).action == s.ACTION_PARK
-    assert ev(ctl, closed(), inp(soc=9.0, min_soc=20.0), cfg).state == s.STATE_MIN_SOC_RECOVERY
-    ev(ctl, closed(), inp(soc=20.0, min_soc=20.0), cfg, now=1.0)
-    assert ev(ctl, closed(), inp(soc=21.0, min_soc=20.0), cfg, now=2.0).action == s.ACTION_PARK
+    assert ev(ctl, closed(), inp(soc=19.0, min_soc=20.0), STOP).action == s.ACTION_PARK
+    assert ev(ctl, closed(), inp(soc=16.9, min_soc=20.0), STOP).state == s.STATE_MIN_SOC_RECOVERY
+    assert ev(ctl, closed(), inp(soc=19.9, min_soc=20.0), STOP).state == s.STATE_MIN_SOC_RECOVERY
+    assert ev(ctl, closed(), inp(soc=20.0, min_soc=20.0), STOP).reason == s.REASON_MIN_SOC_RESTORED
+    assert ev(ctl, closed(), inp(soc=22.9, min_soc=20.0), STOP).reason == s.REASON_MIN_SOC_RESTORED
+    assert ev(ctl, closed(), inp(soc=23.0, min_soc=20.0), STOP).reason == w.REASON_SCHEDULE_CLOSED
+
+
+def test_p5_custom_margin_and_hysteresis():
+    stop = SocSettings(min_soc_hysteresis=10.0)
+    assert ev(SocController(), closed(), inp(soc=11.0, min_soc=20.0), stop).action == s.ACTION_PARK
+    assert ev(SocController(), closed(), inp(soc=9.0, min_soc=20.0), stop).state == \
+        s.STATE_MIN_SOC_RECOVERY
+    cfg = SocSettings(min_soc_mode=1, min_soc_exit_margin=1.0)
+    assert ev(SocController(), closed(), inp(soc=20.9, min_soc=20.0), cfg).maintaining
+    assert ev(SocController(), closed(), inp(soc=21.0, min_soc=20.0), cfg).action == s.ACTION_PARK
 
 
 def test_p5_window_opening_takes_priority_and_clears_phase():
@@ -369,9 +447,31 @@ def test_p5_window_opening_takes_priority_and_clears_phase():
     assert ctl._min_phase == 0
 
 
-def test_p5_open_window_ignores_min_soc():
-    d = ev(SocController(), sched(30), inp(soc=30.0, min_soc=60.0), MAINT)
-    assert d.state == s.STATE_MAX_SOC_MAINTENANCE
+def test_p5_open_window_below_min_aims_at_min():
+    ctl = SocController()
+    d = ev(ctl, sched(20), inp(soc=25.0, min_soc=30.0), STOP)
+    assert (d.state, d.reason, d.target_soc) == (
+        s.STATE_SCHEDULED_CHARGING, s.REASON_BELOW_TARGET, 30.0)
+    d = ev(ctl, sched(20), inp(soc=30.0, min_soc=30.0), STOP, now=1.0)
+    assert d.reason == s.REASON_TARGET_REACHED and d.target_soc == 30.0
+    # a higher slot target still wins, and an unknown minimum changes nothing
+    assert ev(SocController(), sched(50), inp(soc=40.0, min_soc=30.0)).target_soc == 50.0
+    assert ev(SocController(), sched(20), inp(soc=25.0, min_soc=None)).reason == \
+        s.REASON_TARGET_REACHED
+
+
+def test_p5_min_soc_changing_mid_window_moves_the_target():
+    ctl = SocController()
+    assert ev(ctl, sched(20), inp(soc=35.0, min_soc=30.0)).reason == s.REASON_TARGET_REACHED
+    d = ev(ctl, sched(20), inp(soc=35.0, min_soc=40.0), now=1.0)    # BatteryLife raised it
+    assert (d.state, d.target_soc) == (s.STATE_SCHEDULED_CHARGING, 40.0)
+    d = ev(ctl, sched(20), inp(soc=35.0, min_soc=25.0), now=2.0)    # and lowered it again
+    assert (d.reason, d.target_soc) == (s.REASON_TARGET_REACHED, 25.0)
+
+
+def test_p5_minimum_of_100_is_a_full_charge_window():
+    d = ev(SocController(), sched(50), inp(soc=90.0, min_soc=100.0))
+    assert d.reason == s.REASON_FULL_CHARGE
 
 
 @pytest.mark.parametrize("bad", [None, float("nan"), -5.0, 101.0, True])
@@ -421,7 +521,7 @@ def test_reg_symmetric_slew_limit():
         for _ in range(10):
             t += s.UPDATE_PERIOD_S
             c = reg.step(t, net, 100.0, eltek)[0]
-            assert 0 <= sign * (c - prev) <= s.SLEW_A_PER_S * s.UPDATE_PERIOD_S + 1e-9
+            assert 0 <= sign * (c - prev) <= reg.slew_a_per_s * s.UPDATE_PERIOD_S + 1e-9
             prev = c
         assert prev != eltek
 
@@ -441,20 +541,57 @@ def test_reg_idles_after_hold_and_releases():
     assert not idle and cmd > 0.0
 
 
-def test_reg_release_restart_value_and_cap():
-    reg = s.NetCurrentRegulator()
-    reg.step(0.0, 5.0, 40.0, 0.0)
-    run_reg(reg, 0.1, 35.0, 5.0)
+def idle_reg(cap=40.0, max_current_a=None):
+    reg = s.NetCurrentRegulator(max_current_a)
+    reg.step(0.0, 5.0, cap, 0.0)
+    run_reg(reg, 0.1, 35.0, 5.0, cap=cap)
     assert reg.idle
-    t, out = 35.1, (0.0, True)
-    while out[1] and t < 200.0:
-        out = reg.step(t, -8.0, 40.0, 0.0)
+    return reg
+
+
+@pytest.mark.parametrize("load,releases", [(0.3, False), (0.6, True), (0.8, True)])
+def test_reg_release_threshold(load, releases):
+    reg = idle_reg()
+    assert run_reg(reg, 35.1, 300.0, -load)[1] is not releases
+
+
+def test_reg_wake_ramps_from_zero_at_the_rate_limit():
+    reg = idle_reg()
+    t, cmds, released = 35.1, [], False
+    while t < 120.0:
+        cmd, idle = reg.step(t, -30.0, 40.0, 0.0)       # a large load step
+        if not idle:
+            released = True
+            cmds.append(cmd)
         t += 0.1
-    assert not out[1] and 0 < out[0] <= 8.0 + 1e-6
-    reg = s.NetCurrentRegulator()
-    reg.step(0.0, 5.0, 3.0, 0.0)
-    run_reg(reg, 0.1, 35.0, 5.0, cap=3.0)
-    assert run_reg(reg, 35.1, 200.0, -30.0, cap=3.0)[0] <= 3.0
+    assert released and cmds[0] == 0.0
+    steps = [b - a for a, b in zip(cmds, cmds[1:]) if b != a]
+    limit = reg.slew_a_per_s * (s.UPDATE_PERIOD_S + 0.1)    # one 0.1 s tick of update jitter
+    assert steps and max(steps) <= limit + 1e-9
+    assert min(steps[:-1]) >= reg.slew_a_per_s * s.UPDATE_PERIOD_S - 1e-9   # the limit binds
+    assert cmds[-1] == pytest.approx(40.0)              # reaches the cap, never beyond
+    assert max(cmds) <= 40.0
+
+
+def test_reg_cap_drop_applies_at_once_while_ramping_after_a_wake():
+    reg = idle_reg()
+    t = 35.1
+    while reg.step(t, -30.0, 40.0, 0.0)[1]:
+        t += 0.1
+    run_reg(reg, t, t + 8.0, -30.0)
+    assert reg.cmd > 5.0
+    assert reg.step(t + 8.1, -30.0, 3.0, 0.0)[0] == 3.0
+
+
+@pytest.mark.parametrize("max_a,slew", [(None, 2.0), (-5.0, 2.0), (float("nan"), 2.0),
+                                        (40.0, 2.0), (100.0, 5.0), (400.0, 20.0)])
+def test_reg_slew_scales_with_the_configured_maximum(max_a, slew):
+    assert s.NetCurrentRegulator(max_a).slew_a_per_s == slew
+    assert SocController(max_a)._reg.slew_a_per_s == slew
+    reg = s.NetCurrentRegulator(max_a)
+    reg.step(0.0, -500.0, 1000.0, 0.0)
+    assert reg.step(s.UPDATE_PERIOD_S, -500.0, 1000.0, 0.0)[0] == pytest.approx(
+        slew * s.UPDATE_PERIOD_S)
 
 
 def test_reg_cap_drop_is_immediate_and_zero_cap_cannot_command():
@@ -489,7 +626,7 @@ def closed_loop(plant, seconds, cap=60.0, t0=0.0, ctl=None):
     ctl = ctl or SocController()
     t, trace, last = t0, [], None
     while t < t0 + seconds:
-        d = ctl.evaluate(t, sched(80), inp(soc=90.0, batt=plant.battery, eltek=plant.eltek),
+        d = ctl.evaluate(t, sched(80), inp(soc=82.0, batt=plant.battery, eltek=plant.eltek),
                          MAINT, cap)
         plant.command(d.current_a if d.action == s.ACTION_MAINTAIN else 0.0)
         trace.append((t, plant.eltek))
@@ -575,7 +712,7 @@ def test_loop_no_oscillation_under_noisy_stepping_load():
         assert abs(sum(settled) / len(settled) - hi) <= 1.0
     # the command never moves faster than the slew limit (plus the 1 s plant lag)
     allc = [e for tr in (tr1, tr2, tr3) for t, e in tr]
-    assert max(abs(b - a) for a, b in zip(allc, allc[1:])) <= s.SLEW_A_PER_S * 0.1 * 25 + 1e-9
+    assert max(abs(b - a) for a, b in zip(allc, allc[1:])) <= s.SLEW_MIN_A_PER_S * 0.1 * 25 + 1e-9
     # direction changes are rare once settled (no dithering)
     tail = [e for t, e in tr3][-1500:]
     steps = [b - a for a, b in zip(tail, tail[1:]) if b != a]
@@ -588,7 +725,7 @@ def test_inverter_draw_is_covered():
     ctl = SocController()
     d = None
     for i in range(200):
-        d = ev(ctl, sched(80), inp(soc=90.0, batt=-12.0), MAINT, now=i / 10.0)
+        d = ev(ctl, sched(80), inp(soc=82.0, batt=-12.0), MAINT, now=i / 10.0)
     assert d.net_current_a == -12.0 and d.current_a > 0.0
 
 
@@ -656,7 +793,7 @@ def test_invariant_full_target_never_reached(soc, h):
 def test_invariant_latch_consistent(socs, target):
     ctl = SocController()
     for i, soc in enumerate(socs):
-        d = ev(ctl, sched(target), inp(soc=soc), now=float(i))
+        d = ev(ctl, sched(target), inp(soc=soc, min_soc=0.0), now=float(i))
         if soc <= target - 5:
             assert d.state == s.STATE_SCHEDULED_CHARGING
         if soc >= target:

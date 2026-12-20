@@ -200,7 +200,9 @@ tools/flatpack2-cli.py --interface <canX> setpoint --voltage 50 --current 20 --s
 
 ## 10. SOC control (optional, not yet tested on hardware)
 
-Do this after sections 7 to 9, with the low current limit still in place. ESS
+Do this after sections 7 to 9, with the low current limit still in place:
+commission with a conservative `[limits] max_current_a` before unattended
+operation (it also scales the regulator's ramp, `max(2, 5 % of it)` A/s). ESS
 sets the target SOC (the schedule slot's SOC) and the minimum SOC; this feature
 only follows them. Read-only paths via `dbus-spy` on the `alternator.eltek_<if>` service.
 
@@ -217,17 +219,24 @@ only follows them. Read-only paths via `dbus-spy` on the `alternator.eltek_<if>`
   `ScheduledHysteresis` and it resumes. Set the slot SOC to 100: State 6, charges to the window end.
 - [ ] **Maintain with a DC load:** set *At target SOC* to *Maintain*, reach the
   target in a window, connect a real DC load. `/Soc/State` = 3, `maintain_dc_loads`;
-  `/Soc/CommandedCurrent` rises slowly (at most 2 A/s) until `/Soc/NetCurrent` is
-  near 0 and the battery current stays near 0. Remove the load: after about 30 s
-  at ~0 A, `maintain_idle` and the shelf parks. No hunting: watch for minutes.
+  `/Soc/CommandedCurrent` rises slowly (at most `max(2, 0.05 * max_current_a)` A/s) until
+  `/Soc/NetCurrent` is near 0 and the battery current stays near 0. Remove the
+  load: after about 30 s at ~0 A, `maintain_idle` and the shelf parks. A DC load
+  above 0.5 A for 30 s wakes it again, ramping up from 0 A. No hunting: watch for minutes.
+- [ ] **SOC band:** in *Maintain* at the target, if the SOC climbs to the target
+  plus `ScheduledHysteresis` (a stuck battery current, or a charge source you did not
+  expect), the shelf parks with `soc_above_band` and regulates again once the SOC is
+  back inside the band. Do not rely on this to hide a wrong `/Soc/NetCurrent`.
 - [ ] **Inverter draw is covered:** maintain holds battery current at 0, so the
   shelf supplies the inverter too if it discharges. ESS normally stops that (target
   reached with AllowDischarge off; at the minimum SOC), so with an AC load the
   shelf current should not rise. If it does, check ESS is not discharging.
 - [ ] **Minimum-SOC recovery:** with the window closed, raise the ESS minimum SOC
-  above the battery SOC by more than `MinSocHysteresis`. State 4 and the shelf
-  charges to the minimum, then State 1 (*Stop*) or 5 (*Maintain*, until
-  `MinSocExitMargin` above it).
+  above the battery SOC. *Stop*: by more than `MinSocHysteresis`, State 4 charges
+  to the minimum, then State 1. *Maintain*: any amount below the minimum is State 4,
+  then State 5 until `MinSocExitMargin` above it (also straight after a restart).
+- [ ] **Target below the minimum:** a slot SOC below the ESS minimum charges to the
+  minimum (`/Soc/Target` shows the higher value).
 - [ ] **BatteryLife active limit:** with BatteryLife on, `/Soc/Minimum` follows
   the system `/Control/ActiveSocLimit` (it moves as BatteryLife adjusts it); with
   BatteryLife off it equals the *Minimum SOC* setting.
@@ -265,4 +274,4 @@ corrected.
 | 16 | Venus Python lacks the `statistics` module | start the driver on Python 3.12.16 | Verified and fixed. | 2026-12-18 |
 | 17 | A parked unit reports "Low Output Voltage" | park a unit; read its alarm bits | Verified; it no longer raises a GX alarm. | 2026-12-18 |
 | 18 | SOC control: `/Dc/Battery/Current` sign (+ = charging); `/Soc/NetCurrent` equals it | section 10 | | |
-| 19 | SOC maintain tuning (10 s filter, gain 0.1, 2 A/s) on real DC loads: no hunting, acceptable overshoot, idle and release | section 10, watch `/Soc/CommandedCurrent` | | |
+| 19 | SOC maintain tuning (10 s filter, gain 0.1, ramp limit) on real DC loads: no hunting, acceptable overshoot, idle and release | section 10, watch `/Soc/CommandedCurrent` | | |

@@ -60,7 +60,8 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    Day codes >= 10 are Victron's "monthly" schedules (gui-v2 writes 11): the
    slot runs on the 1st of each month. `/Control/NextChange` looks 32 days
    ahead. An open window also carries the slot's `Soc` as `target_soc` (the
-   first open slot in list order; default 100).
+   first open slot in list order; default 100). Monthly schedules apply with or
+   without `[soc]`, on purpose: the native ESS schedule type was previously ignored.
 4. **SOC layer**, only with `[soc] enabled = true` (otherwise skipped). It
    replaces "window open" with an action and does not touch rules 1 and 2:
    - mode off, override off: parked as above (`/Soc/State` parked);
@@ -68,17 +69,27 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    - ESS "Keep batteries charged": charge at any time (`keep_charged`), whatever
      the schedule and SOC; DVCC limits apply as for any charge;
    - SOC invalid (missing, NaN, outside 0..100): `fail_safe`, rule 3's window
-     and DVCC as without the feature;
+     and DVCC as without the feature. This is the deliberate policy: an open
+     window charges for its whole length (within DVCC/BMS limits), whatever
+     the SOC layer was doing; a closed window parks, even during min-SOC
+     maintenance;
    - schedule window open: target 100 is never reached (`full_charge`, charge
-     for the whole window). Below a lower target, charge (`scheduled_charging`).
+     for the whole window). The target is the slot's, or the ESS minimum SOC
+     if that is higher. Below it, charge (`scheduled_charging`).
      "Reached" latches at SOC >= target and clears at SOC <= target - `ScheduledHysteresis`,
-     or when the window or its target changes. Reached: *Stop* parks
-     (`target_reached`); *Maintain* regulates (`max_soc_maintenance`);
-   - window closed, ESS minimum SOC valid: SOC < minimum - `MinSocHysteresis`
-     charges until SOC >= minimum (`min_soc_recovery`). Then *Stop* parks
-     (`min_soc_restored`); *Maintain* regulates (`min_soc_maintenance`) until
-     SOC >= minimum + `MinSocExitMargin`, or recovery restarts. A window
-     opening takes priority. The minimum is ESS's own: BatteryLife's active
+     or when the window or its target (including the minimum) changes. Reached: *Stop* parks
+     (`target_reached`); *Maintain* regulates (`max_soc_maintenance`), but at SOC >=
+     target + `ScheduledHysteresis` it parks (`soc_above_band`) and regulates again
+     once SOC is back inside the band. That bounds the SOC if the battery current
+     is stuck;
+   - window closed, ESS minimum SOC valid. *Stop*: SOC < minimum - `MinSocHysteresis`
+     charges until SOC >= minimum (`min_soc_recovery`), then parks
+     (`min_soc_restored`) until SOC >= minimum + `MinSocExitMargin` (it keeps that
+     state, and restarts recovery below minimum - hysteresis). *Maintain* has no
+     hysteresis or latch, so it also works straight after a restart: SOC < minimum
+     charges (`min_soc_recovery`); minimum <= SOC < minimum + `MinSocExitMargin`
+     regulates (`min_soc_maintenance`); above that, parked for the window's reason.
+     A window opening takes priority. The minimum is ESS's own: BatteryLife's active
      limit when published, else the *Minimum SOC* setting;
    - otherwise parked for the window's reason.
 
@@ -92,9 +103,11 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    (parks, reason `current_invalid`; charging resumes below the hold SOC minus
    its hysteresis). Charging and parking need only the SOC and carry on.
    The shelf backs off for PV and other chargers. It is deliberately slow: 10 s low-pass, a correction every 2 s
-   (gain 0.1 per s), at most 2 A/s, command within `[0, DVCC limit]`, starting from the measured shelf current.
+   (gain 0.1 per s), at most `max(2, 0.05 * max_current_a)` A/s, command within
+   `[0, DVCC limit]`, starting from the measured shelf current.
    At about 0 A with net >= 0 for 30 s it idles (parks, `maintain_idle`) and
-   resumes when net < -1 A for 30 s. Overshoot is acceptable: the battery buffers it.
+   resumes when net < -0.5 A for 30 s, ramping up from 0 A at the rate limit
+   (a DVCC limit drop applies at once). Overshoot is acceptable: the battery buffers it.
 5. **DVCC**, only when the window (or the SOC layer) is open:
    - DVCC wrote `/Link/ChargeVoltage` and `/Link/ChargeCurrent` within 90 s:
      voltage = CVL clamped to `[43.7, max_voltage_v]`; current =
@@ -296,7 +309,7 @@ questions:
 - SOC layer (not tested on hardware): the sign of `/Dc/Battery/Current` (+ = charging)
   on the real system, and that maintain holds it at ~0 with real DC loads, and
   with an inverter discharging if ESS ever allows it.
-- Regulator tuning (10 s filter, 0.1 gain, 2 A/s) on real DC loads: hunting,
+- Regulator tuning (10 s filter, 0.1 gain, ramp limit) on real DC loads: hunting,
   overshoot, and the idle and release thresholds.
 
 ## 9. Out of scope

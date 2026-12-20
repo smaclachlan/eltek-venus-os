@@ -28,6 +28,7 @@ PluginDevicePage {
 	readonly property PluginDataItem eepromBlocked: PluginDataItem { uid: root.serviceUid + "/Control/EepromBlocked" }
 	readonly property PluginDataItem storeHealthy: PluginDataItem { uid: root.serviceUid + "/Control/StoreHealthy" }
 	readonly property PluginDataItem socState: PluginDataItem { uid: root.serviceUid + "/Soc/State" }
+	readonly property PluginDataItem minSocMode: PluginDataItem { uid: root.serviceUid + "/Settings/Soc/MinSocMode" }
 	readonly property PluginDataItem socReason: PluginDataItem { uid: root.serviceUid + "/Soc/Reason" }
 
 	// /Soc/State is invalid unless the driver runs with [soc] enabled = true.
@@ -54,6 +55,7 @@ PluginDevicePage {
 		case "soc_invalid": return "SOC unavailable (window and DVCC only)"
 		case "current_invalid": return "Battery current unavailable: acting as Stop"
 		case "keep_charged": return "ESS keeps batteries charged"
+		case "soc_above_band": return "SOC above target band (parked)"
 		default: return reason ? String(reason) : "--"
 		}
 	}
@@ -275,7 +277,7 @@ PluginDevicePage {
 		}
 
 		PluginListSpinBox {
-			preferredVisible: root.socEnabled
+			preferredVisible: root.socEnabled && root.minSocMode.value === 0   // Stop only
 			text: "Recover below minimum by"
 			suffix: " %"
 			from: 1

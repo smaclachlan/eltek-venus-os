@@ -17,16 +17,35 @@ latch                   set                                   cleared
 ======================  ====================================  =======================
 scheduled "reached"     soc >= target (target < 100)          soc <= target - hyst;
                                                               window (re)opens or
-                                                              its target changes;
-                                                              target >= 100
-min-SOC "recovering"    soc < min - hyst (window closed)      soc >= min (-> restored);
-                                                              schedule window opens
-min-SOC "restored"      recovering ends (soc >= min)          soc >= min + exit margin;
-                                                              soc < min - hyst
+                                                              its target (see below)
+                                                              changes; target >= 100
+min-SOC "recovering"    *Stop only:* soc < min - hyst         soc >= min (-> restored);
+                        (window closed)                       schedule window opens
+min-SOC "restored"      *Stop only:* recovering ends          soc >= min + exit margin;
+                        (soc >= min)                          soc < min - hyst
                                                               (-> recovering);
                                                               schedule window opens
 regulator               first maintain tick                   any non-maintain tick
 ======================  ====================================  =======================
+
+The scheduled target is the slot's, raised to the minimum SOC when that is
+higher (the window never aims below ESS's own floor). A change of the minimum
+therefore counts as a change of target.
+
+Min-SOC *Maintain* (window closed) is stateless: soc < min charges, soc <
+min + exit margin regulates, above that nothing. It needs no entry hysteresis
+because maintaining at the minimum is cheap, and it works straight after a
+restart. *Stop* keeps the latches above: charge from min - hyst up to min,
+then park.
+
+While *Maintain* regulates at the scheduled target, a SOC at or above
+target + hyst parks (``soc_above_band``). The regulator only reads the battery
+current, so a stuck reading could otherwise ramp the shelf for ever. The
+"reached" latch resumes regulation once SOC falls back below the band.
+
+An invalid SOC is deliberate legacy behaviour: with the window open the shelf
+charges for the whole window (within the DVCC/BMS limits), otherwise it parks.
+The SOC layer only ever *adds* behaviour to the window it cannot judge.
 
 Invariants for *any* input (None, NaN, inf, bool, out of range): no NaN/inf is
 returned and ``current_a`` is ``None`` or within ``[0, cap]`` (cap ``None`` or
@@ -71,6 +90,7 @@ REASON_MAINTAIN_DC_LOADS = "maintain_dc_loads"
 REASON_SOC_INVALID = "soc_invalid"
 REASON_CURRENT_INVALID = "current_invalid"
 REASON_KEEP_CHARGED = "keep_charged"
+REASON_SOC_ABOVE_BAND = "soc_above_band"
 
 # ---- modes -----------------------------------------------------------------
 MODE_STOP = 0
@@ -96,9 +116,10 @@ TARGET_NET_A = 0.0
 FILTER_TAU_S = 10.0            # low-pass time constant of the net current
 UPDATE_PERIOD_S = 2.0          # the command is corrected this often
 GAIN_PER_S = 0.1              # integral gain: cmd += -gain * filtered_net * dt
-SLEW_A_PER_S = 2.0             # symmetric rate limit of the command
+SLEW_MIN_A_PER_S = 2.0         # symmetric rate limit of the command: this much,
+SLEW_FRACTION_PER_S = 0.05     # or this fraction of the configured maximum current
 IDLE_CMD_A = 0.5               # idle once cmd <= this and filtered net >= 0 ...
-RELEASE_NET_A = -1.0           # ... until filtered net < this (battery discharging)
+RELEASE_NET_A = -0.5           # ... until filtered net < this (battery discharging)
 HOLD_S = 30.0                  # ... for this long, both ways
 
 
@@ -175,7 +196,9 @@ class NetCurrentRegulator:
     """Slowly drives the commanded shelf current so the low-pass filtered battery
     current is ~0. Time is injected; ``step`` may be called as often as desired."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_current_a: Optional[float] = None) -> None:
+        self.slew_a_per_s = max(SLEW_MIN_A_PER_S,
+                                SLEW_FRACTION_PER_S * _non_negative(max_current_a))
         self.reset()
 
     def reset(self) -> None:
@@ -202,7 +225,7 @@ class NetCurrentRegulator:
         if not self.idle and now - self._last_update >= UPDATE_PERIOD_S:
             dt = now - self._last_update
             delta = -GAIN_PER_S * (self.filtered - TARGET_NET_A) * dt
-            self.cmd += _clamp(delta, -SLEW_A_PER_S * dt, SLEW_A_PER_S * dt)
+            self.cmd += _clamp(delta, -self.slew_a_per_s * dt, self.slew_a_per_s * dt)
             self._last_update = now
         self.cmd = _clamp(self.cmd, 0.0, cap_a)     # also the anti-windup
         if self.idle:
@@ -217,7 +240,7 @@ class NetCurrentRegulator:
             self.idle = not self.idle
             self._since = None
             self._last_update = now
-            self.cmd = 0.0 if self.idle else _clamp(-self.filtered, 0.0, cap_a)
+            self.cmd = 0.0          # a release ramps from zero at the rate limit
         return self.cmd, self.idle
 
 
@@ -244,8 +267,8 @@ _MIN_NONE, _MIN_RECOVERING, _MIN_RESTORED = 0, 1, 2
 
 
 class SocController:
-    def __init__(self) -> None:
-        self._reg = NetCurrentRegulator()
+    def __init__(self, max_current_a: Optional[float] = None) -> None:
+        self._reg = NetCurrentRegulator(max_current_a)
         self._reached = False
         self._min_phase = _MIN_NONE
         #: The open schedule window's target; None when no schedule window is
@@ -263,17 +286,18 @@ class SocController:
                 current_cap_a: Optional[float]) -> SocDirective:
         reason = window.reason
         sched_open = window.open and reason == REASON_SCHEDULE_OPEN
+        soc = _valid_soc(inputs.soc)
+        net = _valid_battery_current(inputs.battery_current_a)  # net battery current
+        min_soc = _valid_soc(inputs.min_soc)
         target = None  # type: Optional[float]
         if sched_open:
             raw = window.target_soc
             target = _clamp(float(raw), SOC_MIN, SOC_MAX) if _finite(raw) else SOC_MAX
+            if min_soc is not None:
+                target = max(target, min_soc)       # never aim below ESS's own floor
         if target != self._window_key:
             self._reached = False
             self._window_key = target
-
-        soc = _valid_soc(inputs.soc)
-        net = _valid_battery_current(inputs.battery_current_a)  # net battery current
-        min_soc = _valid_soc(inputs.min_soc)
 
         def out(action: str, state: int, why: str, current: Optional[float] = None,
                 maintaining: bool = False) -> SocDirective:
@@ -301,7 +325,9 @@ class SocController:
         # 3. ESS "Keep batteries charged": charge any time; needs no SOC.
         if inputs.keep_charged:
             return out(ACTION_CHARGE, STATE_MAINTENANCE_CHARGING, REASON_KEEP_CHARGED)
-        # 4. no SOC: today's window + DVCC behaviour.
+        # 4. no SOC: today's window + DVCC behaviour. Deliberate policy: an open
+        # window charges for its whole length (within DVCC/BMS limits), a closed
+        # one parks, whatever the SOC layer was doing when the SOC was lost.
         if soc is None:
             return out(ACTION_LEGACY, STATE_FAIL_SAFE, REASON_SOC_INVALID)
 
@@ -317,11 +343,21 @@ class SocController:
             if not self._reached:
                 return out(ACTION_CHARGE, STATE_SCHEDULED_CHARGING, REASON_BELOW_TARGET)
             if st.scheduled_mode == MODE_MAINTAIN:
+                if soc >= target + st.scheduled_hysteresis:  # type: ignore[operator]
+                    # Bounds a frozen or wrong battery current: the SOC itself
+                    # must not climb past the band whatever the regulator thinks.
+                    return out(ACTION_PARK, STATE_MAX_SOC_MAINTENANCE, REASON_SOC_ABOVE_BAND)
                 return maintain(STATE_MAX_SOC_MAINTENANCE)
             return out(ACTION_PARK, STATE_PARKED, REASON_TARGET_REACHED)
 
         # 6. window closed (overrides are handled above): minimum-SOC protection.
-        if min_soc is not None:
+        if min_soc is not None and st.min_soc_mode == MODE_MAINTAIN:
+            self._min_phase = _MIN_NONE                   # Maintain keeps no state
+            if soc < min_soc:
+                return out(ACTION_CHARGE, STATE_MIN_SOC_RECOVERY, REASON_MIN_SOC_RECOVERY)
+            if soc < min_soc + st.min_soc_exit_margin:
+                return maintain(STATE_MIN_SOC_MAINTENANCE)
+        elif min_soc is not None:
             if soc < min_soc - st.min_soc_hysteresis:
                 self._min_phase = _MIN_RECOVERING
             elif self._min_phase == _MIN_RECOVERING and soc >= min_soc:
@@ -331,8 +367,6 @@ class SocController:
             if self._min_phase == _MIN_RECOVERING:
                 return out(ACTION_CHARGE, STATE_MIN_SOC_RECOVERY, REASON_MIN_SOC_RECOVERY)
             if self._min_phase == _MIN_RESTORED:
-                if st.min_soc_mode == MODE_MAINTAIN:
-                    return maintain(STATE_MIN_SOC_MAINTENANCE)
                 return out(ACTION_PARK, STATE_PARKED, REASON_MIN_SOC_RESTORED)
 
         # 7. otherwise parked for the window's reason.

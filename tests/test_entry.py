@@ -219,7 +219,7 @@ def test_soc_args_wire_controller_inputs_and_settings(entry):
         soc_settings = staticmethod(lambda: "settings")
 
     from flatpack2.soc import SocController
-    args = entry.make_soc_args(Svc(), Mon())
+    args = entry.make_soc_args(Svc(), Mon(), 60.0)
     assert set(args) == {"soc", "soc_inputs", "soc_settings"}
     assert isinstance(args["soc"], SocController)
     assert args["soc_inputs"]() == "inputs" and args["soc_settings"]() == "settings"

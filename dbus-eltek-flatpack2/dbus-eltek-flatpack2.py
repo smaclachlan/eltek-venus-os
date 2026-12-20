@@ -139,9 +139,9 @@ def make_signal_handler(mainloop, flush, name="signal"):
     return handler
 
 
-def make_soc_args(service, monitor):
+def make_soc_args(service, monitor, max_current_a):
     """Driver kwargs for SOC-aware control (only used when ``[soc] enabled``)."""
-    return {"soc": SocController(), "soc_inputs": monitor.inputs,
+    return {"soc": SocController(max_current_a), "soc_inputs": monitor.inputs,
             "soc_settings": service.soc_settings}
 
 
@@ -264,7 +264,8 @@ def main(argv=None, sleep=None):
     soc = {}
     if cfg.soc_enabled:
         # A simulation feeds the SOC inputs from its battery model, not from D-Bus.
-        soc = make_soc_args(service, sim.battery if sim else SocInputMonitor())
+        soc = make_soc_args(service, sim.battery if sim else SocInputMonitor(),
+                           cfg.limits.max_current_a)
     driver = Driver(transport, shelf, policy, service.publish, WindowController(),
                     supervisor=supervisor, **soc,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,

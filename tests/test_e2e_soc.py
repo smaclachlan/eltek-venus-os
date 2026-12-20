@@ -45,7 +45,7 @@ class SocRig:
         self.wall = WALL_START
         kwargs = {}
         if soc_on:
-            kwargs = dict(soc=SocController(), soc_inputs=lambda: self.soc_inputs(),
+            kwargs = dict(soc=SocController(MAX_A), soc_inputs=lambda: self.soc_inputs(),
                           soc_settings=lambda: self.settings)
         self.driver = Driver(
             self.pair.driver, ShelfManager(ShelfConfig(failsafe_v=43.7), UnitStore()),
@@ -262,10 +262,40 @@ def test_invalid_battery_current_still_charges_the_window(make_rig):
 
 
 def test_invalid_battery_current_maintain_behaves_as_stop(make_rig):
-    rig = make_rig(soc=0.95, target=80, settings=SocSettings(scheduled_mode=1))
+    rig = make_rig(soc=0.82, target=80, settings=SocSettings(scheduled_mode=1))
     rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), battery_current_a=None)
     rig.run(10.0)
-    assert rig.directive.reason == s.REASON_CURRENT_INVALID and rig.parked    # above target
+    assert rig.directive.reason == s.REASON_CURRENT_INVALID and rig.parked    # at target
+
+
+def test_frozen_battery_current_cannot_push_the_soc_above_the_band(make_rig):
+    rig = make_rig(soc=0.80, target=80, settings=SocSettings(scheduled_mode=s.MODE_MAINTAIN))
+    rig.run_until(lambda: rig.directive.state == s.STATE_MAX_SOC_MAINTENANCE)
+    rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), battery_current_a=-10.0)
+    peak = 0.0
+    for _ in range(60):                                  # the real load is gone, the reading is not
+        rig.run(5.0)
+        peak = max(peak, rig.soc_pct)
+    assert rig.max_cmd_a > 5.0                           # the regulator did ramp up
+    assert peak < 85.0 + 0.5                             # target + the 5 % band
+    assert rig.directive.reason == s.REASON_SOC_ABOVE_BAND and rig.parked
+
+
+def test_soc_lost_during_min_soc_maintenance_parks(make_rig):
+    rig = make_rig(soc=0.21, min_soc=20.0, closed=True, load_a=5.0,
+                   settings=SocSettings(min_soc_mode=s.MODE_MAINTAIN))
+    rig.run_until(lambda: rig.directive.state == s.STATE_MIN_SOC_MAINTENANCE)
+    rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), soc=None)
+    rig.run(15.0)
+    assert rig.directive.state == s.STATE_FAIL_SAFE and rig.parked
+
+
+def test_soc_lost_mid_partial_window_keeps_charging(make_rig):
+    rig = make_rig(soc=0.50, target=80)
+    rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), soc=None)
+    rig.run(30.0)
+    assert rig.directive.state == s.STATE_FAIL_SAFE
+    assert not rig.parked and rig.battery.rectifier_a > 10.0
 
 
 def test_keep_charged_charges_with_the_window_closed(make_rig):

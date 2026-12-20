@@ -31,6 +31,7 @@ DeviceListPluginPage {
 	readonly property VeQuickItem eepromBlocked: VeQuickItem { uid: root.serviceUid + "/Control/EepromBlocked" }
 	readonly property VeQuickItem storeHealthy: VeQuickItem { uid: root.serviceUid + "/Control/StoreHealthy" }
 	readonly property VeQuickItem socState: VeQuickItem { uid: root.serviceUid + "/Soc/State" }
+	readonly property VeQuickItem minSocMode: VeQuickItem { uid: root.serviceUid + "/Settings/Soc/MinSocMode" }
 	readonly property VeQuickItem socReason: VeQuickItem { uid: root.serviceUid + "/Soc/Reason" }
 
 	// /Soc/State is invalid unless the driver runs with [soc] enabled = true.
@@ -57,6 +58,7 @@ DeviceListPluginPage {
 		case "soc_invalid": return "SOC unavailable (window and DVCC only)"
 		case "current_invalid": return "Battery current unavailable: acting as Stop"
 		case "keep_charged": return "ESS keeps batteries charged"
+		case "soc_above_band": return "SOC above target band (parked)"
 		default: return reason ? String(reason) : "--"
 		}
 	}
@@ -279,7 +281,7 @@ DeviceListPluginPage {
 			}
 
 			ListSpinBox {
-				preferredVisible: root.socEnabled
+				preferredVisible: root.socEnabled && root.minSocMode.value === 0   // Stop only
 				text: "Recover below minimum by"
 				suffix: " %"
 				from: 1
