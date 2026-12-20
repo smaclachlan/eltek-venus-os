@@ -37,8 +37,8 @@ def closed(reason=w.REASON_SCHEDULE_CLOSED):
     return win(False, reason)
 
 
-def inp(soc=50.0, batt=0.0, veb=0.0, min_soc=20.0, eltek=0.0):
-    return SocInputs(soc, batt, veb, min_soc, eltek)
+def inp(soc=50.0, batt=0.0, min_soc=20.0, eltek=0.0, keep=False):
+    return SocInputs(soc, batt, min_soc, eltek, keep)
 
 
 STOP = SocSettings()
@@ -110,21 +110,76 @@ def test_p3_soc_invalid_values(bad):
     assert d.state == s.STATE_FAIL_SAFE and d.soc is None
 
 
-@pytest.mark.parametrize("bad", [None, float("nan"), float("-inf"), 1000.1, -2000.0, False])
-def test_p3_current_invalid(bad):
-    d = ev(SocController(), sched(), inp(batt=bad))
+BAD_CURRENT = [None, float("nan"), float("-inf"), 1000.1, -2000.0, False]
+
+
+@pytest.mark.parametrize("bad", BAD_CURRENT)
+def test_p3_invalid_current_blocks_only_maintain(bad):
+    # max-SOC maintain
+    d = ev(SocController(), sched(80), inp(soc=90.0, batt=bad), MAINT)
     assert (d.action, d.state, d.reason) == (
         s.ACTION_LEGACY, s.STATE_FAIL_SAFE, s.REASON_CURRENT_INVALID)
-    assert d.net_current_a is None
+    assert d.net_current_a is None and not d.maintaining
+    # min-SOC maintain
+    ctl = SocController()
+    ev(ctl, closed(), inp(soc=10.0, min_soc=20.0, batt=bad), MAINT)
+    d = ev(ctl, closed(), inp(soc=21.0, min_soc=20.0, batt=bad), MAINT, now=1.0)
+    assert (d.action, d.state, d.reason) == (
+        s.ACTION_LEGACY, s.STATE_FAIL_SAFE, s.REASON_CURRENT_INVALID)
+
+
+@pytest.mark.parametrize("bad", BAD_CURRENT)
+def test_p3_invalid_current_still_charges_and_parks(bad):
+    assert ev(SocController(), sched(80), inp(soc=50.0, batt=bad)).state == \
+        s.STATE_SCHEDULED_CHARGING
+    assert ev(SocController(), sched(100), inp(soc=99.0, batt=bad)).state == \
+        s.STATE_MAINTENANCE_CHARGING
+    ctl = SocController()
+    d = ev(ctl, closed(), inp(soc=10.0, min_soc=20.0, batt=bad), MAINT)
+    assert (d.action, d.state, d.reason) == (
+        s.ACTION_CHARGE, s.STATE_MIN_SOC_RECOVERY, s.REASON_MIN_SOC_RECOVERY)
+    assert ev(SocController(), sched(80), inp(soc=90.0, batt=bad), STOP).reason == \
+        s.REASON_TARGET_REACHED
+    assert ev(SocController(), closed(), inp(soc=50.0, batt=bad)).action == s.ACTION_PARK
 
 
 def test_p3_failsafe_on_closed_window_too():
     assert ev(SocController(), closed(), inp(soc=None)).state == s.STATE_FAIL_SAFE
 
 
-def test_p3_nonfinite_time_failsafe():
+def test_p3_nonfinite_time_blocks_maintain_only():
     d = ev(SocController(), sched(80), inp(soc=90.0), MAINT, now=float("nan"))
     assert d.state == s.STATE_FAIL_SAFE and d.action == s.ACTION_LEGACY
+    d = ev(SocController(), sched(80), inp(soc=50.0), MAINT, now=float("nan"))
+    assert d.action == s.ACTION_CHARGE
+
+
+# ---- ESS keep batteries charged ---------------------------------------------
+
+@pytest.mark.parametrize("window", [sched(80), closed(), closed(w.REASON_NO_SCHEDULE)])
+@pytest.mark.parametrize("soc", [None, 5.0, 100.0])
+def test_keep_charged_charges_any_time_without_soc(window, soc):
+    d = ev(SocController(), window, inp(soc=soc, batt=None, keep=True), MAINT)
+    assert (d.action, d.state, d.reason) == (
+        s.ACTION_CHARGE, s.STATE_MAINTENANCE_CHARGING, s.REASON_KEEP_CHARGED)
+
+
+@pytest.mark.parametrize("reason", [w.REASON_MODE_OFF, w.REASON_OVERRIDE_OFF])
+def test_keep_charged_loses_to_mode_off_and_override_off(reason):
+    d = ev(SocController(), closed(reason), inp(keep=True), MAINT)
+    assert (d.action, d.state, d.reason) == (s.ACTION_LEGACY, s.STATE_PARKED, reason)
+
+
+def test_keep_charged_loses_to_override_on():
+    d = ev(SocController(), win(True, w.REASON_OVERRIDE_ON), inp(keep=True), MAINT)
+    assert d.state == s.STATE_MANUAL_OVERRIDE
+
+
+def test_keep_charged_resets_regulator():
+    ctl = SocController()
+    assert ev(ctl, sched(80), inp(soc=90.0, batt=5.0), MAINT).action == s.ACTION_MAINTAIN
+    ev(ctl, sched(80), inp(soc=90.0, keep=True), MAINT, now=1.0)
+    assert not ctl._reg.active
 
 
 def test_failsafe_resets_regulator():
@@ -135,11 +190,10 @@ def test_failsafe_resets_regulator():
     assert not ctl._reg.active
 
 
-def test_net_current_is_battery_minus_vebus_invalid_vebus_is_zero():
-    for veb in (None, float("nan"), 5000.0):
-        assert ev(SocController(), sched(), inp(batt=3.0, veb=veb)).net_current_a == 3.0
-    assert ev(SocController(), sched(), inp(batt=3.0, veb=-2.0)).net_current_a == 5.0
-    assert ev(SocController(), sched(), inp(batt=3.0, veb=2.0)).net_current_a == 1.0
+def test_net_current_is_the_battery_current():
+    assert ev(SocController(), sched(), inp(batt=3.0)).net_current_a == 3.0
+    assert ev(SocController(), sched(), inp(batt=-2.0)).net_current_a == -2.0
+    assert ev(SocController(), sched(), inp(batt=None)).net_current_a is None
 
 
 # ---- scheduled window -------------------------------------------------------
@@ -533,13 +587,13 @@ def test_loop_no_oscillation_under_noisy_stepping_load():
     assert flips <= 12
 
 
-def test_inverter_draw_is_ignored():
-    """Quattro inverting for AC loads appears in battery and vebus current alike."""
+def test_inverter_draw_is_covered():
+    """An inverter discharging shows up as battery discharge: maintain supplies it."""
     ctl = SocController()
     d = None
     for i in range(200):
-        d = ev(ctl, sched(80), inp(soc=90.0, batt=-12.0, veb=-12.0), MAINT, now=i / 10.0)
-    assert d.net_current_a == 0.0 and d.current_a == 0.0
+        d = ev(ctl, sched(80), inp(soc=90.0, batt=-12.0), MAINT, now=i / 10.0)
+    assert d.net_current_a == -12.0 and d.current_a > 0.0
 
 
 # ---- invariants -------------------------------------------------------------
@@ -552,7 +606,7 @@ reasons = st.sampled_from([w.REASON_MODE_OFF, w.REASON_OVERRIDE_ON, w.REASON_OVE
                            w.REASON_CLOCK_INVALID])
 step_st = st.tuples(
     st.floats(0.0, 20.0), reasons, st.one_of(weird, st.integers(0, 100)),
-    weird, weird, weird, weird, weird, weird, weird, weird, weird, weird, weird)
+    weird, weird, weird, weird, weird, weird, weird, weird, weird, weird)
 
 
 def _check(d, cap):
@@ -575,11 +629,11 @@ def _check(d, cap):
 def test_invariants_random_inputs(steps):
     ctl = SocController()
     now = 0.0
-    for (dt, reason, target, soc, batt, veb, mn, elt, cap, sm, mm, sh, mh, em) in steps:
+    for (dt, reason, target, soc, batt, mn, elt, cap, sm, mm, sh, mh, em) in steps:
         now += dt
         ws = win(reason in (w.REASON_SCHEDULE_OPEN, w.REASON_OVERRIDE_ON), reason, target)
         cfg = SocSettings(sm, mm, sh, mh, em)  # type: ignore[arg-type]
-        _check(ctl.evaluate(now, ws, SocInputs(soc, batt, veb, mn, elt), cfg, cap), cap)
+        _check(ctl.evaluate(now, ws, SocInputs(soc, batt, mn, elt), cfg, cap), cap)
 
 
 @settings(max_examples=200, deadline=None)

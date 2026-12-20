@@ -53,6 +53,7 @@ PluginDevicePage {
 		case "maintain_idle": return "No DC load to supply"
 		case "soc_invalid": return "SOC unavailable (window and DVCC only)"
 		case "current_invalid": return "Battery current unavailable (window and DVCC only)"
+		case "keep_charged": return "ESS keeps batteries charged"
 		default: return reason ? String(reason) : "--"
 		}
 	}
@@ -222,7 +223,7 @@ PluginDevicePage {
 
 		PluginListQuantity {
 			preferredVisible: root.socEnabled
-			text: "DC bus net current"
+			text: "Battery current"
 			unit: PluginUnit.Amp
 			decimals: 1
 			dataItem.uid: root.serviceUid + "/Soc/NetCurrent"

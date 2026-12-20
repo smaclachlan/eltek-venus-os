@@ -65,8 +65,10 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    replaces "window open" with an action and does not touch rules 1 and 2:
    - mode off, override off: parked as above (`/Soc/State` parked);
    - override on: DVCC charge as above (`manual_override`);
-   - SOC or battery current invalid (missing, NaN, SOC outside 0..100):
-     `fail_safe`, rule 3's window and DVCC as without the feature;
+   - ESS "Keep batteries charged": charge at any time (`keep_charged`), whatever
+     the schedule and SOC; DVCC limits apply as for any charge;
+   - SOC invalid (missing, NaN, outside 0..100): `fail_safe`, rule 3's window
+     and DVCC as without the feature;
    - schedule window open: target 100 is never reached (`full_charge`, charge
      for the whole window). Below a lower target, charge (`scheduled_charging`).
      "Reached" latches at SOC >= target and clears at SOC <= target - `ScheduledHysteresis`,
@@ -76,14 +78,20 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
      charges until SOC >= minimum (`min_soc_recovery`). Then *Stop* parks
      (`min_soc_restored`); *Maintain* regulates (`min_soc_maintenance`) until
      SOC >= minimum + `MinSocExitMargin`, or recovery restarts. A window
-     opening takes priority;
+     opening takes priority. The minimum is ESS's own: BatteryLife's active
+     limit when published, else the *Minimum SOC* setting;
    - otherwise parked for the window's reason.
 
-   **Maintain** holds the SOC by supplying real DC loads only. The regulator
-   drives the DC-bus net current `battery - vebus` (system `/Dc/Battery/Current`
-   minus `/Dc/Vebus/Current`; + = charging; no Quattro counts as 0) to 0 A.
-   The shelf backs off for PV and other chargers, and never follows the
-   inverter's AC draw. It is deliberately slow: 10 s low-pass, a correction every 2 s
+   **Maintain** holds the SOC by regulating the battery current (system
+   `/Dc/Battery/Current`; + = charging) to 0 A. Nothing else is read: no
+   Quattro/Multi current or topology. Holding it at zero means the rectifiers
+   supply everything drawing from the DC bus: the DC loads, and the inverter too
+   if it discharges. ESS normally prevents that in these states (target reached
+   with the slot's AllowDischarge off; at the active minimum SOC), so in practice
+   it is the DC loads. If the battery current is invalid *Maintain* is replaced by
+   `fail_safe` (reason `current_invalid`, window and DVCC as without the
+   feature); charging and parking need only the SOC and carry on.
+   The shelf backs off for PV and other chargers. It is deliberately slow: 10 s low-pass, a correction every 2 s
    (gain 0.1 per s), at most 2 A/s, command within `[0, DVCC limit]`, starting from the measured shelf current.
    At about 0 A with net >= 0 for 30 s it idles (parks, `maintain_idle`) and
    resumes when net < -1 A for 30 s. Overshoot is acceptable: the battery buffers it.
@@ -231,15 +239,18 @@ slots are published; further units are still controlled and counted in
 
 **SOC paths.** `/Soc/State`: 1 parked, 2 scheduled charging, 3 maintaining
 target SOC, 4 minimum SOC recovery, 5 maintaining minimum SOC, 6 full charge,
-7 manual override, 8 fail safe. Without `[soc]` the paths do not exist (the GUI hides its SOC section). `/Soc/Reason`: `below_target`, `target_reached`, `full_charge`,
+7 manual override, 8 fail safe (6 also covers `keep_charged`). Without `[soc]` the paths do not exist (the GUI hides its SOC section). `/Soc/Reason`: `below_target`, `target_reached`, `full_charge`,
 `min_soc_recovery`, `min_soc_restored`, `maintain_dc_loads`, `maintain_idle`,
-`soc_invalid`, `current_invalid`, or a window reason. `/Soc/Actual`, `Target`,
+`soc_invalid`, `current_invalid`, `keep_charged`, or a window reason. `/Soc/Actual`, `Target`,
 `Minimum` in %; `NetCurrent`, `TargetNetCurrent` (0 while maintaining),
 `CommandedCurrent` in A; `Maintaining` 0/1. Unavailable values are invalid.
 
 **SOC inputs** are read, not duplicated: `com.victronenergy.system`
-`/Dc/Battery/Soc`, `/Dc/Battery/Current`, `/Dc/Vebus/Current` and
-`com.victronenergy.settings` `/Settings/CGwacs/BatteryLife/MinimumSocLimit`,
+`/Dc/Battery/Soc`, `/Dc/Battery/Current`, `/Control/ActiveSocLimit`
+(BatteryLife's active limit, or the *Minimum SOC* setting in the "without BatteryLife"
+modes; none in Keep batteries charged) and `/Control/EssState` (9 = Keep batteries
+charged), and `com.victronenergy.settings`
+`/Settings/CGwacs/BatteryLife/MinimumSocLimit` as the minimum when no active limit is published,
 plus the open slot's `Soc` from the schedule. Only the stop/maintain modes and
 hysteresis margins are new settings.
 
@@ -250,8 +261,9 @@ hysteresis margins are new settings.
 2. No commanded current above `max_current_a` or `/Settings/ChargeCurrentLimit`;
    NaN, inf and negatives never reach the bus.
 3. Anything uncertain parks: unreadable schedule, bad clock, lost or missing DVCC.
-   Invalid SOC or battery current does not park by itself: the SOC layer
-   reverts to the window and DVCC behaviour (`fail_safe`), as without the feature.
+   Invalid SOC does not park by itself: the SOC layer reverts to the window and
+   DVCC behaviour (`fail_safe`), as without the feature. An invalid current only
+   blocks *Maintain* the same way.
 4. The rectifier OVP is `max_voltage_v + 2 V`.
 5. The driver does not start without an explicit interface and `max_current_a`,
    and will not reconfigure an interface that is UP at another bitrate.
@@ -261,7 +273,8 @@ hysteresis margins are new settings.
 8. D-Bus and ESS callback errors are logged and isolated; only control-core
    errors end the process (daemontools restarts it).
 9. Only frames defined in `protocol.py` are sent; no probing.
-10. The SOC layer only chooses between charge, maintain and park. DVCC and
+10. The SOC layer only chooses between charge, maintain and park (Keep batteries
+    charged is a charge, still limited by DVCC). DVCC and
     config limits (invariants 1 and 2) stay authoritative, and maintain can only
     lower the current. Overrides and `/Mode` off win over it.
 
@@ -280,9 +293,9 @@ questions:
 - The real current at a 0.1 A per-unit limit.
 - The fail-safe voltage after the service stops.
 - The GUI plugin loads with `vam`.
-- SOC layer (not tested on hardware): the sign of `/Dc/Vebus/Current` (+ = Quattro
-  charging) and `/Dc/Battery/Current` on the real system, and that
-  `battery - vebus` is ~0 with only DC loads and an idle shelf.
+- SOC layer (not tested on hardware): the sign of `/Dc/Battery/Current` (+ = charging)
+  on the real system, and that maintain holds it at ~0 with real DC loads, and
+  with an inverter discharging if ESS ever allows it.
 - Regulator tuning (10 s filter, 0.1 gain, 2 A/s) on real DC loads: hunting,
   overshoot, and the idle and release thresholds.
 

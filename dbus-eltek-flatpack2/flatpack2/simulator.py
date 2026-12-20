@@ -517,7 +517,7 @@ class BatteryModel:
     def inputs(self) -> SocInputs:
         """What Venus's system service would report (SOC in %)."""
         return SocInputs(soc=self.soc * 100.0, battery_current_a=self.battery_a,
-                         vebus_current_a=self.vebus_a, min_soc=self.min_soc)
+                         min_soc=self.min_soc)
 
     def integrate(self, dt: float) -> None:
         if self.capacity_ah and dt > 0:

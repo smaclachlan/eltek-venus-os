@@ -113,7 +113,6 @@ _TEXT = {
 
 #: /Soc/State text (the numbers are soc.STATE_*).
 SOC_STATE_TEXT = {
-    0: "Disabled",
     1: "Parked",
     2: "Scheduled charging",
     3: "Maintaining target SOC",
@@ -388,7 +387,9 @@ class EssScheduleMonitor:
 SYSTEM_SERVICE = "com.victronenergy.system"
 _MIN_SOC_PATH = "/Settings/CGwacs/BatteryLife/MinimumSocLimit"
 _SOC_PATHS = {"soc": "/Dc/Battery/Soc", "battery": "/Dc/Battery/Current",
-              "vebus": "/Dc/Vebus/Current"}
+              "active_limit": "/Control/ActiveSocLimit", "ess_state": "/Control/EssState"}
+#: systemcalc /Control/EssState value for "Keep batteries charged".
+ESS_STATE_KEEP_CHARGED = 9
 
 
 def _number_or_none(v: Any) -> Optional[float]:
@@ -396,9 +397,9 @@ def _number_or_none(v: Any) -> Optional[float]:
 
 
 class SocInputMonitor:
-    """Reads the SOC inputs from Venus (system SOC and currents, ESS minimum SOC)
-    through velib's DbusMonitor. ``inputs()`` is polled by the driver; anything
-    missing or unreadable is ``None`` (the controller fails safe).
+    """Reads the SOC inputs from Venus (system SOC, currents, ESS state and
+    minimum SOC) through velib's DbusMonitor. ``inputs()`` is polled by the
+    driver; anything missing or unreadable is ``None`` (invalid).
     ``monitor`` is injectable for tests (anything with ``get_value``)."""
 
     def __init__(self, monitor: Any = None) -> None:
@@ -411,18 +412,23 @@ class SocInputMonitor:
             monitor = DbusMonitor(tree)
         self._monitor = monitor
 
-    def _get(self, service: str, path: str) -> Optional[float]:
+    def _raw(self, service: str, path: str) -> Any:
         try:
-            return _number_or_none(self._monitor.get_value(service, path))
+            return self._monitor.get_value(service, path)
         except Exception:
             _errors.error("soc_input", "reading the SOC inputs failed")
             return None
 
     def inputs(self) -> SocInputs:
-        g = {k: self._get(SYSTEM_SERVICE, p) for k, p in _SOC_PATHS.items()}
-        return SocInputs(soc=g["soc"], battery_current_a=g["battery"],
-                         vebus_current_a=g["vebus"],
-                         min_soc=self._get(SETTINGS_SERVICE, _MIN_SOC_PATH))
+        g = {k: self._raw(SYSTEM_SERVICE, p) for k, p in _SOC_PATHS.items()}
+        # BatteryLife's active limit when ESS publishes one, else the setting.
+        min_soc = _number_or_none(g["active_limit"])
+        if min_soc is None:
+            min_soc = _number_or_none(self._raw(SETTINGS_SERVICE, _MIN_SOC_PATH))
+        return SocInputs(soc=_number_or_none(g["soc"]),
+                         battery_current_a=_number_or_none(g["battery"]),
+                         min_soc=min_soc,
+                         keep_charged=g["ess_state"] == ESS_STATE_KEEP_CHARGED)
 
 
 def settings_table(cfg: Config) -> Dict[str, list]:

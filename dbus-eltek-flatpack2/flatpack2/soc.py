@@ -3,9 +3,10 @@
 Pure: no IO, no clock (``now`` is injected, monotonic seconds), no dbus.
 ESS decides *when* to buy energy and *which* SOC to hold; this module turns
 the SOC, the schedule's target and the minimum SOC into a directive for
-``ControlPolicy``. "Maintain" regulates the DC-bus net current to zero
-(``net = battery_current - vebus_current``), so the rectifiers supply real DC
-loads only, back off for PV and never follow the inverter's draw.
+``ControlPolicy``. "Maintain" regulates the battery current (system
+/Dc/Battery/Current) to zero, so the rectifiers supply whatever draws from the
+DC bus (the DC loads; the inverter too if it discharges, which ESS normally
+prevents in these states) and back off for PV.
 
 Precedence (first match): see ``SocController.evaluate``.
 
@@ -38,7 +39,6 @@ from typing import Optional, Tuple
 from .window import REASON_MODE_OFF, REASON_OVERRIDE_OFF, REASON_OVERRIDE_ON, REASON_SCHEDULE_OPEN
 
 # ---- states (published as /Soc/State) --------------------------------------
-STATE_DISABLED = 0
 STATE_PARKED = 1
 STATE_SCHEDULED_CHARGING = 2
 STATE_MAX_SOC_MAINTENANCE = 3
@@ -64,6 +64,7 @@ REASON_MAINTAIN_IDLE = "maintain_idle"
 REASON_MAINTAIN_DC_LOADS = "maintain_dc_loads"
 REASON_SOC_INVALID = "soc_invalid"
 REASON_CURRENT_INVALID = "current_invalid"
+REASON_KEEP_CHARGED = "keep_charged"
 
 # ---- modes -----------------------------------------------------------------
 MODE_STOP = 0
@@ -142,11 +143,12 @@ class SocInputs:
     soc: Optional[float] = None
     #: system /Dc/Battery/Current (+ = charging).
     battery_current_a: Optional[float] = None
-    #: system /Dc/Vebus/Current (+ = Quattro charging); None/invalid -> 0.
-    vebus_current_a: Optional[float] = None
+    #: ESS minimum SOC in use (BatteryLife's active limit, else the setting).
     min_soc: Optional[float] = None
     #: Measured output current of the shelf (regulator entry value).
     eltek_current_a: Optional[float] = None
+    #: ESS is in "Keep batteries charged": charge whenever possible.
+    keep_charged: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,8 +166,8 @@ class SocDirective:
 
 
 class NetCurrentRegulator:
-    """Slowly drives the commanded shelf current so the low-pass filtered DC-bus
-    net current is ~0. Time is injected; ``step`` may be called as often as desired."""
+    """Slowly drives the commanded shelf current so the low-pass filtered battery
+    current is ~0. Time is injected; ``step`` may be called as often as desired."""
 
     def __init__(self) -> None:
         self.reset()
@@ -265,10 +267,8 @@ class SocController:
             self._window_key = target
 
         soc = _valid_soc(inputs.soc)
-        batt = _valid_battery_current(inputs.battery_current_a)
-        vebus = _valid_battery_current(inputs.vebus_current_a) or 0.0
+        net = _valid_battery_current(inputs.battery_current_a)  # net battery current
         min_soc = _valid_soc(inputs.min_soc)
-        net = None if batt is None else batt - vebus
 
         def out(action: str, state: int, why: str, current: Optional[float] = None,
                 maintaining: bool = False) -> SocDirective:
@@ -277,6 +277,10 @@ class SocController:
                 TARGET_NET_A if maintaining else None, maintaining)
 
         def maintain(state: int) -> SocDirective:
+            # The only consumer of the current: without it (or a usable clock)
+            # fall back to today's behaviour. Charging and parking need neither.
+            if net is None or not _finite(now):
+                return out(ACTION_LEGACY, STATE_FAIL_SAFE, REASON_CURRENT_INVALID)
             amps, idle = self._reg.step(now, net, _non_negative(current_cap_a),
                                         _non_negative(inputs.eltek_current_a))
             if idle:
@@ -289,13 +293,14 @@ class SocController:
         # 2. override on: DVCC charge as today.
         if reason == REASON_OVERRIDE_ON:
             return out(ACTION_LEGACY, STATE_MANUAL_OVERRIDE, reason)
-        # 3. bad data: today's window + DVCC behaviour.
+        # 3. ESS "Keep batteries charged": charge any time; needs no SOC.
+        if inputs.keep_charged is True:
+            return out(ACTION_CHARGE, STATE_MAINTENANCE_CHARGING, REASON_KEEP_CHARGED)
+        # 4. no SOC: today's window + DVCC behaviour.
         if soc is None:
             return out(ACTION_LEGACY, STATE_FAIL_SAFE, REASON_SOC_INVALID)
-        if net is None or not _finite(now):
-            return out(ACTION_LEGACY, STATE_FAIL_SAFE, REASON_CURRENT_INVALID)
 
-        # 4. scheduled window.
+        # 5. scheduled window.
         if sched_open:
             self._min_phase = _MIN_NONE
             if target >= SOC_MAX:  # type: ignore[operator]
@@ -310,7 +315,7 @@ class SocController:
                 return maintain(STATE_MAX_SOC_MAINTENANCE)
             return out(ACTION_PARK, STATE_PARKED, REASON_TARGET_REACHED)
 
-        # 5. window closed (overrides are handled above): minimum-SOC protection.
+        # 6. window closed (overrides are handled above): minimum-SOC protection.
         if min_soc is not None:
             if soc < min_soc - st.min_soc_hysteresis:
                 self._min_phase = _MIN_RECOVERING
@@ -325,5 +330,5 @@ class SocController:
                     return maintain(STATE_MIN_SOC_MAINTENANCE)
                 return out(ACTION_PARK, STATE_PARKED, REASON_MIN_SOC_RESTORED)
 
-        # 6. otherwise parked for the window's reason.
+        # 7. otherwise parked for the window's reason.
         return out(ACTION_PARK, STATE_PARKED, reason)

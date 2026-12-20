@@ -45,7 +45,7 @@ they run. At any other time, and whenever something is uncertain, they are parke
   writable from MQTT or the GUI.
 - Optional SOC-aware control (`[soc] enabled`, off by default; **new, tested in simulation
   only**): stop at the open charge slot's target SOC, or *maintain* it by supplying the DC
-  loads (DC-bus net current regulated to zero, slowly), and recover to ESS's minimum SOC.
+  loads (battery current regulated to zero, slowly), and recover to ESS's minimum SOC.
   Target and minimum SOC stay in the ESS menus; the stop/maintain choices are GX
   settings on the Flatpack2 page. Invalid SOC falls back to the plain window. See
   [ARCHITECTURE.md](docs/ARCHITECTURE.md#2-control-rules).

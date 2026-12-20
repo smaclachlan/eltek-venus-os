@@ -159,15 +159,17 @@ def test_maintain_holds_net_zero_against_a_dc_load(make_rig):
     assert_dvcc_respected(rig)
 
 
-def test_maintain_ignores_the_inverter_draw(make_rig):
-    # The Quattro inverts 20 A for AC loads; only the 10 A DC load is supplied.
+def test_maintain_covers_an_inverter_draw(make_rig):
+    # The inverter draws 10 A from the bus on top of the 10 A DC load: holding
+    # battery current at zero means the rectifiers supply both.
     rig = make_rig(soc=0.795, target=80, load_a=10.0, capacity_ah=50.0,   # rides out the draw
                    settings=SocSettings(scheduled_mode=s.MODE_MAINTAIN))
     rig.run_until(lambda: rig.directive.state == s.STATE_MAX_SOC_MAINTENANCE)
-    rig.battery.vebus_a = -20.0
+    rig.battery.vebus_a = -10.0
     rig.run(300.0)
-    assert rig.average("rectifier_a", 60.0) == pytest.approx(10.0, abs=1.0)
+    assert rig.average("rectifier_a", 60.0) == pytest.approx(20.0, abs=1.5)
     assert rig.directive.net_current_a == pytest.approx(0.0, abs=1.5)
+    assert_dvcc_respected(rig)
 
 
 def test_maintain_parks_when_pv_covers_the_load_and_resumes_after(make_rig):
@@ -252,11 +254,27 @@ def test_invalid_soc_falls_back_to_the_legacy_window(make_rig, bad):
     assert rig.directive.state == s.STATE_FAIL_SAFE and rig.parked      # window closed: parks
 
 
-def test_invalid_battery_current_falls_back_to_the_legacy_window(make_rig):
-    rig = make_rig(soc=0.95, target=80)
+def test_invalid_battery_current_still_charges_the_window(make_rig):
+    rig = make_rig(soc=0.5, target=80)
+    rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), battery_current_a=None)
+    rig.run(30.0)
+    assert rig.directive.state == s.STATE_SCHEDULED_CHARGING and not rig.parked
+
+
+def test_invalid_battery_current_blocks_maintain(make_rig):
+    rig = make_rig(soc=0.95, target=80, settings=SocSettings(scheduled_mode=1))
     rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), battery_current_a=None)
     rig.run(10.0)
     assert rig.directive.reason == s.REASON_CURRENT_INVALID and not rig.parked
+
+
+def test_keep_charged_charges_with_the_window_closed(make_rig):
+    rig = make_rig(soc=0.5, closed=True)
+    rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), keep_charged=True)
+    rig.run(30.0)
+    assert rig.directive.reason == s.REASON_KEEP_CHARGED and not rig.parked
+    assert rig.battery.rectifier_a > 1.0
+    assert rig.max_cmd_a <= DVCC_A
 
 
 def test_feature_off_charges_the_whole_window_regardless_of_soc(make_rig):

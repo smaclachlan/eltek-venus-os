@@ -444,7 +444,7 @@ def test_battery_dc_bus_with_pv_and_quattro_current():
     assert abs(bat.battery_a - (41.7 - 26.0)) < 1e-9
     i = bat.inputs()
     assert abs(i.soc - 50.0) < 1e-9 and i.min_soc == 15.0
-    assert i.battery_current_a == bat.battery_a and i.vebus_current_a == -20.0
+    assert i.battery_current_a == bat.battery_a
 
 
 def test_read_default_voltage_replies_when_logged_in():

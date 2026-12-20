@@ -359,7 +359,7 @@ def test_soc_paths_when_enabled_without_and_with_directive():
 
 
 def test_soc_state_text_covers_every_state():
-    assert sorted(SOC_STATE_TEXT) == list(range(9))
+    assert sorted(SOC_STATE_TEXT) == list(range(1, 9))
     assert SOC_STATE_TEXT[2] == "Scheduled charging"
 
 
@@ -409,8 +409,8 @@ def test_soc_setting_write_validation(name, value, ok):
 
 
 class SocFakeMonitor:
-    def __init__(self, **values):
-        self.values = values
+    def __init__(self, values=None):
+        self.values = dict(values or {})
 
     def get_value(self, service, path, default=None):
         return self.values.get((service, path), default)
@@ -420,19 +420,42 @@ SYS = "com.victronenergy.system"
 MIN = ("com.victronenergy.settings", "/Settings/CGwacs/BatteryLife/MinimumSocLimit")
 
 
+ACTIVE = (SYS, "/Control/ActiveSocLimit")
+ESS = (SYS, "/Control/EssState")
+
+
 def test_soc_input_monitor_maps_values_and_missing_to_none():
     fm = SocFakeMonitor()
     mon = SocInputMonitor(fm)
-    assert mon.inputs().soc is None and mon.inputs().min_soc is None   # services absent
+    i = mon.inputs()
+    assert i.soc is None and i.min_soc is None and not i.keep_charged   # services absent
     fm.values.update({(SYS, "/Dc/Battery/Soc"): 55, (SYS, "/Dc/Battery/Current"): -3.5,
-                      (SYS, "/Dc/Vebus/Current"): -10.0, MIN: 20})
+                      MIN: 20})
     i = mon.inputs()
-    assert (i.soc, i.battery_current_a, i.vebus_current_a, i.min_soc) == (55.0, -3.5, -10.0, 20.0)
+    assert (i.soc, i.battery_current_a, i.min_soc) == (55.0, -3.5, 20.0)
     assert i.eltek_current_a is None                     # the driver fills this one
-    fm.values.update({(SYS, "/Dc/Battery/Soc"): "x", (SYS, "/Dc/Battery/Current"): float("nan"),
-                      (SYS, "/Dc/Vebus/Current"): True})
+    fm.values.update({(SYS, "/Dc/Battery/Soc"): "x", (SYS, "/Dc/Battery/Current"): float("nan")})
     i = mon.inputs()
-    assert i.soc is None and i.battery_current_a is None and i.vebus_current_a is None
+    assert i.soc is None and i.battery_current_a is None
+
+
+def test_soc_input_monitor_min_soc_prefers_the_active_limit():
+    fm = SocFakeMonitor({MIN: 20})
+    mon = SocInputMonitor(fm)
+    assert mon.inputs().min_soc == 20.0                   # no active limit: the setting
+    fm.values[ACTIVE] = 35                                # BatteryLife's limit
+    assert mon.inputs().min_soc == 35.0
+    fm.values[ACTIVE] = 0
+    assert mon.inputs().min_soc == 0.0                    # zero is a value, not a fallback
+    fm.values[ACTIVE] = None
+    assert mon.inputs().min_soc == 20.0
+
+
+@pytest.mark.parametrize("state,keep", [(9, True), (1, False), (0, False), (10, False),
+                                        (None, False), ("9", False)])
+def test_soc_input_monitor_ess_state_keep_charged(state, keep):
+    fm = SocFakeMonitor({ESS: state})
+    assert SocInputMonitor(fm).inputs().keep_charged is keep
 
 
 def test_soc_input_monitor_survives_a_failing_monitor():
