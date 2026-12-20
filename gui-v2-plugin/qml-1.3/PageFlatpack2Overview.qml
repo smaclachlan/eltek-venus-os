@@ -55,7 +55,7 @@ DeviceListPluginPage {
 		case "maintain_dc_loads": return "Supplying DC loads"
 		case "maintain_idle": return "No DC load to supply"
 		case "soc_invalid": return "SOC unavailable (window and DVCC only)"
-		case "current_invalid": return "Battery current unavailable: holding by SOC"
+		case "current_invalid": return "Battery current unavailable: acting as Stop"
 		case "keep_charged": return "ESS keeps batteries charged"
 		default: return reason ? String(reason) : "--"
 		}

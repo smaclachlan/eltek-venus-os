@@ -237,8 +237,7 @@ only follows them. Read-only paths via `dbus-spy` on the `alternator.eltek_<if>`
   Back to another ESS mode and it follows the schedule again.
 - [ ] **Fail-safe:** stop the battery service (or the system SOC goes invalid):
   `/Soc/State` = 8, `soc_invalid`, and the shelf behaves as without the feature
-  (window and DVCC only). With an invalid battery current *Maintain* holds by SOC (`current_invalid`):
-  it charges below the hold SOC and parks at it; charging and parking carry on from the SOC. Restart it and State recovers.
+  (window and DVCC only). With an invalid battery current *Maintain* behaves as *Stop* (`current_invalid`); charging and parking carry on from the SOC. Restart it and State recovers.
 - [ ] **Overrides:** Force on gives State 7, Force off or Mode off gives State 1.
 
 ## Hardware verification items

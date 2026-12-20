@@ -276,12 +276,10 @@ class SocController:
                 action, state, why, current, target, min_soc, soc, net,
                 TARGET_NET_A if maintaining else None, maintaining)
 
-        def maintain(state: int, hold_soc: float) -> SocDirective:
+        def maintain(state: int) -> SocDirective:
             if net is None or not _finite(now):
-                # No battery current: hold by SOC alone. Charge (DVCC limits) below
-                # the hold SOC, park at it; the 1 % SOC step is the band.
-                if soc < hold_soc:  # type: ignore[operator]
-                    return out(ACTION_CHARGE, state, REASON_CURRENT_INVALID)
+                # No battery current: behave as Stop. The latches above resume
+                # charging once SOC falls below the hold SOC - hysteresis.
                 return out(ACTION_PARK, state, REASON_CURRENT_INVALID)
             amps, idle = self._reg.step(now, net, _non_negative(current_cap_a),
                                         _non_negative(inputs.eltek_current_a))
@@ -314,7 +312,7 @@ class SocController:
             if not self._reached:
                 return out(ACTION_CHARGE, STATE_SCHEDULED_CHARGING, REASON_BELOW_TARGET)
             if st.scheduled_mode == MODE_MAINTAIN:
-                return maintain(STATE_MAX_SOC_MAINTENANCE, target)
+                return maintain(STATE_MAX_SOC_MAINTENANCE)
             return out(ACTION_PARK, STATE_PARKED, REASON_TARGET_REACHED)
 
         # 6. window closed (overrides are handled above): minimum-SOC protection.
@@ -329,7 +327,7 @@ class SocController:
                 return out(ACTION_CHARGE, STATE_MIN_SOC_RECOVERY, REASON_MIN_SOC_RECOVERY)
             if self._min_phase == _MIN_RESTORED:
                 if st.min_soc_mode == MODE_MAINTAIN:
-                    return maintain(STATE_MIN_SOC_MAINTENANCE, min_soc)
+                    return maintain(STATE_MIN_SOC_MAINTENANCE)
                 return out(ACTION_PARK, STATE_PARKED, REASON_MIN_SOC_RESTORED)
 
         # 7. otherwise parked for the window's reason.

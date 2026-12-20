@@ -261,7 +261,7 @@ def test_invalid_battery_current_still_charges_the_window(make_rig):
     assert rig.directive.state == s.STATE_SCHEDULED_CHARGING and not rig.parked
 
 
-def test_invalid_battery_current_maintain_holds_by_soc(make_rig):
+def test_invalid_battery_current_maintain_behaves_as_stop(make_rig):
     rig = make_rig(soc=0.95, target=80, settings=SocSettings(scheduled_mode=1))
     rig.soc_inputs = lambda: dataclasses.replace(rig.battery.inputs(), battery_current_a=None)
     rig.run(10.0)

@@ -114,23 +114,24 @@ BAD_CURRENT = [None, float("nan"), float("-inf"), 1000.1, -2000.0, False]
 
 
 @pytest.mark.parametrize("bad", BAD_CURRENT)
-def test_p3_invalid_current_maintain_holds_by_soc(bad):
-    # max-SOC maintain: park at/above the target, charge below it
+def test_p3_invalid_current_maintain_behaves_as_stop(bad):
+    # max-SOC maintain: park, resume charging below target - hysteresis (5 %)
     ctl = SocController()
     d = ev(ctl, sched(80), inp(soc=80.0, batt=bad), MAINT)
     assert (d.action, d.state, d.reason) == (
         s.ACTION_PARK, s.STATE_MAX_SOC_MAINTENANCE, s.REASON_CURRENT_INVALID)
     assert d.net_current_a is None and not d.maintaining
-    d = ev(ctl, sched(80), inp(soc=79.0, batt=bad), MAINT, now=1.0)
-    assert (d.action, d.state) == (s.ACTION_CHARGE, s.STATE_MAX_SOC_MAINTENANCE)
-    # min-SOC maintain: same around the minimum
+    assert ev(ctl, sched(80), inp(soc=76.0, batt=bad), MAINT, now=1.0).action == s.ACTION_PARK
+    d = ev(ctl, sched(80), inp(soc=75.0, batt=bad), MAINT, now=2.0)
+    assert (d.action, d.state) == (s.ACTION_CHARGE, s.STATE_SCHEDULED_CHARGING)
+    # min-SOC maintain: park, recovery restarts below minimum - hysteresis (3 %)
     ctl = SocController()
     ev(ctl, closed(), inp(soc=10.0, min_soc=20.0, batt=bad), MAINT)
     d = ev(ctl, closed(), inp(soc=20.0, min_soc=20.0, batt=bad), MAINT, now=1.0)
     assert (d.action, d.state, d.reason) == (
         s.ACTION_PARK, s.STATE_MIN_SOC_MAINTENANCE, s.REASON_CURRENT_INVALID)
-    d = ev(ctl, closed(), inp(soc=19.0, min_soc=20.0, batt=bad), MAINT, now=2.0)
-    assert (d.action, d.state) == (s.ACTION_CHARGE, s.STATE_MIN_SOC_MAINTENANCE)
+    d = ev(ctl, closed(), inp(soc=16.0, min_soc=20.0, batt=bad), MAINT, now=2.0)
+    assert (d.action, d.state) == (s.ACTION_CHARGE, s.STATE_MIN_SOC_RECOVERY)
 
 
 @pytest.mark.parametrize("bad", BAD_CURRENT)
