@@ -36,7 +36,13 @@ import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-from .window import REASON_MODE_OFF, REASON_OVERRIDE_OFF, REASON_OVERRIDE_ON, REASON_SCHEDULE_OPEN
+from .window import (
+    REASON_MODE_OFF,
+    REASON_OVERRIDE_OFF,
+    REASON_OVERRIDE_ON,
+    REASON_SCHEDULE_OPEN,
+    WindowState,
+)
 
 # ---- states (published as /Soc/State) --------------------------------------
 STATE_PARKED = 1
@@ -246,21 +252,20 @@ class SocController:
         #: open. A change (open, close, new target) clears the "reached" latch.
         self._window_key = None  # type: Optional[float]
 
-    def evaluate(self, now: float, window: object, inputs: SocInputs,
+    def evaluate(self, now: float, window: WindowState, inputs: SocInputs,
                  settings: SocSettings, current_cap_a: Optional[float]) -> SocDirective:
         d = self._decide(now, window, inputs, settings.sanitised(), current_cap_a)
         if not d.maintaining:
             self._reg.reset()
         return d
 
-    def _decide(self, now: float, window: object, inputs: SocInputs, st: SocSettings,
+    def _decide(self, now: float, window: WindowState, inputs: SocInputs, st: SocSettings,
                 current_cap_a: Optional[float]) -> SocDirective:
-        w_open = bool(getattr(window, "open", False))
-        reason = str(getattr(window, "reason", ""))
-        sched_open = w_open and reason == REASON_SCHEDULE_OPEN
+        reason = window.reason
+        sched_open = window.open and reason == REASON_SCHEDULE_OPEN
         target = None  # type: Optional[float]
         if sched_open:
-            raw = getattr(window, "target_soc", None)
+            raw = window.target_soc
             target = _clamp(float(raw), SOC_MIN, SOC_MAX) if _finite(raw) else SOC_MAX
         if target != self._window_key:
             self._reached = False
@@ -294,7 +299,7 @@ class SocController:
         if reason == REASON_OVERRIDE_ON:
             return out(ACTION_LEGACY, STATE_MANUAL_OVERRIDE, reason)
         # 3. ESS "Keep batteries charged": charge any time; needs no SOC.
-        if inputs.keep_charged is True:
+        if inputs.keep_charged:
             return out(ACTION_CHARGE, STATE_MAINTENANCE_CHARGING, REASON_KEEP_CHARGED)
         # 4. no SOC: today's window + DVCC behaviour.
         if soc is None:

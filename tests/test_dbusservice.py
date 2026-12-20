@@ -381,7 +381,8 @@ def _bare_service(values):
     return svc
 
 
-def test_soc_settings_provider_maps_values_and_sanitises():
+def test_soc_settings_provider_maps_values():
+    # The provider passes raw values through; SocController sanitises them.
     defaults = {k: v[0] for k, v in SOC_SETTINGS.items()}
     assert _bare_service(defaults).soc_settings() == SocSettings()
     got = _bare_service(dict(defaults, **{"Soc/ScheduledMode": 1, "Soc/MinSocMode": 1,
@@ -389,10 +390,7 @@ def test_soc_settings_provider_maps_values_and_sanitises():
                                           "Soc/MinSocExitMargin": 4})).soc_settings()
     assert got == SocSettings(1, 1, 8.0, 2.5, 4.0)
     bad = _bare_service({k: None for k in SOC_SETTINGS}).soc_settings()   # invalid on D-Bus
-    assert bad == SocSettings()
-    nan = _bare_service(dict(defaults, **{"Soc/ScheduledHysteresis": float("nan"),
-                                          "Soc/MinSocMode": 7})).soc_settings()
-    assert nan == SocSettings()
+    assert bad.sanitised() == SocSettings()
 
 
 @pytest.mark.parametrize("name, value, ok", [

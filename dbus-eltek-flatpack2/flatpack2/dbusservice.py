@@ -652,12 +652,12 @@ class FlatpackDbusService:
         return float(v) if _finite_number(v) else self.cfg.limits.max_current_a
 
     def soc_settings(self) -> SocSettings:
-        """The GUI's SOC settings (bad values are clamped by ``sanitised``)."""
+        """The GUI's SOC settings (the controller clamps bad values)."""
         g = self._service
         return SocSettings(
             g["/Settings/Soc/ScheduledMode"], g["/Settings/Soc/MinSocMode"],
             g["/Settings/Soc/ScheduledHysteresis"], g["/Settings/Soc/MinSocHysteresis"],
-            g["/Settings/Soc/MinSocExitMargin"]).sanitised()
+            g["/Settings/Soc/MinSocExitMargin"])
 
     def apply(self, paths: Dict[str, Any]) -> int:
         """Set only the values that changed. Returns the number changed."""

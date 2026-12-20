@@ -1,10 +1,8 @@
 """Tests for flatpack2.soc: precedence, latches, regulator, hypothesis invariants."""
-import dataclasses
 import math
 import os
 import random
 import sys
-from typing import Optional
 
 import pytest
 from hypothesis import given, settings
@@ -17,16 +15,8 @@ from flatpack2 import window as w
 from flatpack2.soc import SocController, SocInputs, SocSettings
 
 
-@dataclasses.dataclass(frozen=True)
-class FakeWindow:
-    open: bool
-    reason: str
-    target_soc: Optional[float] = None
-
-
 def win(open_, reason, target=None):
-    # Stand-in so the tests work with or without WindowState.target_soc.
-    return FakeWindow(open_, reason, target)
+    return w.WindowState(open_, reason, target_soc=target)
 
 
 def sched(target=80):

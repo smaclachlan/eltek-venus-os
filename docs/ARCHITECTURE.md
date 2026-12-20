@@ -303,3 +303,7 @@ questions:
 
 Efficiency management (shedding and rotating units by load, as the Smartpack
 does) and multi-bank grouping. All units share the current equally.
+
+Dynamic ESS. Its schedule is not read. With Dynamic ESS active, Venus ignores
+the ESS scheduled-charge slots, but this driver still follows them: clear the
+slots (or use the override) when running Dynamic ESS.
