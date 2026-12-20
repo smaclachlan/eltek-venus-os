@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-fla
 from flatpack2 import control as c
 from flatpack2 import protocol
 from flatpack2.control import ControlPolicy, Decision, Limits
+from flatpack2.soc import SocDirective
 from flatpack2.window import WindowState
 
 OPEN = WindowState(True, "schedule_open")
@@ -244,3 +245,63 @@ def test_invariants(limits, writes, now, user, window):
         assert d.park and d.current_a == 0.0
         assert d.source in ("startup", "dvcc_lost", "zero_current")
         assert (d.error_code == c.ERROR_LINK_LOST) == (d.source == "dvcc_lost")
+
+
+# ---------------------------------------------------------------- SOC directive
+
+def directive(action, current=None, reason="why"):
+    return SocDirective(action, 0, reason, current)
+
+
+def zpol_linked(amps=50.0):
+    pol = ControlPolicy(Limits(park_on_zero_current=True))
+    dvcc(pol, amps, 0.0)
+    return pol
+
+
+def test_soc_none_and_legacy_are_todays_behaviour():
+    pol = zpol_linked()
+    for w in (OPEN, closed("mode_off")):
+        want = pol.decide(1.0, 100.0, w)
+        assert pol.decide(1.0, 100.0, w, soc=None) == want
+        assert pol.decide(1.0, 100.0, w, soc=directive("legacy", 9.0)) == want
+
+
+def test_soc_charge_opens_a_closed_window_through_the_dvcc_path():
+    pol = zpol_linked(40.0)
+    assert pol.decide(1.0, 25.0, closed(), soc=directive("charge")) == \
+        Decision(52.0, 25.0, "dvcc", 252)
+    # Link rules still apply.
+    fresh = ControlPolicy(Limits())
+    assert fresh.decide(1.0, 100.0, closed(), soc=directive("charge")).source == "startup"
+    assert fresh.decide(500.0, 100.0, closed(), soc=directive("charge")).source == "dvcc_lost"
+
+
+def test_soc_park_parks_with_the_soc_reason_even_in_an_open_window():
+    d = zpol_linked().decide(1.0, 100.0, OPEN, soc=directive("park", reason="target_reached"))
+    assert (d.park, d.source, d.current_a) == (True, "target_reached", 0.0)
+
+
+def test_soc_maintain_caps_current_but_never_exceeds_dvcc_clamps():
+    pol = zpol_linked(40.0)
+    assert pol.decide(1.0, 100.0, closed(), soc=directive("maintain", 12.5)).current_a == 12.5
+    assert pol.decide(1.0, 100.0, closed(), soc=directive("maintain", 90.0)).current_a == 40.0
+    assert pol.decide(1.0, 15.0, closed(), soc=directive("maintain", 90.0)).current_a == 15.0
+    for bad in (None, float("nan"), -3.0):
+        assert pol.decide(1.0, 100.0, closed(), soc=directive("maintain", bad)).current_a == 0.0
+
+
+def test_soc_maintain_skips_the_zero_current_rule():
+    pol = zpol_linked(40.0)
+    for t in (0.0, 5.0, 11.0, 30.0):
+        d = pol.decide(t, 100.0, closed(), soc=directive("maintain", 0.0))
+        assert not d.park and d.source == "dvcc" and d.current_a == 0.0
+
+
+def test_current_cap_matches_decide():
+    pol = ControlPolicy(Limits())
+    assert pol.current_cap(0.0, 100.0) is None
+    dvcc(pol, 40.0, 0.0)
+    for user in (100.0, 15.0, float("nan")):
+        assert pol.current_cap(1.0, user) == pol.decide(1.0, user, OPEN).current_a
+    assert pol.current_cap(1000.0, 100.0) is None        # link timed out

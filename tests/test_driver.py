@@ -42,7 +42,7 @@ class Rig:
         self.driver = Driver(
             self.pair.driver, ShelfManager(ShelfConfig(failsafe_v=52.0),
                                            UnitStore()),
-            self.policy, lambda s, d, n, w: self.published.append((n, s, d)), window,
+            self.policy, lambda s, d, n, w, sd: self.published.append((n, s, d)), window,
             supervisor=supervisor, on_reopen=self._reopened)
         self.now = 0.0
         self._next_tick = 0.0
@@ -165,7 +165,7 @@ class WindowRig:
             ShelfConfig(failsafe_v=failsafe_v), UnitStore())
         self.driver = Driver(
             self.pair.driver, self.shelf, self.policy,
-            lambda s, d, n, w: self.published.append((n, s, d, w)),
+            lambda s, d, n, w, sd: self.published.append((n, s, d, w, sd)),
             mode_on=lambda: self.mode, window=WindowController(),
             wall_clock=lambda: self.wall)
         self.driver.set_schedule(list(schedule))
@@ -293,7 +293,7 @@ def test_publish_exceptions_do_not_stop_control_ticks(caplog):
     r = WindowRig(wall=IN_WINDOW)
     calls = []
 
-    def boom(snapshot, decision, now, window):
+    def boom(snapshot, decision, now, window, soc):
         calls.append(now)
         raise RuntimeError("dbus exploded")
 
@@ -435,3 +435,66 @@ def test_repeated_link_loss_is_summarised_not_repeated(caplog):
         assert [r.getMessage() for r in caplog.records if r.levelname == "INFO"] == ["healthy"]
         cond.occurred("bus-off")            # re-armed: logged again at ERROR
         assert len([r for r in caplog.records if r.levelname == "ERROR"]) == 3
+
+
+# --- SOC directive ------------------------------------------------
+
+class RecordingSoc:
+    """Stands in for SocController: records its arguments, returns a fixed directive."""
+
+    def __init__(self, directive):
+        self.directive = directive
+        self.calls = []
+
+    def evaluate(self, now, window, inputs, settings, cap):
+        self.calls.append((window, inputs, settings, cap))
+        return self.directive
+
+
+def soc_rig(directive):
+    from flatpack2.soc import SocInputs, SocSettings
+    r = WindowRig(wall=NOON)
+    r.soc = RecordingSoc(directive)
+    r.settings = SocSettings(scheduled_mode=1)
+    r.driver.soc = r.soc
+    r.driver.soc_inputs = lambda: SocInputs(soc=50.0, battery_current_a=1.0)
+    r.driver.soc_settings = lambda: r.settings
+    return r
+
+
+def test_feature_off_publishes_no_directive():
+    r = WindowRig(wall=IN_WINDOW)
+    r.run(5.0)
+    assert r.driver.soc_directive is None
+    assert all(p[4] is None for p in r.published)
+
+
+def test_soc_directive_flows_to_decision_and_publisher():
+    from flatpack2.soc import SocDirective
+    d = SocDirective("charge", 2, "below_target")
+    r = soc_rig(d)                                 # window closed (NOON)
+    r.run(15.0)
+    assert r.driver.soc_directive is d
+    assert r.driver.decision.source == "dvcc" and not r.units[0].parked
+    assert r.published[-1][4] is d
+    window, inputs, settings, cap = r.soc.calls[-1]
+    assert window is r.driver.window_state and settings is r.settings
+    assert cap == 30.0                             # the DVCC current the rig writes
+
+
+def test_soc_park_directive_parks_an_open_window():
+    from flatpack2.soc import SocDirective
+    r = soc_rig(SocDirective("park", 1, "target_reached"))
+    r.wall = IN_WINDOW
+    r.run(15.0)
+    assert r.driver.decision.source == "target_reached" and r.driver.decision.park
+
+
+def test_eltek_current_is_filled_from_the_shelf():
+    from flatpack2.soc import SocDirective
+    r = soc_rig(SocDirective("charge", 2, "below_target"))
+    r.run(20.0)
+    inputs = r.soc.calls[-1][1]
+    assert inputs.soc == 50.0 and inputs.battery_current_a == 1.0   # the rest passes through
+    assert inputs.eltek_current_a == pytest.approx(r.snap.total_current_a)
+    assert inputs.eltek_current_a > 1.0
