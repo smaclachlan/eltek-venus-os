@@ -88,8 +88,8 @@ MAX_ABS_BATTERY_CURRENT_A = 1000.0
 TARGET_NET_A = 0.0
 FILTER_TAU_S = 10.0            # low-pass time constant of the net current
 UPDATE_PERIOD_S = 2.0          # the command is corrected this often
-GAIN_PER_S = 0.05              # integral gain: cmd += -gain * filtered_net * dt
-SLEW_A_PER_S = 1.0             # symmetric rate limit of the command
+GAIN_PER_S = 0.1              # integral gain: cmd += -gain * filtered_net * dt
+SLEW_A_PER_S = 2.0             # symmetric rate limit of the command
 IDLE_CMD_A = 0.5               # idle once cmd <= this and filtered net >= 0 ...
 RELEASE_NET_A = -1.0           # ... until filtered net < this (battery discharging)
 HOLD_S = 30.0                  # ... for this long, both ways
