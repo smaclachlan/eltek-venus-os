@@ -198,6 +198,40 @@ tools/flatpack2-cli.py --interface <canX> setpoint --voltage 50 --current 20 --s
 - [ ] **Reboot the GX**: the shelf drops to the fail-safe, then returns to control.
 - [ ] **Remove one rectifier**: the others carry on; `/Units/Count` drops.
 
+## 10. SOC control (optional, not yet tested on hardware)
+
+Do this after sections 7 to 9, with the low current limit still in place. ESS
+sets the target SOC (the schedule slot's SOC) and the minimum SOC; this feature
+only follows them. Read-only paths via `dbus-spy` on the `alternator.eltek_<if>` service.
+
+- [ ] **Enable:** `[soc] enabled = true` in `config.ini`, restart the service. `/Soc/*`
+  exists; `/Soc/Actual` matches the GX SOC, `/Soc/Minimum` the ESS minimum SOC;
+  the GUI shows the *SOC control* section (the Flatpack2 page). Back to `false`:
+  the paths and section disappear and behaviour is as before.
+- [ ] **Currents:** with no PV and the Quattro idle, `/Soc/NetCurrent` = battery
+  current. Switch on an AC load so the Quattro inverts: `/Dc/Vebus/Current` goes
+  negative and `/Soc/NetCurrent` stays near 0. If not, the sign convention is wrong:
+  stop and report it.
+- [ ] **Scheduled window, target < 100:** set a slot now with SOC a few % above
+  the battery's. `/Soc/State` = 2 (`below_target`) and the shelf charges. At the
+  target, with *Stop*: State 1, `target_reached`, shelf parked. Discharge by
+  `ScheduledHysteresis` and it resumes. Set the slot SOC to 100: State 6, charges to the window end.
+- [ ] **Maintain with a DC load:** set *At target SOC* to *Maintain*, reach the
+  target in a window, connect a real DC load. `/Soc/State` = 3, `maintain_dc_loads`;
+  `/Soc/CommandedCurrent` rises slowly (at most 2 A/s) until `/Soc/NetCurrent` is
+  near 0 and the battery current stays near 0. Remove the load: after about 30 s
+  at ~0 A, `maintain_idle` and the shelf parks. No hunting: watch for minutes.
+- [ ] **Quattro inverting must not be followed:** during maintain, switch on an AC
+  load. The shelf current must not rise with it.
+- [ ] **Minimum-SOC recovery:** with the window closed, raise the ESS minimum SOC
+  above the battery SOC by more than `MinSocHysteresis`. State 4 and the shelf
+  charges to the minimum, then State 1 (*Stop*) or 5 (*Maintain*, until
+  `MinSocExitMargin` above it).
+- [ ] **Fail-safe:** stop the battery service (or the system SOC goes invalid):
+  `/Soc/State` = 8, `soc_invalid` or `current_invalid`, and the shelf behaves
+  as without the feature (window and DVCC only). Restart it and State recovers.
+- [ ] **Overrides:** Force on gives State 7, Force off or Mode off gives State 1.
+
 ## Hardware verification items
 
 Fill this in during commissioning and send results back so the docs can be
@@ -222,3 +256,5 @@ corrected.
 | 15 | Discovery and login of a real unit | `flatpack2-cli.py scan`, driver log | Verified: one unit found and logged in. | 2026-12-18 |
 | 16 | Venus Python lacks the `statistics` module | start the driver on Python 3.12.16 | Verified and fixed. | 2026-12-18 |
 | 17 | A parked unit reports "Low Output Voltage" | park a unit; read its alarm bits | Verified; it no longer raises a GX alarm. | 2026-12-18 |
+| 18 | SOC control: `/Dc/Vebus/Current` (+ = Quattro charging) and `/Dc/Battery/Current` signs; `/Soc/NetCurrent` ~0 with only the inverter loading the bus | section 10 | | |
+| 19 | SOC maintain tuning (10 s filter, gain 0.1, 2 A/s) on real DC loads: no hunting, acceptable overshoot, idle and release | section 10, watch `/Soc/CommandedCurrent` | | |

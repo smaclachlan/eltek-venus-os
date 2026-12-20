@@ -43,6 +43,12 @@ they run. At any other time, and whenever something is uncertain, they are parke
 - Charges inside the ESS scheduled-charge slots; parks outside them.
 - A force-on / force-off override (`/Control/Override`) with an optional timeout,
   writable from MQTT or the GUI.
+- Optional SOC-aware control (`[soc] enabled`, off by default; **new, tested in simulation
+  only**): stop at the open charge slot's target SOC, or *maintain* it by supplying the DC
+  loads (DC-bus net current regulated to zero, slowly), and recover to ESS's minimum SOC.
+  Target and minimum SOC stay in the ESS menus; the stop/maintain choices are GX
+  settings on the Flatpack2 page. Invalid SOC falls back to the plain window. See
+  [ARCHITECTURE.md](docs/ARCHITECTURE.md#2-control-rules).
 - Optional `park_on_zero_current`: park when the requested current is about 0.
   Off by default, because some BMSs (Pylontech, for example) request 0 A when full
   and repeatedly while balancing, which would make the shelf park and resume over and over.
@@ -118,6 +124,7 @@ max_voltage_v = 53.2          ; your battery's max charge voltage
 | `[limits] park_on_zero_current` | no | `false` | Park when the requested current is about 0. |
 | `[failsafe] voltage` | no | `off` | Voltage the rectifiers revert to when the driver stops: `off` (43.7 V, about 0 A) or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | no | `true` | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
+| `[soc] enabled` | no | `false` | SOC-aware control (not yet tested on hardware). Off: behaviour is unchanged. |
 
 Re-run `install.sh`: it removes the hold and starts the service.
 Set the onboard VE.Can port's profile to *Disabled* first. Verify in `dbus-spy` by
@@ -141,6 +148,7 @@ Service name: `com.victronenergy.alternator.eltek_<ifname>`.
 | `/Control/TargetVoltage`, `/Control/TargetCurrent` | What the driver is commanding. |
 | `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power` | Shelf output. |
 | `/State` | 252 while charging, 2 on `dvcc_lost`, 0 otherwise. |
+| `/Soc/State`, `/Soc/Reason`, `/Soc/Actual`, `/Soc/Target`, `/Soc/Minimum`, `/Soc/NetCurrent`, `/Soc/CommandedCurrent` | SOC control, only with `[soc] enabled`. Settings under `/Settings/Soc/`. |
 | `/Control/EepromWrites`, `/Control/EepromBlocked` | EEPROM write count; 1 if writes are blocked (lifetime cap or unhealthy store). |
 | `/Units/<n>/...` | Per-rectifier telemetry (first four units). |
 

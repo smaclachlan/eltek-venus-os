@@ -266,7 +266,7 @@ def test_shipped_gxa_version():
     import json
     import zipfile
     with zipfile.ZipFile(os.path.join(SRC, "EltekVenus.gxa")) as z:
-        assert json.loads(z.read("gxapp.json"))["Version"] == "0.4.0"
+        assert json.loads(z.read("gxapp.json"))["Version"] == "0.5.0"
 
 
 QML_DIRS = ["qml", "qml-1.3"]
@@ -296,8 +296,8 @@ def test_qml_gates_on_process_name(qml):
 def test_qml_labels_match_the_driver_strings(qml):
     import re
 
-    from flatpack2 import control, window
+    from flatpack2 import control, soc, window
     over = open(os.path.join(SRC, qml, "PageFlatpack2Overview.qml")).read()
-    names = {v for mod in (control, window) for k, v in vars(mod).items()
+    names = {v for mod in (control, soc, window) for k, v in vars(mod).items()
              if k.startswith(("SOURCE_", "REASON_"))}
     assert set(re.findall(r'case "(\w+)":', over)) == names

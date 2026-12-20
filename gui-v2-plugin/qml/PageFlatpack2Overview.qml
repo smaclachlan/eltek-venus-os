@@ -27,6 +27,11 @@ PluginDevicePage {
 	readonly property PluginDataItem failsafeVoltage: PluginDataItem { uid: root.serviceUid + "/Control/FailsafeVoltage" }
 	readonly property PluginDataItem eepromBlocked: PluginDataItem { uid: root.serviceUid + "/Control/EepromBlocked" }
 	readonly property PluginDataItem storeHealthy: PluginDataItem { uid: root.serviceUid + "/Control/StoreHealthy" }
+	readonly property PluginDataItem socState: PluginDataItem { uid: root.serviceUid + "/Soc/State" }
+	readonly property PluginDataItem socReason: PluginDataItem { uid: root.serviceUid + "/Soc/Reason" }
+
+	// /Soc/State is invalid unless the driver runs with [soc] enabled = true.
+	readonly property bool socEnabled: root.ours && root.socState.valid
 
 	function reasonText(reason) {
 		switch (reason) {
@@ -39,6 +44,15 @@ PluginDevicePage {
 		case "schedule_unavailable": return "ESS schedule unreadable (parked)"
 		case "zero_current": return "Zero current requested (parked)"
 		case "clock_invalid": return "System clock not set"
+		case "below_target": return "Below target SOC"
+		case "target_reached": return "Target SOC reached"
+		case "full_charge": return "Target 100%: charging for the whole window"
+		case "min_soc_recovery": return "Recovering to minimum SOC"
+		case "min_soc_restored": return "Minimum SOC restored"
+		case "maintain_dc_loads": return "Supplying DC loads"
+		case "maintain_idle": return "No DC load to supply"
+		case "soc_invalid": return "SOC unavailable (window and DVCC only)"
+		case "current_invalid": return "Battery current unavailable (window and DVCC only)"
 		default: return reason ? String(reason) : "--"
 		}
 	}
@@ -70,6 +84,20 @@ PluginDevicePage {
 			return "OK"
 		}
 		return storeHealthy.valid && storeHealthy.value === 0 ? "STORE UNHEALTHY" : "LIMIT REACHED"
+	}
+
+	function socStateText(state) {
+		switch (state) {
+		case 1: return "Parked"
+		case 2: return "Scheduled charging"
+		case 3: return "Maintaining target SOC"
+		case 4: return "Minimum SOC recovery"
+		case 5: return "Maintaining minimum SOC"
+		case 6: return "Full charge"
+		case 7: return "Manual override"
+		case 8: return "Fail safe"
+		default: return "--"
+		}
 	}
 
 	function timeText(unixSeconds) {
@@ -149,6 +177,120 @@ PluginDevicePage {
 			unit: PluginUnit.Watt
 			decimals: 0
 			dataItem.uid: root.serviceUid + "/Dc/0/Power"
+		}
+
+		PluginSettingsListHeader {
+			preferredVisible: root.socEnabled
+			text: "SOC control"
+		}
+
+		PluginListText {
+			preferredVisible: root.socEnabled
+			text: "State"
+			secondaryText: root.socStateText(root.socState.valid ? root.socState.value : 0)
+		}
+
+		PluginListText {
+			preferredVisible: root.socEnabled
+			text: "Reason"
+			secondaryText: root.reasonText(root.socReason.valid ? root.socReason.value : "")
+		}
+
+		PluginListQuantity {
+			preferredVisible: root.socEnabled
+			text: "SOC"
+			unit: PluginUnit.Percentage
+			decimals: 0
+			dataItem.uid: root.serviceUid + "/Soc/Actual"
+		}
+
+		PluginListQuantity {
+			preferredVisible: root.socEnabled
+			text: "Target SOC"
+			unit: PluginUnit.Percentage
+			decimals: 0
+			dataItem.uid: root.serviceUid + "/Soc/Target"
+		}
+
+		PluginListQuantity {
+			preferredVisible: root.socEnabled
+			text: "Minimum SOC"
+			unit: PluginUnit.Percentage
+			decimals: 0
+			dataItem.uid: root.serviceUid + "/Soc/Minimum"
+		}
+
+		PluginListQuantity {
+			preferredVisible: root.socEnabled
+			text: "DC bus net current"
+			unit: PluginUnit.Amp
+			decimals: 1
+			dataItem.uid: root.serviceUid + "/Soc/NetCurrent"
+		}
+
+		PluginListQuantity {
+			preferredVisible: root.socEnabled
+			text: "Commanded current"
+			unit: PluginUnit.Amp
+			decimals: 1
+			dataItem.uid: root.serviceUid + "/Soc/CommandedCurrent"
+		}
+
+		PluginPrimaryListLabel {
+			preferredVisible: root.socEnabled
+			text: "The target SOC (the open charge slot) and the minimum SOC are set in the ESS menus. Maintain supplies the DC loads at that SOC instead of stopping."
+		}
+
+		PluginListRadioButtonGroup {
+			preferredVisible: root.socEnabled
+			text: "At target SOC"
+			dataItem.uid: root.serviceUid + "/Settings/Soc/ScheduledMode"
+			writeAccessLevel: PluginAccessLevel.Installer
+			optionModel: [
+				{ display: "Stop", value: 0 },
+				{ display: "Maintain", value: 1 }
+			]
+		}
+
+		PluginListRadioButtonGroup {
+			preferredVisible: root.socEnabled
+			text: "At minimum SOC"
+			dataItem.uid: root.serviceUid + "/Settings/Soc/MinSocMode"
+			writeAccessLevel: PluginAccessLevel.Installer
+			optionModel: [
+				{ display: "Stop", value: 0 },
+				{ display: "Maintain", value: 1 }
+			]
+		}
+
+		PluginListSpinBox {
+			preferredVisible: root.socEnabled
+			text: "Resume below target by"
+			suffix: " %"
+			from: 1
+			to: 20
+			dataItem.uid: root.serviceUid + "/Settings/Soc/ScheduledHysteresis"
+			writeAccessLevel: PluginAccessLevel.Installer
+		}
+
+		PluginListSpinBox {
+			preferredVisible: root.socEnabled
+			text: "Recover below minimum by"
+			suffix: " %"
+			from: 1
+			to: 20
+			dataItem.uid: root.serviceUid + "/Settings/Soc/MinSocHysteresis"
+			writeAccessLevel: PluginAccessLevel.Installer
+		}
+
+		PluginListSpinBox {
+			preferredVisible: root.socEnabled
+			text: "End maintenance above minimum by"
+			suffix: " %"
+			from: 1
+			to: 20
+			dataItem.uid: root.serviceUid + "/Settings/Soc/MinSocExitMargin"
+			writeAccessLevel: PluginAccessLevel.Installer
 		}
 
 		PluginSettingsListHeader {

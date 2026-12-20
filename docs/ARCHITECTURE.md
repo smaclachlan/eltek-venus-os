@@ -3,7 +3,8 @@
 A Venus OS (Victron GX) driver for a shelf of Eltek Flatpack2 rectifiers over
 CAN. It publishes the shelf as a DVCC-managed `com.victronenergy.alternator`
 service, so the battery BMS's charge voltage and current limits (CVL/CCL) steer
-the rectifiers. An ESS charge schedule decides *when* they may run.
+the rectifiers. An ESS charge schedule decides *when* they may run. Optionally the battery SOC
+refines that (section 2, SOC layer).
 
 **Origin.** A Python port, for Venus OS, of the protocol work and controller
 behaviour (discovery, login, setpoint, parking) in
@@ -27,16 +28,17 @@ All under `dbus-eltek-flatpack2/` (installed to `/data/etc/dbus-eltek-flatpack2`
 | `flatpack2/shelf.py` | `ShelfManager`: unit registry, login, enumeration, polls, setpoint, park, fail-safe write. Pure; the clock is injected. |
 | `flatpack2/store.py` | `UnitStore`: serial to CAN id, serial to fail-safe voltage, lifetime write count. JSON, atomic. |
 | `flatpack2/control.py` | `ControlPolicy`: charge window + DVCC link to (voltage, current, park). Pure. |
-| `flatpack2/window.py` | `WindowController`: mode, override and ESS schedule to open/closed with a reason. Pure. |
+| `flatpack2/window.py` | `WindowController`: mode, override and ESS schedule to open/closed with a reason and the open slot's target SOC. Pure. |
+| `flatpack2/soc.py` | Optional SOC layer: `SocController` turns window, SOC and currents into a `SocDirective` (charge, maintain, park or legacy). Pure. |
 | `flatpack2/driver.py` | Wires transport, shelf, policy, window; 100 ms tick; link supervision; 1 Hz publish. No GLib. |
 | `flatpack2/dbusservice.py` | velib glue: published paths, localsettings, ESS schedule monitor. `build_paths` is pure. |
 | `flatpack2/config.py` | Loads `config.default.ini` + `config.ini`; rejects unknown keys. |
 | `flatpack2/guard.py` | Rate-limited error logging so D-Bus trouble cannot stop control. |
 | `flatpack2/simulator.py` | Simulated shelf and battery; `--simulate N` and `python -m flatpack2.simulator <ifname>`. |
 | `tools/flatpack2-cli.py` | Commissioning tool: `scan`, `info`, `sniff`, `park`, `release`, `set-default-voltage`, `read-default-voltage`. |
-| `gui-v2-plugin/` | Optional gui-v2 pages (version 0.4.0, installed with `vam`). |
+| `gui-v2-plugin/` | Optional gui-v2 pages (version 0.5.0, installed with `vam`). |
 
-Everything except the six config keys (section 5) is a constant in code: a
+Everything except the seven config keys (section 5) is a constant in code: a
 wrong timing makes a rectifier fall back or resume charging.
 
 ## 2. Control rules
@@ -55,12 +57,42 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    - outside every slot: park, `schedule_closed`; inside one: open, `schedule_open`.
 
    Times are naive local time; DST changeover days can be an hour out.
-   Monthly day codes (>= 10) count as disabled.
-4. **DVCC**, only when the window is open:
+   Day codes >= 10 are Victron's "monthly" schedules (gui-v2 writes 11): the
+   slot runs on the 1st of each month. `/Control/NextChange` looks 32 days
+   ahead. An open window also carries the slot's `Soc` as `target_soc` (the
+   first open slot in list order; default 100).
+4. **SOC layer**, only with `[soc] enabled = true` (otherwise skipped). It
+   replaces "window open" with an action and does not touch rules 1 and 2:
+   - mode off, override off: parked as above (`/Soc/State` parked);
+   - override on: DVCC charge as above (`manual_override`);
+   - SOC or battery current invalid (missing, NaN, SOC outside 0..100):
+     `fail_safe`, rule 3's window and DVCC as without the feature;
+   - schedule window open: target 100 is never reached (`full_charge`, charge
+     for the whole window). Below a lower target, charge (`scheduled_charging`).
+     "Reached" latches at SOC >= target and clears at SOC <= target - `ScheduledHysteresis`,
+     or when the window or its target changes. Reached: *Stop* parks
+     (`target_reached`); *Maintain* regulates (`max_soc_maintenance`);
+   - window closed, ESS minimum SOC valid: SOC < minimum - `MinSocHysteresis`
+     charges until SOC >= minimum (`min_soc_recovery`). Then *Stop* parks
+     (`min_soc_restored`); *Maintain* regulates (`min_soc_maintenance`) until
+     SOC >= minimum + `MinSocExitMargin`, or recovery restarts. A window
+     opening takes priority;
+   - otherwise parked for the window's reason.
+
+   **Maintain** holds the SOC by supplying real DC loads only. The regulator
+   drives the DC-bus net current `battery - vebus` (system `/Dc/Battery/Current`
+   minus `/Dc/Vebus/Current`; + = charging; no Quattro counts as 0) to 0 A.
+   The shelf backs off for PV and other chargers, and never follows the
+   inverter's AC draw. It is deliberately slow: 10 s low-pass, a correction every 2 s
+   (gain 0.1 per s), at most 2 A/s, command within `[0, DVCC limit]`, starting from the measured shelf current.
+   At about 0 A with net >= 0 for 30 s it idles (parks, `maintain_idle`) and
+   resumes when net < -1 A for 30 s. Overshoot is acceptable: the battery buffers it.
+5. **DVCC**, only when the window (or the SOC layer) is open:
    - DVCC wrote `/Link/ChargeVoltage` and `/Link/ChargeCurrent` within 90 s:
      voltage = CVL clamped to `[43.7, max_voltage_v]`; current =
      `min(CCL, /Settings/ChargeCurrentLimit)` clamped to `[0, max_current_a]`.
-     Source `dvcc`, `/State` 252.
+     Source `dvcc`, `/State` 252. In *maintain* the current is further
+     limited to the regulator's command, and the zero-current rule below is not applied.
    - Not yet seen, within 60 s of start: park, source `startup`.
    - Stale, never seen after the grace, or current without voltage: park,
      source `dvcc_lost`, `/State` 2, `/ErrorCode` 67. There is no fallback
@@ -142,6 +174,10 @@ Unknown sections or keys are errors. `interface` and `max_current_a` must be set
 | `[limits] park_on_zero_current` | false | Park when the decided current is ~0 (section 2). |
 | `[failsafe] voltage` | off | `off` or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | true | Read the EEPROM default before writing. |
+| `[soc] enabled` | false | SOC-aware control (section 2). false: no extra monitors, settings or paths; behaviour as without it. |
+
+Everything else about the SOC layer is a GX setting (section 6). The target and
+minimum SOC are never configured here: they are ESS's.
 
 `--interface` and `--simulate` supply the interface themselves. Config errors
 and an unset interface log and wait 60 s before exiting, so daemontools does not
@@ -153,12 +189,16 @@ Service `com.victronenergy.alternator.eltek_<ifname>`, ProductId `0xB091`
 (Victron "generic alternator", so the stock gui-v2 page shows Mode/State/Error).
 Device instance from `ClassAndVrmInstance` (default `alternator:40`).
 Persisted under `/Settings/Devices/eltek_flatpack2_<ifname>/`: instance,
-`CustomName`, `Mode`, `ChargeCurrentLimit`, `EnergyOut`, `OverrideTimeout`.
+`CustomName`, `Mode`, `ChargeCurrentLimit`, `EnergyOut`, `OverrideTimeout`
+and, with `[soc] enabled`, `Soc/*`.
 
 Writable: `/Mode` (1 on, 4 off), `/CustomName`, `/Settings/ChargeCurrentLimit`
 (0..`max_current_a`), `/Link/NetworkMode`, `/Link/ChargeVoltage`,
 `/Link/ChargeCurrent` (DVCC; unchanged rewrites still count as keepalives),
 `/Control/Override` (0 auto, 1 on, 2 off), `/Control/OverrideTimeout`.
+With `[soc] enabled` also `/Settings/Soc/ScheduledMode` and `/Settings/Soc/MinSocMode`
+(0 stop, 1 maintain; default 0) and `/Settings/Soc/ScheduledHysteresis` (default 5 %),
+`MinSocHysteresis` (3 %), `MinSocExitMargin` (3 %), each 1..20.
 
 Read-only:
 
@@ -176,16 +216,32 @@ Read-only:
 /Control/EepromWrites /Control/EepromBlocked
 /Control/FailsafeVoltage /Control/StoreHealthy
 /Units/Count /Units/NotShown
+/Soc/State /Soc/Reason /Soc/Actual /Soc/Target /Soc/Minimum
+/Soc/NetCurrent /Soc/TargetNetCurrent /Soc/CommandedCurrent /Soc/Maintaining   (only with [soc] enabled)
 /Units/<0..3>/{Serial,Id,Online,Voltage,Current,AcVoltage,TempIntake,TempExhaust,
                State,Warnings,Alarms,AlarmText,MaxCurrent,Model,PartNumber,Parked}
 ```
 
 `/Control/Source` is `dvcc`, `startup`, `dvcc_lost`, `zero_current` or a
 window reason (`mode_off`, `override_off`, `schedule_closed`,
-`schedule_unavailable`, `no_schedule`, `clock_invalid`). `/State` is 252
+`schedule_unavailable`, `no_schedule`, `clock_invalid`) or an SOC reason (below). `/State` is 252
 (external control) while charging, 2 on `dvcc_lost`, 0 otherwise. Four unit
 slots are published; further units are still controlled and counted in
 `/Units/NotShown`.
+
+**SOC paths.** `/Soc/State`: 1 parked, 2 scheduled charging, 3 maintaining
+target SOC, 4 minimum SOC recovery, 5 maintaining minimum SOC, 6 full charge,
+7 manual override, 8 fail safe. Without `[soc]` the paths do not exist (the GUI hides its SOC section). `/Soc/Reason`: `below_target`, `target_reached`, `full_charge`,
+`min_soc_recovery`, `min_soc_restored`, `maintain_dc_loads`, `maintain_idle`,
+`soc_invalid`, `current_invalid`, or a window reason. `/Soc/Actual`, `Target`,
+`Minimum` in %; `NetCurrent`, `TargetNetCurrent` (0 while maintaining),
+`CommandedCurrent` in A; `Maintaining` 0/1. Unavailable values are invalid.
+
+**SOC inputs** are read, not duplicated: `com.victronenergy.system`
+`/Dc/Battery/Soc`, `/Dc/Battery/Current`, `/Dc/Vebus/Current` and
+`com.victronenergy.settings` `/Settings/CGwacs/BatteryLife/MinimumSocLimit`,
+plus the open slot's `Soc` from the schedule. Only the stop/maintain modes and
+hysteresis margins are new settings.
 
 ## 7. Safety invariants
 
@@ -194,6 +250,8 @@ slots are published; further units are still controlled and counted in
 2. No commanded current above `max_current_a` or `/Settings/ChargeCurrentLimit`;
    NaN, inf and negatives never reach the bus.
 3. Anything uncertain parks: unreadable schedule, bad clock, lost or missing DVCC.
+   Invalid SOC or battery current does not park by itself: the SOC layer
+   reverts to the window and DVCC behaviour (`fail_safe`), as without the feature.
 4. The rectifier OVP is `max_voltage_v + 2 V`.
 5. The driver does not start without an explicit interface and `max_current_a`,
    and will not reconfigure an interface that is UP at another bitrate.
@@ -203,6 +261,9 @@ slots are published; further units are still controlled and counted in
 8. D-Bus and ESS callback errors are logged and isolated; only control-core
    errors end the process (daemontools restarts it).
 9. Only frames defined in `protocol.py` are sent; no probing.
+10. The SOC layer only chooses between charge, maintain and park. DVCC and
+    config limits (invariants 1 and 2) stay authoritative, and maintain can only
+    lower the current. Overrides and `/Mode` off win over it.
 
 ## 8. Hardware verification (not yet done)
 
@@ -219,6 +280,11 @@ questions:
 - The real current at a 0.1 A per-unit limit.
 - The fail-safe voltage after the service stops.
 - The GUI plugin loads with `vam`.
+- SOC layer (not tested on hardware): the sign of `/Dc/Vebus/Current` (+ = Quattro
+  charging) and `/Dc/Battery/Current` on the real system, and that
+  `battery - vebus` is ~0 with only DC loads and an idle shelf.
+- Regulator tuning (10 s filter, 0.1 gain, 2 A/s) on real DC loads: hunting,
+  overshoot, and the idle and release thresholds.
 
 ## 9. Out of scope
 
