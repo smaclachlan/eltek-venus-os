@@ -88,9 +88,10 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    supply everything drawing from the DC bus: the DC loads, and the inverter too
    if it discharges. ESS normally prevents that in these states (target reached
    with the slot's AllowDischarge off; at the active minimum SOC), so in practice
-   it is the DC loads. If the battery current is invalid *Maintain* is replaced by
-   `fail_safe` (reason `current_invalid`, window and DVCC as without the
-   feature); charging and parking need only the SOC and carry on.
+   it is the DC loads. If the battery current is invalid, *Maintain* holds by SOC alone
+   (reason `current_invalid`, state unchanged): it charges within DVCC limits
+   below the hold SOC (target or minimum) and parks at it, the 1 % SOC step
+   being the band. Charging and parking need only the SOC and carry on.
    The shelf backs off for PV and other chargers. It is deliberately slow: 10 s low-pass, a correction every 2 s
    (gain 0.1 per s), at most 2 A/s, command within `[0, DVCC limit]`, starting from the measured shelf current.
    At about 0 A with net >= 0 for 30 s it idles (parks, `maintain_idle`) and

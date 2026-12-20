@@ -114,18 +114,23 @@ BAD_CURRENT = [None, float("nan"), float("-inf"), 1000.1, -2000.0, False]
 
 
 @pytest.mark.parametrize("bad", BAD_CURRENT)
-def test_p3_invalid_current_blocks_only_maintain(bad):
-    # max-SOC maintain
-    d = ev(SocController(), sched(80), inp(soc=90.0, batt=bad), MAINT)
+def test_p3_invalid_current_maintain_holds_by_soc(bad):
+    # max-SOC maintain: park at/above the target, charge below it
+    ctl = SocController()
+    d = ev(ctl, sched(80), inp(soc=80.0, batt=bad), MAINT)
     assert (d.action, d.state, d.reason) == (
-        s.ACTION_LEGACY, s.STATE_FAIL_SAFE, s.REASON_CURRENT_INVALID)
+        s.ACTION_PARK, s.STATE_MAX_SOC_MAINTENANCE, s.REASON_CURRENT_INVALID)
     assert d.net_current_a is None and not d.maintaining
-    # min-SOC maintain
+    d = ev(ctl, sched(80), inp(soc=79.0, batt=bad), MAINT, now=1.0)
+    assert (d.action, d.state) == (s.ACTION_CHARGE, s.STATE_MAX_SOC_MAINTENANCE)
+    # min-SOC maintain: same around the minimum
     ctl = SocController()
     ev(ctl, closed(), inp(soc=10.0, min_soc=20.0, batt=bad), MAINT)
-    d = ev(ctl, closed(), inp(soc=21.0, min_soc=20.0, batt=bad), MAINT, now=1.0)
+    d = ev(ctl, closed(), inp(soc=20.0, min_soc=20.0, batt=bad), MAINT, now=1.0)
     assert (d.action, d.state, d.reason) == (
-        s.ACTION_LEGACY, s.STATE_FAIL_SAFE, s.REASON_CURRENT_INVALID)
+        s.ACTION_PARK, s.STATE_MIN_SOC_MAINTENANCE, s.REASON_CURRENT_INVALID)
+    d = ev(ctl, closed(), inp(soc=19.0, min_soc=20.0, batt=bad), MAINT, now=2.0)
+    assert (d.action, d.state) == (s.ACTION_CHARGE, s.STATE_MIN_SOC_MAINTENANCE)
 
 
 @pytest.mark.parametrize("bad", BAD_CURRENT)
@@ -147,9 +152,9 @@ def test_p3_failsafe_on_closed_window_too():
     assert ev(SocController(), closed(), inp(soc=None)).state == s.STATE_FAIL_SAFE
 
 
-def test_p3_nonfinite_time_blocks_maintain_only():
+def test_p3_nonfinite_time_maintain_holds_by_soc():
     d = ev(SocController(), sched(80), inp(soc=90.0), MAINT, now=float("nan"))
-    assert d.state == s.STATE_FAIL_SAFE and d.action == s.ACTION_LEGACY
+    assert (d.action, d.reason) == (s.ACTION_PARK, s.REASON_CURRENT_INVALID)
     d = ev(SocController(), sched(80), inp(soc=50.0), MAINT, now=float("nan"))
     assert d.action == s.ACTION_CHARGE
 
