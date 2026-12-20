@@ -209,3 +209,17 @@ def test_shutdown_survives_failing_steps(entry, caplog):
 
     entry.shutdown(lambda: None, close)
     assert "closing the transport failed" in caplog.text
+
+
+def test_soc_args_wire_controller_inputs_and_settings(entry):
+    class Mon:
+        inputs = staticmethod(lambda: "inputs")
+
+    class Svc:
+        soc_settings = staticmethod(lambda: "settings")
+
+    from flatpack2.soc import SocController
+    args = entry.make_soc_args(Svc(), Mon())
+    assert set(args) == {"soc", "soc_inputs", "soc_settings"}
+    assert isinstance(args["soc"], SocController)
+    assert args["soc_inputs"]() == "inputs" and args["soc_settings"]() == "settings"
