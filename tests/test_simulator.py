@@ -435,6 +435,18 @@ def test_battery_model_standalone():
     assert bat.soc > 0.5
 
 
+def test_battery_dc_bus_with_pv_and_quattro_current():
+    bat = BatteryModel(ocv=51.0, r_int=0.01, load_a=10.0, pv_a=4.0, vebus_a=-20.0,
+                       capacity_ah=100.0, soc=0.5, min_soc=15.0)
+    bat.solve([])
+    assert abs(bat.battery_a - (4.0 - 20.0 - 10.0)) < 1e-9
+    bat.solve([(53.5, 41.7)])                        # limit-bound, 26 A short of break-even
+    assert abs(bat.battery_a - (41.7 - 26.0)) < 1e-9
+    i = bat.inputs()
+    assert abs(i.soc - 50.0) < 1e-9 and i.min_soc == 15.0
+    assert i.battery_current_a == bat.battery_a
+
+
 def test_read_default_voltage_replies_when_logged_in():
     u = SimulatedRectifier(SERIAL, eeprom_default_v=43.5)
     b = Bench(units=[u])

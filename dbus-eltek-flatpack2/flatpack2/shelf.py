@@ -372,6 +372,13 @@ class ShelfManager:
             out.append(frame)
         return out
 
+    def total_current_a(self, now: float) -> Optional[float]:
+        """Measured output current of the fresh units (as in the snapshot), cheaply."""
+        self._refresh_online(now)
+        currents = [u.current_a for u in self._units.values()
+                    if u.online and u.current_a is not None]
+        return sum(currents) if currents else None
+
     def snapshot(self, now: float) -> ShelfSnapshot:
         self._refresh_online(now)
         units = sorted(self._units.values(),

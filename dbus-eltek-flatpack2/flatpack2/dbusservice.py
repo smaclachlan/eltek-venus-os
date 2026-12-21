@@ -31,8 +31,21 @@ from .config import BITRATE, MAX_UNITS, Config
 from .control import MIN_VOLTAGE_V, ControlPolicy, Decision
 from .guard import RateLimitedLog, guarded
 from .shelf import ShelfSnapshot
+from .soc import (
+    DEFAULT_MIN_SOC_EXIT_MARGIN,
+    DEFAULT_MIN_SOC_HYSTERESIS,
+    DEFAULT_SCHEDULED_HYSTERESIS,
+    HYSTERESIS_MAX,
+    HYSTERESIS_MIN,
+    MODE_MAINTAIN,
+    MODE_STOP,
+    SocDirective,
+    SocInputs,
+    SocSettings,
+)
 from .window import (
     DAY_EVERY,
+    DEFAULT_SOC,
     OVERRIDE_AUTO,
     OVERRIDE_OFF,
     OVERRIDE_ON,
@@ -90,6 +103,34 @@ _TEXT = {
     "/History/EnergyOut": "{:.2f}kWh",
     "/Control/TargetVoltage": "{:.2f}V",
     "/Control/TargetCurrent": "{:.1f}A",
+    "/Soc/Actual": "{:.0f}%",
+    "/Soc/Target": "{:.0f}%",
+    "/Soc/Minimum": "{:.0f}%",
+    "/Soc/NetCurrent": "{:.1f}A",
+    "/Soc/TargetNetCurrent": "{:.1f}A",
+    "/Soc/CommandedCurrent": "{:.1f}A",
+}
+
+#: /Soc/State text (the numbers are soc.STATE_*).
+SOC_STATE_TEXT = {
+    1: "Parked",
+    2: "Scheduled charging",
+    3: "Maintaining target SOC",
+    4: "Minimum SOC recovery",
+    5: "Maintaining minimum SOC",
+    6: "Full charge",
+    7: "Manual override",
+    8: "Fail safe",
+}
+
+#: Persisted SOC settings (GX GUI): name -> (default, min, max). An int default
+#: means integer values only. Modes: 0 stop, 1 maintain. Hysteresis/margin in %.
+SOC_SETTINGS = {
+    "Soc/ScheduledMode": (MODE_STOP, MODE_STOP, MODE_MAINTAIN),
+    "Soc/MinSocMode": (MODE_STOP, MODE_STOP, MODE_MAINTAIN),
+    "Soc/ScheduledHysteresis": (DEFAULT_SCHEDULED_HYSTERESIS, HYSTERESIS_MIN, HYSTERESIS_MAX),
+    "Soc/MinSocHysteresis": (DEFAULT_MIN_SOC_HYSTERESIS, HYSTERESIS_MIN, HYSTERESIS_MAX),
+    "Soc/MinSocExitMargin": (DEFAULT_MIN_SOC_EXIT_MARGIN, HYSTERESIS_MIN, HYSTERESIS_MAX),
 }
 
 
@@ -129,12 +170,31 @@ def _unix(dt: Optional[datetime]) -> Optional[int]:
     return None if dt is None else int(dt.timestamp())
 
 
+def soc_paths(d: Optional[SocDirective]) -> Dict[str, Any]:
+    """The read-only /Soc/* paths for a directive (``None`` = invalid on D-Bus)."""
+    paths = {"/Soc/State": None, "/Soc/Reason": None, "/Soc/Actual": None,
+             "/Soc/Target": None, "/Soc/Minimum": None, "/Soc/NetCurrent": None,
+             "/Soc/TargetNetCurrent": None, "/Soc/CommandedCurrent": None,
+             "/Soc/Maintaining": None}  # type: Dict[str, Any]
+    if d is not None:
+        paths.update({
+            "/Soc/State": d.state, "/Soc/Reason": d.reason,
+            "/Soc/Actual": _r(d.soc, 1), "/Soc/Target": _r(d.target_soc, 1),
+            "/Soc/Minimum": _r(d.min_soc, 1), "/Soc/NetCurrent": _r(d.net_current_a, 1),
+            "/Soc/TargetNetCurrent": _r(d.target_net_current_a, 1),
+            "/Soc/CommandedCurrent": _r(d.current_a, 1),
+            "/Soc/Maintaining": int(d.maintaining)})
+    return paths
+
+
 def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
-                max_units: int, window: WindowState, dvcc: bool) -> Dict[str, Any]:
+                max_units: int, window: WindowState, dvcc: bool,
+                soc: Optional[SocDirective] = None) -> Dict[str, Any]:
     """Every non-writable path -> value. ``None`` means invalid on D-Bus.
 
     ``dvcc`` says whether DVCC wrote within link_timeout_s, independent of the
-    window (``ControlPolicy.link_active``).
+    window (``ControlPolicy.link_active``). The /Soc/* paths exist only when
+    ``cfg.soc_enabled``; ``soc`` is the directive behind them.
     """
     units = list(snapshot.units)
     first = units[0] if units else None
@@ -204,6 +264,8 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
         p[base + "Model"] = u.model
         p[base + "PartNumber"] = u.part_number
         p[base + "Parked"] = int(u.parked)
+    if cfg.soc_enabled:
+        p.update(soc_paths(soc))
     return p
 
 
@@ -218,7 +280,7 @@ _SCHEDULE_BASE = "/Settings/CGwacs/BatteryLife/Schedule/Charge"
 
 def schedule_paths() -> List[str]:
     return [f"{_SCHEDULE_BASE}/{n}/{f}" for n in range(ESS_SLOTS)
-            for f in ("Day", "Start", "Duration")]
+            for f in ("Day", "Start", "Duration", "Soc", "AllowDischarge")]
 
 
 def _int_or_none(v: Any) -> Optional[int]:
@@ -232,7 +294,8 @@ def slots_from_values(values: Dict[str, Any]) -> Optional[List[ScheduleSlot]]:
 
     ``None`` means the schedule is *unavailable*: any Day/Start/Duration of any
     of the five slots is missing or not a number (localsettings absent or
-    restarting). The caller must park, not treat it as "no schedule". A negative
+    restarting). The caller must park, not treat it as "no schedule". Soc and
+    AllowDischarge are optional (default 100 / 0). A negative
     Day is Victron's "disabled" and drops the slot. ``Start`` is kept raw; the
     window takes it modulo 24 h, as Victron's schedule.py does.
     """
@@ -244,7 +307,11 @@ def slots_from_values(values: Dict[str, Any]) -> Optional[List[ScheduleSlot]]:
             return None
         if day < 0:
             continue
-        slots.append(ScheduleSlot(day, start, dur))
+        # Soc/AllowDischarge may be absent (older Venus OS): default, never unavailable.
+        soc = _int_or_none(values.get(f"{_SCHEDULE_BASE}/{n}/Soc"))
+        allow = _int_or_none(values.get(f"{_SCHEDULE_BASE}/{n}/AllowDischarge"))
+        slots.append(ScheduleSlot(day, start, dur, DEFAULT_SOC if soc is None else soc,
+                                  0 if allow is None else allow))
     return slots
 
 
@@ -317,10 +384,57 @@ class EssScheduleMonitor:
         self._first = False
 
 
+SYSTEM_SERVICE = "com.victronenergy.system"
+_MIN_SOC_PATH = "/Settings/CGwacs/BatteryLife/MinimumSocLimit"
+_SOC_PATHS = {"soc": "/Dc/Battery/Soc", "battery": "/Dc/Battery/Current",
+              "active_limit": "/Control/ActiveSocLimit", "ess_state": "/Control/EssState"}
+#: systemcalc /Control/EssState value for "Keep batteries charged".
+ESS_STATE_KEEP_CHARGED = 9
+
+
+def _number_or_none(v: Any) -> Optional[float]:
+    return float(v) if _finite_number(v) else None
+
+
+class SocInputMonitor:
+    """Reads the SOC inputs from Venus (system SOC, currents, ESS state and
+    minimum SOC) through velib's DbusMonitor. ``inputs()`` is polled by the
+    driver; anything missing or unreadable is ``None`` (invalid).
+    ``monitor`` is injectable for tests (anything with ``get_value``)."""
+
+    def __init__(self, monitor: Any = None) -> None:
+        if monitor is None:
+            from dbusmonitor import DbusMonitor  # lazy: needs dbus
+
+            dummy = {"code": None, "whenToLog": "configChange", "accessLevel": None}
+            tree = {SYSTEM_SERVICE: {p: dummy for p in _SOC_PATHS.values()},
+                    SETTINGS_SERVICE: {_MIN_SOC_PATH: dummy}}
+            monitor = DbusMonitor(tree)
+        self._monitor = monitor
+
+    def _raw(self, service: str, path: str) -> Any:
+        try:
+            return self._monitor.get_value(service, path)
+        except Exception:
+            _errors.error("soc_input", "reading the SOC inputs failed")
+            return None
+
+    def inputs(self) -> SocInputs:
+        g = {k: self._raw(SYSTEM_SERVICE, p) for k, p in _SOC_PATHS.items()}
+        # BatteryLife's active limit when ESS publishes one, else the setting.
+        min_soc = _number_or_none(g["active_limit"])
+        if min_soc is None:
+            min_soc = _number_or_none(self._raw(SETTINGS_SERVICE, _MIN_SOC_PATH))
+        return SocInputs(soc=_number_or_none(g["soc"]),
+                         battery_current_a=_number_or_none(g["battery"]),
+                         min_soc=min_soc,
+                         keep_charged=g["ess_state"] == ESS_STATE_KEEP_CHARGED)
+
+
 def settings_table(cfg: Config) -> Dict[str, list]:
     """The persisted settings, name -> [path, default, min, max]. The path is
     only the name here: SettingsDevice gets it prefixed, MemorySettings ignores it."""
-    return {
+    table = {
         "ClassAndVrmInstance": ["", DEFAULT_CLASS_AND_INSTANCE, 0, 0],
         "CustomName": ["", "", 0, 0],
         "Mode": ["", 1, 0, 0],
@@ -328,6 +442,9 @@ def settings_table(cfg: Config) -> Dict[str, list]:
         "EnergyOut": ["", 0.0, 0, 0],
         "OverrideTimeout": ["", 0, 0, 0],
     }
+    if cfg.soc_enabled:
+        table.update({name: ["", *spec] for name, spec in SOC_SETTINGS.items()})
+    return table
 
 
 class MemorySettings:
@@ -398,6 +515,10 @@ class FlatpackDbusService:
           onchangecallback=self._on_custom_name)
         w("/Settings/ChargeCurrentLimit", float(self.settings["ChargeCurrentLimit"]),
           writeable=True, onchangecallback=self._on_current_limit)
+        if cfg.soc_enabled:
+            for name in SOC_SETTINGS:
+                w("/Settings/" + name, self.settings[name], writeable=True,
+                  onchangecallback=self._on_soc_setting)
         w("/Link/NetworkMode", 0, writeable=True, onchangecallback=self._on_network_mode)
         w("/Link/ChargeVoltage", None, writeable=True, itemtype=AlwaysNotifyItem,
           onchangecallback=self._on_link_voltage)
@@ -438,6 +559,7 @@ class FlatpackDbusService:
         """A setting changed in localsettings (e.g. by the GUI): mirror it."""
         mirror = {"CustomName": "/CustomName", "Mode": "/Mode",
                   "ChargeCurrentLimit": "/Settings/ChargeCurrentLimit"}
+        mirror.update({name: "/Settings/" + name for name in SOC_SETTINGS})
         if setting in mirror and mirror[setting] in self._service:
             self._service[mirror[setting]] = new
         elif setting == "ClassAndVrmInstance":
@@ -464,6 +586,19 @@ class FlatpackDbusService:
         if not _finite_number(value) or not 0 <= value <= self.cfg.limits.max_current_a:
             return False
         self.settings["ChargeCurrentLimit"] = float(value)
+        return True
+
+    @guarded(_errors, "SOC setting write", False)
+    def _on_soc_setting(self, path: str, value: Any) -> bool:
+        name = path[len("/Settings/"):]
+        default, lo, hi = SOC_SETTINGS[name]
+        if isinstance(default, int):
+            ok = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            ok = _finite_number(value)
+        if not ok or not lo <= value <= hi:
+            return False
+        self.settings[name] = value
         return True
 
     @guarded(_errors, "NetworkMode write", False)
@@ -516,6 +651,14 @@ class FlatpackDbusService:
         v = self._service["/Settings/ChargeCurrentLimit"]
         return float(v) if _finite_number(v) else self.cfg.limits.max_current_a
 
+    def soc_settings(self) -> SocSettings:
+        """The GUI's SOC settings (the controller clamps bad values)."""
+        g = self._service
+        return SocSettings(
+            g["/Settings/Soc/ScheduledMode"], g["/Settings/Soc/MinSocMode"],
+            g["/Settings/Soc/ScheduledHysteresis"], g["/Settings/Soc/MinSocHysteresis"],
+            g["/Settings/Soc/MinSocExitMargin"])
+
     def apply(self, paths: Dict[str, Any]) -> int:
         """Set only the values that changed. Returns the number changed."""
         n = 0
@@ -526,9 +669,9 @@ class FlatpackDbusService:
         return n
 
     def publish(self, snapshot: ShelfSnapshot, decision: Decision, now: float,
-                window: WindowState) -> None:
+                window: WindowState, soc_directive: Optional[SocDirective] = None) -> None:
         paths = build_paths(snapshot, decision, self.cfg, self.max_units, window,
-                            self.policy.link_active(now))
+                            self.policy.link_active(now), soc_directive)
         # An override that lapsed in the window reads back as auto.
         paths["/Control/Override"] = window.override_mode
         self._integrate_energy(snapshot.total_power_w, now)
@@ -549,6 +692,8 @@ class FlatpackDbusService:
 
     @staticmethod
     def _text_for(path: str) -> Optional[Callable[[str, Any], str]]:
+        if path == "/Soc/State":
+            return lambda p, v: SOC_STATE_TEXT.get(v, "---")
         fmt = _TEXT.get(path)
         if fmt is None:
             return None
@@ -556,6 +701,7 @@ class FlatpackDbusService:
 
 
 __all__: List[str] = ["EssScheduleMonitor", "FlatpackDbusService", "MemorySettings",
-                      "build_paths", "empty_snapshot", "expiry_to_datetime", "override_expiry",
+                      "SocInputMonitor", "build_paths", "empty_snapshot", "expiry_to_datetime",
+                      "override_expiry",
                       "parse_instance", "parse_sim_schedule", "sanitize_ifname", "settings_table",
-                      "slots_from_values"]
+                      "slots_from_values", "soc_paths"]

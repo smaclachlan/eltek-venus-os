@@ -11,7 +11,12 @@ from flatpack2.control import Decision
 from flatpack2.dbusservice import (
     NETWORK_SLAVE,
     NETWORK_STANDALONE,
+    SOC_SETTINGS,
+    SOC_STATE_TEXT,
     EssScheduleMonitor,
+    FlatpackDbusService,
+    MemorySettings,
+    SocInputMonitor,
     build_paths,
     empty_snapshot,
     expiry_to_datetime,
@@ -19,9 +24,13 @@ from flatpack2.dbusservice import (
     parse_instance,
     parse_sim_schedule,
     sanitize_ifname,
+    schedule_paths,
+    settings_table,
     slots_from_values,
+    soc_paths,
 )
 from flatpack2.shelf import ShelfSnapshot, UnitView
+from flatpack2.soc import SocDirective, SocSettings
 from flatpack2.window import ScheduleSlot, WindowState
 
 W = WindowState(True, "schedule_open")
@@ -210,12 +219,24 @@ def test_slots_from_values():
          f"{PFX}/2/Day": 8, f"{PFX}/2/Start": 82800.0, f"{PFX}/2/Duration": 7200,  # float
          f"{PFX}/3/Day": 11, f"{PFX}/3/Start": 0, f"{PFX}/3/Duration": 60,         # monthly
          f"{PFX}/4/Day": -1, f"{PFX}/4/Start": 0, f"{PFX}/4/Duration": 0}
-    # Day 11 is kept (the window warns and disables it); -ve days are dropped.
+    # Day 11 (monthly) is kept; -ve days are dropped. Soc/AllowDischarge default.
     assert slots_from_values(v) == [ScheduleSlot(7, 3600, 21600), ScheduleSlot(8, 82800, 7200),
                                     ScheduleSlot(11, 0, 60)]
     assert slots_from_values({}) is None                 # nothing readable: unavailable
     assert slots_from_values({f"{PFX}/0/Day": True, f"{PFX}/0/Start": 0,
                               f"{PFX}/0/Duration": 1}) is None
+
+
+def test_slots_from_values_soc_and_allow_discharge():
+    v = {f"{PFX}/{n}/{f}": x for n in range(5)
+         for f, x in (("Day", -7), ("Start", 0), ("Duration", 60))}
+    v.update({f"{PFX}/0/Day": 7, f"{PFX}/0/Soc": 80, f"{PFX}/0/AllowDischarge": 1,
+              f"{PFX}/1/Day": 7, f"{PFX}/1/Soc": 55.0,            # float, no AllowDischarge
+              f"{PFX}/2/Day": 7, f"{PFX}/2/Soc": "x", f"{PFX}/2/AllowDischarge": None,
+              f"{PFX}/3/Day": 7})                                  # both absent
+    assert slots_from_values(v) == [ScheduleSlot(7, 0, 60, 80, 1), ScheduleSlot(7, 0, 60, 55, 0),
+                                    ScheduleSlot(7, 0, 60, 100, 0), ScheduleSlot(7, 0, 60, 100, 0)]
+    assert f"{PFX}/0/Soc" in schedule_paths() and f"{PFX}/4/AllowDischarge" in schedule_paths()
 
 
 def test_parse_sim_schedule():
@@ -306,6 +327,142 @@ def test_helpers():
     assert sanitize_ifname("driver:gs_usb") == "driver_gs_usb"
     assert sanitize_ifname("can1") == "can1"
     assert parse_instance("alternator:42") == 42 and parse_instance("junk") == 40
+
+
+# --- SOC-aware control -------------------------------------------------------
+
+SOC_CFG = replace(CFG, soc_enabled=True)
+SOC_PATHS = ("State", "Reason", "Actual", "Target", "Minimum", "NetCurrent",
+             "TargetNetCurrent", "CommandedCurrent", "Maintaining")
+
+
+def test_soc_paths_absent_when_disabled():
+    p = build_paths(snap([uv(1)]), DVCC, CFG, 4, W, True, SocDirective("park", 1, "x"))
+    assert not [k for k in p if k.startswith("/Soc/")]
+
+
+def test_soc_paths_when_enabled_without_and_with_directive():
+    args = (snap([uv(1)]), DVCC, SOC_CFG, 4, W, True)
+    empty = build_paths(*args)
+    assert sorted(k for k in empty if k.startswith("/Soc/")) == sorted(f"/Soc/{n}" for n in SOC_PATHS)
+    assert all(empty[f"/Soc/{n}"] is None for n in SOC_PATHS)
+    d = SocDirective("maintain", 3, "maintain_dc_loads", 4.26, 80.0, 20.0, 80.4, 0.123, 0.0, True)
+    p = build_paths(*args, d)
+    assert p["/Soc/State"] == 3 and p["/Soc/Reason"] == "maintain_dc_loads"
+    assert (p["/Soc/Actual"], p["/Soc/Target"], p["/Soc/Minimum"]) == (80.4, 80.0, 20.0)
+    assert (p["/Soc/NetCurrent"], p["/Soc/TargetNetCurrent"]) == (0.1, 0.0)
+    assert p["/Soc/CommandedCurrent"] == 4.3 and p["/Soc/Maintaining"] == 1
+    # unknown values stay invalid, not 0
+    p = soc_paths(SocDirective("park", 1, "schedule_closed"))
+    assert p["/Soc/Target"] is None and p["/Soc/CommandedCurrent"] is None
+    assert p["/Soc/Maintaining"] == 0
+
+
+def test_soc_state_text_covers_every_state():
+    assert sorted(SOC_STATE_TEXT) == list(range(1, 9))
+    assert SOC_STATE_TEXT[2] == "Scheduled charging"
+
+
+def test_settings_table_soc_only_when_enabled():
+    assert not [k for k in settings_table(CFG) if k.startswith("Soc/")]
+    t = settings_table(SOC_CFG)
+    assert t["Soc/ScheduledMode"] == ["", 0, 0, 1] and t["Soc/MinSocMode"] == ["", 0, 0, 1]
+    assert t["Soc/ScheduledHysteresis"] == ["", 5.0, 1.0, 20.0]
+    assert t["Soc/MinSocHysteresis"] == ["", 3.0, 1.0, 20.0]
+    assert t["Soc/MinSocExitMargin"] == ["", 3.0, 1.0, 20.0]
+    assert set(SOC_SETTINGS) == {k for k in t if k.startswith("Soc/")}
+
+
+def _bare_service(values):
+    """A FlatpackDbusService without velib: only the SOC setting plumbing."""
+    svc = object.__new__(FlatpackDbusService)
+    svc._service = {"/Settings/" + k: v for k, v in values.items()}
+    svc.settings = MemorySettings(settings_table(SOC_CFG))
+    return svc
+
+
+def test_soc_settings_provider_maps_values():
+    # The provider passes raw values through; SocController sanitises them.
+    defaults = {k: v[0] for k, v in SOC_SETTINGS.items()}
+    assert _bare_service(defaults).soc_settings() == SocSettings()
+    got = _bare_service(dict(defaults, **{"Soc/ScheduledMode": 1, "Soc/MinSocMode": 1,
+                                          "Soc/ScheduledHysteresis": 8, "Soc/MinSocHysteresis": 2.5,
+                                          "Soc/MinSocExitMargin": 4})).soc_settings()
+    assert got == SocSettings(1, 1, 8.0, 2.5, 4.0)
+    bad = _bare_service({k: None for k in SOC_SETTINGS}).soc_settings()   # invalid on D-Bus
+    assert bad.sanitised() == SocSettings()
+
+
+@pytest.mark.parametrize("name, value, ok", [
+    ("Soc/ScheduledMode", 1, True), ("Soc/ScheduledMode", 2, False),
+    ("Soc/ScheduledMode", 0.5, False), ("Soc/MinSocMode", True, False),
+    ("Soc/ScheduledHysteresis", 1, True), ("Soc/ScheduledHysteresis", 20.0, True),
+    ("Soc/MinSocHysteresis", 0.5, False), ("Soc/MinSocHysteresis", 21, False),
+    ("Soc/MinSocExitMargin", float("nan"), False), ("Soc/MinSocExitMargin", "3", False),
+])
+def test_soc_setting_write_validation(name, value, ok):
+    svc = _bare_service({})
+    assert svc._on_soc_setting("/Settings/" + name, value) is ok
+    assert (svc.settings[name] == value) is ok or svc.settings[name] == SOC_SETTINGS[name][0]
+
+
+class SocFakeMonitor:
+    def __init__(self, values=None):
+        self.values = dict(values or {})
+
+    def get_value(self, service, path, default=None):
+        return self.values.get((service, path), default)
+
+
+SYS = "com.victronenergy.system"
+MIN = ("com.victronenergy.settings", "/Settings/CGwacs/BatteryLife/MinimumSocLimit")
+
+
+ACTIVE = (SYS, "/Control/ActiveSocLimit")
+ESS = (SYS, "/Control/EssState")
+
+
+def test_soc_input_monitor_maps_values_and_missing_to_none():
+    fm = SocFakeMonitor()
+    mon = SocInputMonitor(fm)
+    i = mon.inputs()
+    assert i.soc is None and i.min_soc is None and not i.keep_charged   # services absent
+    fm.values.update({(SYS, "/Dc/Battery/Soc"): 55, (SYS, "/Dc/Battery/Current"): -3.5,
+                      MIN: 20})
+    i = mon.inputs()
+    assert (i.soc, i.battery_current_a, i.min_soc) == (55.0, -3.5, 20.0)
+    assert i.eltek_current_a is None                     # the driver fills this one
+    fm.values.update({(SYS, "/Dc/Battery/Soc"): "x", (SYS, "/Dc/Battery/Current"): float("nan")})
+    i = mon.inputs()
+    assert i.soc is None and i.battery_current_a is None
+
+
+def test_soc_input_monitor_min_soc_prefers_the_active_limit():
+    fm = SocFakeMonitor({MIN: 20})
+    mon = SocInputMonitor(fm)
+    assert mon.inputs().min_soc == 20.0                   # no active limit: the setting
+    fm.values[ACTIVE] = 35                                # BatteryLife's limit
+    assert mon.inputs().min_soc == 35.0
+    fm.values[ACTIVE] = 0
+    assert mon.inputs().min_soc == 0.0                    # zero is a value, not a fallback
+    fm.values[ACTIVE] = None
+    assert mon.inputs().min_soc == 20.0
+
+
+@pytest.mark.parametrize("state,keep", [(9, True), (1, False), (0, False), (10, False),
+                                        (None, False), ("9", False)])
+def test_soc_input_monitor_ess_state_keep_charged(state, keep):
+    fm = SocFakeMonitor({ESS: state})
+    assert SocInputMonitor(fm).inputs().keep_charged is keep
+
+
+def test_soc_input_monitor_survives_a_failing_monitor():
+    class Exploding:
+        def get_value(self, service, path, default=None):
+            raise RuntimeError("dbus hiccup")
+
+    i = SocInputMonitor(Exploding()).inputs()
+    assert i.soc is None and i.battery_current_a is None and i.min_soc is None
 
 
 # --- smoke test of the velib-backed class on a private session bus ----------

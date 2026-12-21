@@ -26,6 +26,7 @@ from flatpack2.dbusservice import (  # noqa: E402
     EssScheduleMonitor,
     FlatpackDbusService,
     MemorySettings,
+    SocInputMonitor,
     parse_sim_schedule,
     settings_table,
 )
@@ -33,6 +34,7 @@ from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
 from flatpack2.link import LinkConfigurator, resolve_interface  # noqa: E402
 from flatpack2.shelf import ShelfManager  # noqa: E402
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units  # noqa: E402
+from flatpack2.soc import SocController  # noqa: E402
 from flatpack2.store import DEFAULT_STORE_PATH, UnitStore  # noqa: E402
 from flatpack2.transport import LoopbackPair, SocketCanTransport, TransportError  # noqa: E402
 from flatpack2.window import WindowController  # noqa: E402
@@ -45,6 +47,7 @@ ERROR_SLEEP_S = 60
 
 TICK_MS = 100
 SIM_TICK_MS = 10
+SIM_CAPACITY_AH = 100.0       # simulated battery, so its SOC moves when charging
 
 
 class IoWatch:
@@ -136,6 +139,12 @@ def make_signal_handler(mainloop, flush, name="signal"):
     return handler
 
 
+def make_soc_args(service, monitor, max_current_a):
+    """Driver kwargs for SOC-aware control (only used when ``[soc] enabled``)."""
+    return {"soc": SocController(max_current_a), "soc_inputs": monitor.inputs,
+            "soc_settings": service.soc_settings}
+
+
 def make_store(simulate):
     """The unit store: in memory when simulating, so a simulation never touches
     (or counts EEPROM writes into) the real /data file."""
@@ -219,7 +228,8 @@ def main(argv=None, sleep=None):
         transport = pair.driver
         transport.open()
         pair.simulator.open()
-        sim = SimulatedShelf(pair.simulator, make_units(args.simulate), BatteryModel())
+        sim = SimulatedShelf(pair.simulator, make_units(args.simulate),
+                             BatteryModel(capacity_ah=SIM_CAPACITY_AH))
         cfg = config_mod.replace_interface(cfg, "sim")
     else:
         try:
@@ -251,8 +261,13 @@ def main(argv=None, sleep=None):
         if driver.link_ok:
             watch.attach()
 
+    soc = {}
+    if cfg.soc_enabled:
+        # A simulation feeds the SOC inputs from its battery model, not from D-Bus.
+        soc = make_soc_args(service, sim.battery if sim else SocInputMonitor(),
+                           cfg.limits.max_current_a)
     driver = Driver(transport, shelf, policy, service.publish, WindowController(),
-                    supervisor=supervisor,
+                    supervisor=supervisor, **soc,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
                     on_reopen=reattach_watch,
                     executor=make_thread_executor(GLib.idle_add),

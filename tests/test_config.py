@@ -142,3 +142,16 @@ def test_max_current_required_even_with_interface_override(tmp_path):
     # --interface supplies the port, but the service still needs a current limit.
     with pytest.raises(config.ConfigError, match="max_current_a is not set"):
         load_with(tmp_path, "", require_interface=False, require_current=True)
+
+
+def test_soc_disabled_by_default_and_opt_in(tmp_path):
+    assert load_defaults().soc_enabled is False
+    assert load_with(tmp_path, "[soc]\nenabled = true\n").soc_enabled is True
+    assert load_with(tmp_path, "[soc]\nenabled = false\n").soc_enabled is False
+
+
+def test_soc_bad_value_and_unknown_key(tmp_path):
+    with pytest.raises(config.ConfigError, match="enabled"):
+        load_with(tmp_path, "[soc]\nenabled = maybe\n")
+    with pytest.raises(config.ConfigError, match="unknown key 'target'"):
+        load_with(tmp_path, "[soc]\ntarget = 80\n")

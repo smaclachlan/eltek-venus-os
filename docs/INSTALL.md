@@ -81,6 +81,7 @@ errors. Restart after editing.
 | `[limits] park_on_zero_current` | false | Park when the requested current is ~0. Leave false: some BMSs (e.g. Pylontech) ask for 0 A when full and while balancing. |
 | `[failsafe] voltage` | off | What the rectifiers do when the driver stops: `off` (43.7 V, about 0 A) or a voltage in 43.7..`max_voltage_v` (charge at any hour). |
 | `[failsafe] readback` | true | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
+| `[soc] enabled` | false | SOC-aware control (new, not yet tested on hardware): see ARCHITECTURE.md section 2. The settings are on the GUI's Flatpack2 page. |
 
 ```ini
 [can]
@@ -229,11 +230,11 @@ is `/data/conf/dbus-eltek-flatpack2/units.json`, outside the program directory:
 updating the driver keeps it. If it is unreadable the driver leaves it alone and
 blocks EEPROM writes (`/Control/StoreHealthy` = 0).
 
-## Optional: GUI pages (version 0.4.0)
+## Optional: GUI pages (version 0.5.0)
 
 Two pages on the GX's local display, under *Settings -> Devices -> Flatpack2
 shelf*: **Flatpack2** (source, window, targets, bus V/A/W, fail-safe, EEPROM
-state, override and timeout) and **Flatpack2 units** (one entry per rectifier).
+state, override and timeout, and with `[soc] enabled` the SOC control state and settings) and **Flatpack2 units** (one entry per rectifier).
 
 - `install-gui.sh` picks the route from the installed gui-v2 (`opkg list-installed
   gui-v2`) and prints which one it used:
