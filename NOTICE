@@ -30,4 +30,44 @@ That project's licence, reproduced verbatim from its LICENSE file:
   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
   SOFTWARE.
 
+Earlier upstream work
+
+ngustas/eltek-flatpack2-esphome credits the earlier MIT-licensed controller:
+
+  taHC81/Eltek-Flatpack2-ESPhome
+  https://github.com/taHC81/Eltek-Flatpack2-ESPhome
+
+Its licence is reproduced below from its LICENSE file to preserve the
+upstream copyright and permission notice.
+
+  MIT License
+
+  Copyright (c) 2024 Tomas Antal
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+Upstream protocol reference
+
+  the6p4c/Flatpack2
+  https://github.com/the6p4c/Flatpack2
+  Licence: GPL-3.0
+
+Acknowledged for the earlier protocol groundwork credited by ngustas.
+
 eltek-venus-os itself is licensed under the MIT License; see LICENSE.
