@@ -193,12 +193,24 @@ in [docs/COMMISSIONING.md](docs/COMMISSIONING.md).
 
 ## Acknowledgements
 
-A Python port, for Venus OS, of
+This project is a Python port for Venus OS of the protocol work and controller
+behaviour (discovery, login, setpoint, parking) in
 [ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome)
-(ESP32/ESPHome, MIT). The protocol reverse-engineering and controller behaviour
-(discovery, login, setpoint, parking) come from that project; its licence notice
-is in [NOTICE](NOTICE). Thanks to its author and contributors. The D-Bus plumbing
-uses Victron's [velib_python](https://github.com/victronenergy/velib_python).
+(ESP32/ESPHome, MIT).
+
+That project builds in part on the earlier MIT-licensed ESPHome controller by
+Tomas Antal ([taHC81/Eltek-Flatpack2-ESPhome](https://github.com/taHC81/Eltek-Flatpack2-ESPhome))
+and credits protocol groundwork from
+[the6p4c/Flatpack2](https://github.com/the6p4c/Flatpack2) (GPL-3.0).
+The latter is acknowledged as an upstream protocol reference.
+
+The Python implementation, shelf management architecture and Venus OS
+integration were developed for this project, drawing on the upstream protocol
+research and controller behaviour. The upstream MIT licence notices are
+preserved in [NOTICE](NOTICE). Thanks to the authors and contributors for
+making their work available.
+
+The D-Bus plumbing uses Victron's [velib_python](https://github.com/victronenergy/velib_python).
 
 ## Licence
 
