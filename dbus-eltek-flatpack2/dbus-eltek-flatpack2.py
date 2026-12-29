@@ -32,6 +32,7 @@ from flatpack2.dbusservice import (  # noqa: E402
 )
 from flatpack2.driver import Driver, SocketCanSupervisor  # noqa: E402
 from flatpack2.link import LinkConfigurator, resolve_interface  # noqa: E402
+from flatpack2.schedule import ScheduleRouter  # noqa: E402
 from flatpack2.shelf import ShelfManager  # noqa: E402
 from flatpack2.simulator import BatteryModel, SimulatedShelf, make_units  # noqa: E402
 from flatpack2.soc import SocController  # noqa: E402
@@ -143,6 +144,13 @@ def make_soc_args(service, monitor, max_current_a):
     """Driver kwargs for SOC-aware control (only used when ``[soc] enabled``)."""
     return {"soc": SocController(max_current_a), "soc_inputs": monitor.inputs,
             "soc_settings": service.soc_settings}
+
+
+def make_schedule(service, monitor):
+    """The schedule source switch (only used when ``[soc] enabled``). Without a
+    ``monitor`` (simulation) there is no ESS, so Automatic uses the internal schedule."""
+    return ScheduleRouter(service.schedule_settings,
+                          monitor.ess_present if monitor else lambda: False)
 
 
 def make_store(simulate):
@@ -264,8 +272,11 @@ def main(argv=None, sleep=None):
     soc = {}
     if cfg.soc_enabled:
         # A simulation feeds the SOC inputs from its battery model, not from D-Bus.
-        soc = make_soc_args(service, sim.battery if sim else SocInputMonitor(),
-                           cfg.limits.max_current_a)
+        monitor = None if sim else SocInputMonitor()
+        soc = make_soc_args(service, sim.battery if sim else monitor,
+                            cfg.limits.max_current_a)
+        if sim_slot is None:           # --sim-schedule replaces every other schedule
+            soc["schedule"] = make_schedule(service, monitor)
     driver = Driver(transport, shelf, policy, service.publish, WindowController(),
                     supervisor=supervisor, **soc,
                     mode_on=lambda: service.mode_on, user_limit=lambda: service.user_current_limit,
@@ -280,7 +291,7 @@ def main(argv=None, sleep=None):
         # ESS schedule from localsettings. Absent or unreadable settings report
         # None: the window parks (schedule_unavailable) until they appear.
         ess_monitor = EssScheduleMonitor(  # noqa: F841  (kept alive for its callbacks)
-            driver.set_schedule)
+            driver.set_schedule if driver.schedule is None else driver.schedule.set_ess_slots)
 
     if supervisor is not None:
         driver.link_ok = supervisor.recover(clock())

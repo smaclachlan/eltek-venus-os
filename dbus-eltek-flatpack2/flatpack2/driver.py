@@ -21,6 +21,7 @@ from typing import Any, Callable, List, Optional
 from .control import ControlPolicy, Decision
 from .guard import RateLimitedLog, RepeatedCondition
 from .link import LinkConfigurator
+from .schedule import ScheduleRouter
 from .shelf import ShelfManager, ShelfSnapshot
 from .soc import SocController, SocDirective, SocInputs, SocSettings
 from .transport import CanTransport, SocketCanTransport, TransportError
@@ -112,7 +113,8 @@ class Driver:
                  on_link_down: Optional[Callable[[], None]] = None,
                  soc: Optional[SocController] = None,
                  soc_inputs: Callable[[], SocInputs] = SocInputs,
-                 soc_settings: Callable[[], SocSettings] = SocSettings) -> None:
+                 soc_settings: Callable[[], SocSettings] = SocSettings,
+                 schedule: Optional[ScheduleRouter] = None) -> None:
         self.transport = transport
         self.shelf = shelf
         self.policy = policy
@@ -131,6 +133,9 @@ class Driver:
         self.soc = soc
         self.soc_inputs = soc_inputs
         self.soc_settings = soc_settings
+        #: Chooses between the ESS and the internal schedule every tick; None =
+        #: the schedule is whatever ``set_schedule`` was given last.
+        self.schedule = schedule
         self._errors = RateLimitedLog(log)
         self._link_lost = RepeatedCondition(log)
         self._recovering = False
@@ -200,6 +205,8 @@ class Driver:
                 self._next_recover = now + RECOVER_INTERVAL_S
                 self._start_recovery(now)
 
+        if self.schedule is not None:
+            self.window.set_schedule(self.schedule.update(now))
         self.window.set_mode_on(self.mode_on())
         state = self.window.evaluate(self.wall_clock())
         self.window_state = state
@@ -208,6 +215,8 @@ class Driver:
         if self.soc is not None:
             inputs = dataclasses.replace(self.soc_inputs(),
                                          eltek_current_a=self.shelf.total_current_a(now))
+            if self.schedule is not None:
+                inputs = self.schedule.soc_inputs(inputs)
             directive = self.soc.evaluate(now, state, inputs, self.soc_settings(),
                                           self.policy.current_cap(now, user_limit))
         self.soc_directive = directive

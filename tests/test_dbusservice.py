@@ -402,7 +402,7 @@ def test_soc_settings_provider_maps_values():
 ])
 def test_soc_setting_write_validation(name, value, ok):
     svc = _bare_service({})
-    assert svc._on_soc_setting("/Settings/" + name, value) is ok
+    assert svc._on_gx_setting("/Settings/" + name, value) is ok
     assert (svc.settings[name] == value) is ok or svc.settings[name] == SOC_SETTINGS[name][0]
 
 

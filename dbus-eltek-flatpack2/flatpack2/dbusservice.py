@@ -24,12 +24,13 @@ import math
 import re
 import time
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import protocol
 from .config import BITRATE, MAX_UNITS, Config
 from .control import MIN_VOLTAGE_V, ControlPolicy, Decision
 from .guard import RateLimitedLog, guarded
+from .schedule import ACTIVE_DETECTING, SOURCE_AUTO, SOURCE_ESS, ScheduleSettings
 from .shelf import ShelfSnapshot
 from .soc import (
     DEFAULT_MIN_SOC_EXIT_MARGIN,
@@ -45,6 +46,7 @@ from .soc import (
 )
 from .window import (
     DAY_EVERY,
+    DAY_SECONDS,
     DEFAULT_SOC,
     OVERRIDE_AUTO,
     OVERRIDE_OFF,
@@ -132,6 +134,29 @@ SOC_SETTINGS = {
     "Soc/MinSocHysteresis": (DEFAULT_MIN_SOC_HYSTERESIS, HYSTERESIS_MIN, HYSTERESIS_MAX),
     "Soc/MinSocExitMargin": (DEFAULT_MIN_SOC_EXIT_MARGIN, HYSTERESIS_MIN, HYSTERESIS_MAX),
 }
+
+ESS_SLOTS = 5
+INTERNAL_SLOTS = 5
+#: Day of an unused internal slot (ESS also takes any negative day as disabled).
+DAY_DISABLED = -1
+DAY_MAX = 11                    # monthly, on the 1st
+
+#: The schedule source and the driver's own schedule, same format. Day uses the ESS
+#: codes; Start is seconds after local midnight, Duration in seconds, SOCs in %.
+SCHEDULE_SETTINGS = {
+    "Schedule/Source": (SOURCE_ESS, SOURCE_ESS, SOURCE_AUTO),
+    "Schedule/MinSoc": (0, 0, 100),
+}
+for _n in range(INTERNAL_SLOTS):
+    SCHEDULE_SETTINGS.update({
+        f"Schedule/{_n}/Day": (DAY_DISABLED, DAY_DISABLED, DAY_MAX),
+        f"Schedule/{_n}/Start": (0, 0, DAY_SECONDS - 1),
+        f"Schedule/{_n}/Duration": (0, 0, DAY_SECONDS),
+        f"Schedule/{_n}/Soc": (DEFAULT_SOC, 0, 100),
+    })
+
+#: Everything that exists only with ``[soc] enabled``.
+GX_SETTINGS = {**SOC_SETTINGS, **SCHEDULE_SETTINGS}
 
 
 def sanitize_ifname(ifname: str) -> str:
@@ -273,7 +298,6 @@ def build_paths(snapshot: ShelfSnapshot, decision: Decision, cfg: Config,
 # Charge window inputs (pure helpers)
 # --------------------------------------------------------------------------
 
-ESS_SLOTS = 5
 SETTINGS_SERVICE = "com.victronenergy.settings"
 _SCHEDULE_BASE = "/Settings/CGwacs/BatteryLife/Schedule/Charge"
 
@@ -313,6 +337,21 @@ def slots_from_values(values: Dict[str, Any]) -> Optional[List[ScheduleSlot]]:
         slots.append(ScheduleSlot(day, start, dur, DEFAULT_SOC if soc is None else soc,
                                   0 if allow is None else allow))
     return slots
+
+
+def internal_slots(values: Dict[str, Any]) -> Optional[Tuple[ScheduleSlot, ...]]:
+    """The driver's own slots from ``{"Schedule/<n>/<field>": value}``. ``None``
+    (unavailable: park) if any value of an enabled slot is not a number."""
+    slots = []  # type: List[ScheduleSlot]
+    for n in range(INTERNAL_SLOTS):
+        day, start, dur, soc = (_int_or_none(values.get(f"Schedule/{n}/{f}"))
+                                for f in ("Day", "Start", "Duration", "Soc"))
+        if day is not None and day < 0:
+            continue
+        if day is None or start is None or dur is None or soc is None:
+            return None
+        slots.append(ScheduleSlot(day, start, dur, soc))
+    return tuple(slots)
 
 
 def parse_sim_schedule(text: str) -> ScheduleSlot:
@@ -388,6 +427,11 @@ SYSTEM_SERVICE = "com.victronenergy.system"
 _MIN_SOC_PATH = "/Settings/CGwacs/BatteryLife/MinimumSocLimit"
 _SOC_PATHS = {"soc": "/Dc/Battery/Soc", "battery": "/Dc/Battery/Current",
               "active_limit": "/Control/ActiveSocLimit", "ess_state": "/Control/EssState"}
+_ESS_STATUS_PATH = "/Control/ScheduledChargeStatus"
+#: systemcalc's verdict on whether ESS can run its charge schedule (its "Reasons").
+#: The schedule settings themselves say nothing: they exist without ESS too.
+ESS_STATUS_ABSENT = (1,)                # no ESS assistant, no Multi RS
+ESS_STATUS_PRESENT = (0, 3, 4)          # OK, other ESS mode, another ESS controller
 #: systemcalc /Control/EssState value for "Keep batteries charged".
 ESS_STATE_KEEP_CHARGED = 9
 
@@ -407,7 +451,8 @@ class SocInputMonitor:
             from dbusmonitor import DbusMonitor  # lazy: needs dbus
 
             dummy = {"code": None, "whenToLog": "configChange", "accessLevel": None}
-            tree = {SYSTEM_SERVICE: {p: dummy for p in _SOC_PATHS.values()},
+            tree = {SYSTEM_SERVICE: {p: dummy for p in (*_SOC_PATHS.values(),
+                                                        _ESS_STATUS_PATH)},
                     SETTINGS_SERVICE: {_MIN_SOC_PATH: dummy}}
             monitor = DbusMonitor(tree)
         self._monitor = monitor
@@ -418,6 +463,13 @@ class SocInputMonitor:
         except Exception:
             _errors.error("soc_input", "reading the SOC inputs failed")
             return None
+
+    def ess_present(self) -> Optional[bool]:
+        """Is there an ESS to follow? None = cannot tell (no SOC, no systemcalc)."""
+        status = self._raw(SYSTEM_SERVICE, _ESS_STATUS_PATH)
+        if status in ESS_STATUS_ABSENT:
+            return False
+        return True if status in ESS_STATUS_PRESENT else None
 
     def inputs(self) -> SocInputs:
         g = {k: self._raw(SYSTEM_SERVICE, p) for k, p in _SOC_PATHS.items()}
@@ -446,7 +498,7 @@ def settings_table(cfg: Config) -> Dict[str, list]:
         "OverrideTimeout": ["", 0, 0, 0],
     }
     if cfg.soc_enabled:
-        table.update({name: ["", *spec] for name, spec in SOC_SETTINGS.items()})
+        table.update({name: ["", *spec] for name, spec in GX_SETTINGS.items()})
     return table
 
 
@@ -519,9 +571,10 @@ class FlatpackDbusService:
         w("/Settings/ChargeCurrentLimit", float(self.settings["ChargeCurrentLimit"]),
           writeable=True, onchangecallback=self._on_current_limit)
         if cfg.soc_enabled:
-            for name in SOC_SETTINGS:
+            for name in GX_SETTINGS:
                 w("/Settings/" + name, self.settings[name], writeable=True,
-                  onchangecallback=self._on_soc_setting)
+                  onchangecallback=self._on_gx_setting)
+            w("/Control/ScheduleSource", ACTIVE_DETECTING)
         w("/Link/NetworkMode", 0, writeable=True, onchangecallback=self._on_network_mode)
         w("/Link/ChargeVoltage", None, writeable=True, itemtype=AlwaysNotifyItem,
           onchangecallback=self._on_link_voltage)
@@ -575,7 +628,7 @@ class FlatpackDbusService:
         """A setting changed in localsettings (e.g. by the GUI): mirror it."""
         mirror = {"CustomName": "/CustomName", "Mode": "/Mode",
                   "ChargeCurrentLimit": "/Settings/ChargeCurrentLimit"}
-        mirror.update({name: "/Settings/" + name for name in SOC_SETTINGS})
+        mirror.update({name: "/Settings/" + name for name in GX_SETTINGS})
         if setting in mirror and mirror[setting] in self._service:
             self._service[mirror[setting]] = new
         elif setting == "ClassAndVrmInstance":
@@ -604,10 +657,10 @@ class FlatpackDbusService:
         self.settings["ChargeCurrentLimit"] = float(value)
         return True
 
-    @guarded(_errors, "SOC setting write", False)
-    def _on_soc_setting(self, path: str, value: Any) -> bool:
+    @guarded(_errors, "SOC/schedule setting write", False)
+    def _on_gx_setting(self, path: str, value: Any) -> bool:
         name = path[len("/Settings/"):]
-        default, lo, hi = SOC_SETTINGS[name]
+        default, lo, hi = GX_SETTINGS[name]
         if isinstance(default, int):
             ok = isinstance(value, int) and not isinstance(value, bool)
         else:
@@ -675,6 +728,12 @@ class FlatpackDbusService:
             g["/Settings/Soc/ScheduledHysteresis"], g["/Settings/Soc/MinSocHysteresis"],
             g["/Settings/Soc/MinSocExitMargin"])
 
+    def schedule_settings(self) -> ScheduleSettings:
+        """The schedule source and the driver's own schedule."""
+        values = {name: self._service["/Settings/" + name] for name in SCHEDULE_SETTINGS}
+        return ScheduleSettings(values["Schedule/Source"], internal_slots(values),
+                                values["Schedule/MinSoc"])
+
     def apply(self, paths: Dict[str, Any]) -> int:
         """Set only the values that changed. Returns the number changed."""
         n = 0
@@ -690,6 +749,8 @@ class FlatpackDbusService:
                             self.policy.link_active(now), soc_directive)
         # An override that lapsed in the window reads back as auto.
         paths["/Control/Override"] = window.override_mode
+        if self.cfg.soc_enabled and getattr(self._driver, "schedule", None) is not None:
+            paths["/Control/ScheduleSource"] = self._driver.schedule.active
         self._integrate_energy(snapshot.total_power_w, now)
         paths["/History/EnergyOut"] = round(self._energy_kwh, 3)
         self.apply(paths)
@@ -718,6 +779,6 @@ class FlatpackDbusService:
 
 __all__: List[str] = ["EssScheduleMonitor", "FlatpackDbusService", "MemorySettings",
                       "SocInputMonitor", "build_paths", "empty_snapshot", "expiry_to_datetime",
-                      "override_expiry",
+                      "internal_slots", "override_expiry",
                       "parse_instance", "parse_sim_schedule", "sanitize_ifname", "settings_table",
                       "slots_from_values", "soc_paths"]
