@@ -172,6 +172,7 @@ the full path list is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) section 6.
 
 ## Documentation
 
+- [Home Assistant package](docs/homeassistant/README.md): control and status over MQTT
 - [INSTALL.md](docs/INSTALL.md): install, configure, run, MQTT override, CLI, GUI pages
 - [COMMISSIONING.md](docs/COMMISSIONING.md): safe bring-up checklist and hardware verification table
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md): modules, control rules, fail-safe, D-Bus paths

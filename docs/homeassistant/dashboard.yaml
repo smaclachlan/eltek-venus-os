@@ -1,0 +1,94 @@
+# Lovelace view for the Eltek Flatpack2 package, built-in cards only.
+# Paste it into a new dashboard's raw configuration editor (replacing the content). Entity
+# ids assume the package (eltek_flatpack2.yaml) was used as it is.
+views:
+  - title: Flatpack2
+    path: flatpack2
+    icon: mdi:battery-charging
+    cards:
+      - type: entities
+        title: Status
+        entities:
+          - entity: binary_sensor.flatpack2_venus_link
+            name: Venus link
+          - entity: sensor.flatpack2_state
+          - entity: binary_sensor.flatpack2_window_open
+          - entity: sensor.flatpack2_window_reason
+          - entity: sensor.flatpack2_next_change
+          - entity: sensor.flatpack2_override_expires
+          - entity: sensor.flatpack2_schedule_source_active
+          - entity: sensor.flatpack2_control_source
+          - entity: sensor.flatpack2_error_code
+      - type: gauge
+        name: Battery SOC
+        entity: sensor.flatpack2_soc_actual
+        min: 0
+        max: 100
+      - type: entities
+        title: SOC control
+        entities:
+          - entity: sensor.flatpack2_soc_state
+          - entity: sensor.flatpack2_soc_reason
+          - entity: sensor.flatpack2_soc_target
+          - entity: sensor.flatpack2_soc_minimum
+          - entity: sensor.flatpack2_soc_net_current
+          - entity: sensor.flatpack2_soc_commanded_current
+      - type: entities
+        title: Output
+        entities:
+          - entity: sensor.flatpack2_dc_voltage
+          - entity: sensor.flatpack2_dc_current
+          - entity: sensor.flatpack2_dc_power
+          - entity: sensor.flatpack2_energy_out
+      - type: entities
+        title: Control
+        entities:
+          - entity: switch.flatpack2_mode
+          - entity: select.flatpack2_override
+          - entity: number.flatpack2_override_timeout
+          - entity: number.flatpack2_charge_current_limit
+      - type: entities
+        title: Schedule
+        entities:
+          - entity: select.flatpack2_schedule_source
+          - entity: number.flatpack2_internal_min_soc
+          - entity: select.flatpack2_scheduled_mode
+          - entity: select.flatpack2_min_soc_mode
+          - entity: number.flatpack2_scheduled_hysteresis
+          - entity: number.flatpack2_min_soc_hysteresis
+          - entity: number.flatpack2_min_soc_exit_margin
+      - type: entities
+        title: Internal slot 1
+        entities:
+          - entity: select.flatpack2_slot1_day
+          - entity: time.flatpack2_slot1_start
+          - entity: number.flatpack2_slot1_duration
+          - entity: number.flatpack2_slot1_soc
+      - type: entities
+        title: Internal slot 2
+        entities:
+          - entity: select.flatpack2_slot2_day
+          - entity: time.flatpack2_slot2_start
+          - entity: number.flatpack2_slot2_duration
+          - entity: number.flatpack2_slot2_soc
+      - type: entities
+        title: Internal slot 3
+        entities:
+          - entity: select.flatpack2_slot3_day
+          - entity: time.flatpack2_slot3_start
+          - entity: number.flatpack2_slot3_duration
+          - entity: number.flatpack2_slot3_soc
+      - type: entities
+        title: Internal slot 4
+        entities:
+          - entity: select.flatpack2_slot4_day
+          - entity: time.flatpack2_slot4_start
+          - entity: number.flatpack2_slot4_duration
+          - entity: number.flatpack2_slot4_soc
+      - type: entities
+        title: Internal slot 5
+        entities:
+          - entity: select.flatpack2_slot5_day
+          - entity: time.flatpack2_slot5_start
+          - entity: number.flatpack2_slot5_duration
+          - entity: number.flatpack2_slot5_soc

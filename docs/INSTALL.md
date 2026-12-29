@@ -180,7 +180,9 @@ driver restart. Force on only opens the window; DVCC must still be writing.
    mosquitto_pub -h <gx-ip> -t 'W/<portal-id>/alternator/<instance>/Control/Override' -m '{"value": 0}'   # auto
    ```
 
-Home Assistant:
+Home Assistant: [homeassistant/](homeassistant/README.md) has a complete package
+(schedule, SOC limits, override, status) with a dashboard and broker setup. For the
+override alone:
 
 ```yaml
 mqtt:

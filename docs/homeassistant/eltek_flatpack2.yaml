@@ -1,0 +1,804 @@
+# Home Assistant package for the Eltek Flatpack2 driver (Venus OS), over the GX MQTT broker.
+# Setup: docs/homeassistant/README.md. Replace PORTAL_ID with your portal ID, and
+# alternator/40 with alternator/<your device instance> if it is not 40 (find and replace).
+#
+# Every write goes to a W/ topic with retain: false and a JSON integer (floats only where
+# the driver takes floats). Never retain a write: a broker would replay it on reconnect.
+#
+# Needs Home Assistant 2026.5 or newer (the MQTT "time" platform).
+
+# --- Keepalive: Venus publishes N/ topics only while it receives R/<portal>/keepalive. ---
+# An empty payload makes it republish every topic, and the keepalive lasts 60 s. Sending
+# one every 30 s also keeps the sensors' expire_after fed (Venus otherwise publishes a
+# value only when it changes).
+automation:
+  - id: eltek_flatpack2_venus_keepalive
+    alias: "Eltek Flatpack2: Venus MQTT keepalive"
+    description: "Asks the GX to publish and keep publishing its N/ topics."
+    mode: single
+    triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: time_pattern
+        seconds: "/30"
+    actions:
+      - action: mqtt.publish
+        data:
+          topic: "R/PORTAL_ID/keepalive"
+          payload: ""
+          qos: 0
+          retain: false
+
+mqtt:
+
+  # Templates are shared by anchor. A null value (invalid on D-Bus), an empty payload (the
+  # device vanished) or the wrong type render None, which Home Assistant shows as unknown.
+
+  # ---- Sensors (read only). expire_after 100 s: three missed 30 s keepalives. ----
+
+  - sensor:
+      name: "Charger state"
+      unique_id: "eltek_flatpack2_state"
+      default_entity_id: sensor.flatpack2_state
+      device: &device
+        identifiers: ["eltek_flatpack2_venus"]
+        name: "Eltek Flatpack2"
+        manufacturer: "Eltek"
+        model: "Flatpack2 shelf, Venus OS driver"
+      state_topic: "N/PORTAL_ID/alternator/40/State"
+      value_template: &state >-
+        {% set v = value_json.value if value_json is defined else none %}{{ {0: 'Off', 2: 'Fault', 252: 'External control'}.get(v | int(-1) if v is number else -1, 'None') }}
+      expire_after: 100
+
+  - sensor:
+      name: "Error code"
+      unique_id: "eltek_flatpack2_error_code"
+      default_entity_id: sensor.flatpack2_error_code
+      device: *device
+      entity_category: diagnostic
+      state_topic: "N/PORTAL_ID/alternator/40/ErrorCode"
+      value_template: &num >-
+        {{ value_json.value if value_json is defined and value_json.value is number else 'None' }}
+      expire_after: 100
+
+  - sensor:
+      name: "Control source"
+      unique_id: "eltek_flatpack2_control_source"
+      default_entity_id: sensor.flatpack2_control_source
+      device: *device
+      entity_category: diagnostic
+      state_topic: "N/PORTAL_ID/alternator/40/Control/Source"
+      value_template: &str >-
+        {{ value_json.value if value_json is defined and value_json.value is string else 'None' }}
+      expire_after: 100
+
+  - sensor:
+      name: "Schedule source in use"
+      unique_id: "eltek_flatpack2_schedule_source_active"
+      default_entity_id: sensor.flatpack2_schedule_source_active
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/ScheduleSource"
+      value_template: *str
+      expire_after: 100
+
+  - sensor:
+      name: "Charge window reason"
+      unique_id: "eltek_flatpack2_window_reason"
+      default_entity_id: sensor.flatpack2_window_reason
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/WindowReason"
+      value_template: *str
+      expire_after: 100
+
+  - sensor:
+      name: "Next window change"
+      unique_id: "eltek_flatpack2_next_change"
+      default_entity_id: sensor.flatpack2_next_change
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/NextChange"
+      device_class: timestamp
+      value_template: &ts >-
+        {% if value_json is defined and value_json.value is number and value_json.value > 0 %}{{ value_json.value | int | timestamp_custom('%Y-%m-%dT%H:%M:%SZ', false) }}{% else %}None{% endif %}
+      expire_after: 100
+
+  - sensor:
+      name: "Override expires"
+      unique_id: "eltek_flatpack2_override_expires"
+      default_entity_id: sensor.flatpack2_override_expires
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/OverrideExpires"
+      device_class: timestamp
+      value_template: *ts
+      expire_after: 100
+
+  - sensor:
+      name: "SOC control state"
+      unique_id: "eltek_flatpack2_soc_state"
+      default_entity_id: sensor.flatpack2_soc_state
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/State"
+      value_template: &soc_state >-
+        {% set v = value_json.value if value_json is defined else none %}{{ {1: 'Parked', 2: 'Scheduled charging', 3: 'Maintaining target SOC', 4: 'Minimum SOC recovery', 5: 'Maintaining minimum SOC', 6: 'Full charge', 7: 'Manual override', 8: 'Fail safe'}.get(v | int(-1) if v is number else -1, 'None') }}
+      expire_after: 100
+
+  - sensor:
+      name: "SOC control reason"
+      unique_id: "eltek_flatpack2_soc_reason"
+      default_entity_id: sensor.flatpack2_soc_reason
+      device: *device
+      entity_category: diagnostic
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/Reason"
+      value_template: *str
+      expire_after: 100
+
+  - sensor:
+      name: "Battery SOC"
+      unique_id: "eltek_flatpack2_soc_actual"
+      default_entity_id: sensor.flatpack2_soc_actual
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/Actual"
+      device_class: battery
+      unit_of_measurement: "%"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "Target SOC"
+      unique_id: "eltek_flatpack2_soc_target"
+      default_entity_id: sensor.flatpack2_soc_target
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/Target"
+      unit_of_measurement: "%"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "Minimum SOC"
+      unique_id: "eltek_flatpack2_soc_minimum"
+      default_entity_id: sensor.flatpack2_soc_minimum
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/Minimum"
+      unit_of_measurement: "%"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "Battery net current"
+      unique_id: "eltek_flatpack2_soc_net_current"
+      default_entity_id: sensor.flatpack2_soc_net_current
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/NetCurrent"
+      device_class: current
+      unit_of_measurement: "A"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "Commanded current"
+      unique_id: "eltek_flatpack2_soc_commanded_current"
+      default_entity_id: sensor.flatpack2_soc_commanded_current
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Soc/CommandedCurrent"
+      device_class: current
+      unit_of_measurement: "A"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "DC voltage"
+      unique_id: "eltek_flatpack2_dc_voltage"
+      default_entity_id: sensor.flatpack2_dc_voltage
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Dc/0/Voltage"
+      device_class: voltage
+      unit_of_measurement: "V"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "DC current"
+      unique_id: "eltek_flatpack2_dc_current"
+      default_entity_id: sensor.flatpack2_dc_current
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Dc/0/Current"
+      device_class: current
+      unit_of_measurement: "A"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "DC power"
+      unique_id: "eltek_flatpack2_dc_power"
+      default_entity_id: sensor.flatpack2_dc_power
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Dc/0/Power"
+      device_class: power
+      unit_of_measurement: "W"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "Energy out"
+      unique_id: "eltek_flatpack2_energy_out"
+      default_entity_id: sensor.flatpack2_energy_out
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/History/EnergyOut"
+      device_class: energy
+      unit_of_measurement: "kWh"
+      state_class: total_increasing
+      value_template: *num
+      expire_after: 100
+
+  # ---- Binary sensors ----
+
+  - binary_sensor:
+      name: "Charge window open"
+      unique_id: "eltek_flatpack2_window_open"
+      default_entity_id: binary_sensor.flatpack2_window_open
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/WindowOpen"
+      value_template: &flag >-
+        {% if value_json is defined and value_json.value is number %}{{ 'ON' if value_json.value | int != 0 else 'OFF' }}{% else %}None{% endif %}
+      expire_after: 100
+
+  - binary_sensor:
+      name: "Venus link"
+      unique_id: "eltek_flatpack2_venus_link"
+      default_entity_id: binary_sensor.flatpack2_venus_link
+      device: *device
+      entity_category: diagnostic
+      state_topic: "N/PORTAL_ID/heartbeat"
+      device_class: connectivity
+      value_template: &beat >-
+        {{ 'ON' if value_json is defined and value_json.value is number else 'None' }}
+      expire_after: 20
+
+  # ---- Controls. Each write applies at once: see the README for the slot order. ----
+
+  - select:
+      name: "Schedule source"
+      unique_id: "eltek_flatpack2_schedule_source"
+      default_entity_id: select.flatpack2_schedule_source
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/Source"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/Source"
+      options: ["ESS", "Internal", "Automatic"]
+      command_template: >-
+        {"value": {{ {'ESS': 0, 'Internal': 1, 'Automatic': 2}[value] }}}
+      value_template: &m_source >-
+        {% set v = value_json.value if value_json is defined else none %}{{ {0: 'ESS', 1: 'Internal', 2: 'Automatic'}.get(v | int(-1) if v is number else -1, 'None') }}
+      availability: &avail
+        - topic: "N/PORTAL_ID/alternator/40/Mgmt/ProcessName"
+          value_template: "{{ 'online' if value_json is defined and value_json.value is string else 'offline' }}"
+      retain: false
+
+  - select:
+      name: "Scheduled-charge mode"
+      unique_id: "eltek_flatpack2_scheduled_mode"
+      default_entity_id: select.flatpack2_scheduled_mode
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Soc/ScheduledMode"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Soc/ScheduledMode"
+      options: ["Stop", "Maintain"]
+      command_template: >-
+        {"value": {{ {'Stop': 0, 'Maintain': 1}[value] }}}
+      value_template: &m_mode >-
+        {% set v = value_json.value if value_json is defined else none %}{{ {0: 'Stop', 1: 'Maintain'}.get(v | int(-1) if v is number else -1, 'None') }}
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Minimum-SOC mode"
+      unique_id: "eltek_flatpack2_min_soc_mode"
+      default_entity_id: select.flatpack2_min_soc_mode
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Soc/MinSocMode"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Soc/MinSocMode"
+      options: ["Stop", "Maintain"]
+      command_template: >-
+        {"value": {{ {'Stop': 0, 'Maintain': 1}[value] }}}
+      value_template: *m_mode
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Charge window override"
+      unique_id: "eltek_flatpack2_override"
+      default_entity_id: select.flatpack2_override
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/Override"
+      command_topic: "W/PORTAL_ID/alternator/40/Control/Override"
+      options: ["Auto", "Force on", "Force off"]
+      command_template: >-
+        {"value": {{ {'Auto': 0, 'Force on': 1, 'Force off': 2}[value] }}}
+      value_template: &m_override >-
+        {% set v = value_json.value if value_json is defined else none %}{{ {0: 'Auto', 1: 'Force on', 2: 'Force off'}.get(v | int(-1) if v is number else -1, 'None') }}
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Charge current limit"
+      unique_id: "eltek_flatpack2_charge_current_limit"
+      default_entity_id: number.flatpack2_charge_current_limit
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/ChargeCurrentLimit"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/ChargeCurrentLimit"
+      min: 0
+      max: 400
+      step: 1
+      mode: box
+      unit_of_measurement: "A"
+      device_class: current
+      command_template: >-
+        {"value": {{ value | float }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Internal minimum SOC (0 = off)"
+      unique_id: "eltek_flatpack2_internal_min_soc"
+      default_entity_id: number.flatpack2_internal_min_soc
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/MinSoc"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/MinSoc"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | int }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Scheduled-charge hysteresis"
+      unique_id: "eltek_flatpack2_scheduled_hysteresis"
+      default_entity_id: number.flatpack2_scheduled_hysteresis
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Soc/ScheduledHysteresis"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Soc/ScheduledHysteresis"
+      min: 1
+      max: 20
+      step: 0.5
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | float }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Minimum-SOC hysteresis"
+      unique_id: "eltek_flatpack2_min_soc_hysteresis"
+      default_entity_id: number.flatpack2_min_soc_hysteresis
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Soc/MinSocHysteresis"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Soc/MinSocHysteresis"
+      min: 1
+      max: 20
+      step: 0.5
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | float }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Minimum-SOC exit margin"
+      unique_id: "eltek_flatpack2_min_soc_exit_margin"
+      default_entity_id: number.flatpack2_min_soc_exit_margin
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Soc/MinSocExitMargin"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Soc/MinSocExitMargin"
+      min: 1
+      max: 20
+      step: 0.5
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | float }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Override timeout (0 = until changed)"
+      unique_id: "eltek_flatpack2_override_timeout"
+      default_entity_id: number.flatpack2_override_timeout
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Control/OverrideTimeout"
+      command_topic: "W/PORTAL_ID/alternator/40/Control/OverrideTimeout"
+      min: 0
+      max: 10080
+      step: 1
+      mode: box
+      unit_of_measurement: "min"
+      device_class: duration
+      command_template: >-
+        {"value": {{ (value | float * 60) | round(0) | int }}}
+      value_template: &t_minutes >-
+        {{ (value_json.value / 60) | round(1) if value_json is defined and value_json.value is number else 'None' }}
+      availability: *avail
+      retain: false
+
+  - switch:
+      name: "Charger mode"
+      unique_id: "eltek_flatpack2_mode"
+      default_entity_id: switch.flatpack2_mode
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Mode"
+      command_topic: "W/PORTAL_ID/alternator/40/Mode"
+      payload_on: "ON"
+      payload_off: "OFF"
+      command_template: >-
+        {"value": {{ 1 if value == 'ON' else 4 }}}
+      value_template: &m_onoff >-
+        {% set v = value_json.value if value_json is defined else none %}{{ 'ON' if v is number and v | int == 1 else ('OFF' if v is number and v | int == 4 else 'None') }}
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Slot 1 day"
+      unique_id: "eltek_flatpack2_slot1_day"
+      default_entity_id: select.flatpack2_slot1_day
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/0/Day"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/0/Day"
+      options: ["Disabled", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every day", "Weekdays", "Weekend", "Monthly (1st)"]
+      command_template: >-
+        {"value": {{ {'Disabled': -1, 'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Every day': 7, 'Weekdays': 8, 'Weekend': 9, 'Monthly (1st)': 11}[value] }}}
+      value_template: &m_day >-
+        {% set v = value_json.value if value_json is defined else none %}{% if v is number %}{% if v < 0 %}Disabled{% elif v >= 10 %}Monthly (1st){% else %}{{ ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Every day', 'Weekdays', 'Weekend'][v | int] }}{% endif %}{% else %}None{% endif %}
+      availability: *avail
+      retain: false
+
+  - time:
+      name: "Slot 1 start"
+      unique_id: "eltek_flatpack2_slot1_start"
+      default_entity_id: time.flatpack2_slot1_start
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/0/Start"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/0/Start"
+      command_template: >-
+        {"value": {{ value.hour * 3600 + value.minute * 60 + value.second }}}
+      value_template: &t_start >-
+        {% set v = value_json.value if value_json is defined else none %}{% if v is number and 0 <= v < 86400 %}{{ '%02d:%02d:%02d' | format(v // 3600, v % 3600 // 60, v % 60) }}{% else %}None{% endif %}
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 1 duration"
+      unique_id: "eltek_flatpack2_slot1_duration"
+      default_entity_id: number.flatpack2_slot1_duration
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/0/Duration"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/0/Duration"
+      min: 0
+      max: 24
+      step: 0.25
+      mode: box
+      unit_of_measurement: "h"
+      device_class: duration
+      command_template: >-
+        {"value": {{ (value | float * 3600) | round(0) | int }}}
+      value_template: &t_hours >-
+        {{ (value_json.value / 3600) | round(2) if value_json is defined and value_json.value is number else 'None' }}
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 1 target SOC"
+      unique_id: "eltek_flatpack2_slot1_soc"
+      default_entity_id: number.flatpack2_slot1_soc
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/0/Soc"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/0/Soc"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | int }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Slot 2 day"
+      unique_id: "eltek_flatpack2_slot2_day"
+      default_entity_id: select.flatpack2_slot2_day
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/1/Day"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/1/Day"
+      options: ["Disabled", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every day", "Weekdays", "Weekend", "Monthly (1st)"]
+      command_template: >-
+        {"value": {{ {'Disabled': -1, 'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Every day': 7, 'Weekdays': 8, 'Weekend': 9, 'Monthly (1st)': 11}[value] }}}
+      value_template: *m_day
+      availability: *avail
+      retain: false
+
+  - time:
+      name: "Slot 2 start"
+      unique_id: "eltek_flatpack2_slot2_start"
+      default_entity_id: time.flatpack2_slot2_start
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/1/Start"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/1/Start"
+      command_template: >-
+        {"value": {{ value.hour * 3600 + value.minute * 60 + value.second }}}
+      value_template: *t_start
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 2 duration"
+      unique_id: "eltek_flatpack2_slot2_duration"
+      default_entity_id: number.flatpack2_slot2_duration
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/1/Duration"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/1/Duration"
+      min: 0
+      max: 24
+      step: 0.25
+      mode: box
+      unit_of_measurement: "h"
+      device_class: duration
+      command_template: >-
+        {"value": {{ (value | float * 3600) | round(0) | int }}}
+      value_template: *t_hours
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 2 target SOC"
+      unique_id: "eltek_flatpack2_slot2_soc"
+      default_entity_id: number.flatpack2_slot2_soc
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/1/Soc"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/1/Soc"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | int }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Slot 3 day"
+      unique_id: "eltek_flatpack2_slot3_day"
+      default_entity_id: select.flatpack2_slot3_day
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/2/Day"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/2/Day"
+      options: ["Disabled", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every day", "Weekdays", "Weekend", "Monthly (1st)"]
+      command_template: >-
+        {"value": {{ {'Disabled': -1, 'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Every day': 7, 'Weekdays': 8, 'Weekend': 9, 'Monthly (1st)': 11}[value] }}}
+      value_template: *m_day
+      availability: *avail
+      retain: false
+
+  - time:
+      name: "Slot 3 start"
+      unique_id: "eltek_flatpack2_slot3_start"
+      default_entity_id: time.flatpack2_slot3_start
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/2/Start"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/2/Start"
+      command_template: >-
+        {"value": {{ value.hour * 3600 + value.minute * 60 + value.second }}}
+      value_template: *t_start
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 3 duration"
+      unique_id: "eltek_flatpack2_slot3_duration"
+      default_entity_id: number.flatpack2_slot3_duration
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/2/Duration"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/2/Duration"
+      min: 0
+      max: 24
+      step: 0.25
+      mode: box
+      unit_of_measurement: "h"
+      device_class: duration
+      command_template: >-
+        {"value": {{ (value | float * 3600) | round(0) | int }}}
+      value_template: *t_hours
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 3 target SOC"
+      unique_id: "eltek_flatpack2_slot3_soc"
+      default_entity_id: number.flatpack2_slot3_soc
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/2/Soc"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/2/Soc"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | int }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Slot 4 day"
+      unique_id: "eltek_flatpack2_slot4_day"
+      default_entity_id: select.flatpack2_slot4_day
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/3/Day"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/3/Day"
+      options: ["Disabled", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every day", "Weekdays", "Weekend", "Monthly (1st)"]
+      command_template: >-
+        {"value": {{ {'Disabled': -1, 'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Every day': 7, 'Weekdays': 8, 'Weekend': 9, 'Monthly (1st)': 11}[value] }}}
+      value_template: *m_day
+      availability: *avail
+      retain: false
+
+  - time:
+      name: "Slot 4 start"
+      unique_id: "eltek_flatpack2_slot4_start"
+      default_entity_id: time.flatpack2_slot4_start
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/3/Start"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/3/Start"
+      command_template: >-
+        {"value": {{ value.hour * 3600 + value.minute * 60 + value.second }}}
+      value_template: *t_start
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 4 duration"
+      unique_id: "eltek_flatpack2_slot4_duration"
+      default_entity_id: number.flatpack2_slot4_duration
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/3/Duration"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/3/Duration"
+      min: 0
+      max: 24
+      step: 0.25
+      mode: box
+      unit_of_measurement: "h"
+      device_class: duration
+      command_template: >-
+        {"value": {{ (value | float * 3600) | round(0) | int }}}
+      value_template: *t_hours
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 4 target SOC"
+      unique_id: "eltek_flatpack2_slot4_soc"
+      default_entity_id: number.flatpack2_slot4_soc
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/3/Soc"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/3/Soc"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | int }}}
+      value_template: *num
+      availability: *avail
+      retain: false
+
+  - select:
+      name: "Slot 5 day"
+      unique_id: "eltek_flatpack2_slot5_day"
+      default_entity_id: select.flatpack2_slot5_day
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/4/Day"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/4/Day"
+      options: ["Disabled", "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Every day", "Weekdays", "Weekend", "Monthly (1st)"]
+      command_template: >-
+        {"value": {{ {'Disabled': -1, 'Sunday': 0, 'Monday': 1, 'Tuesday': 2, 'Wednesday': 3, 'Thursday': 4, 'Friday': 5, 'Saturday': 6, 'Every day': 7, 'Weekdays': 8, 'Weekend': 9, 'Monthly (1st)': 11}[value] }}}
+      value_template: *m_day
+      availability: *avail
+      retain: false
+
+  - time:
+      name: "Slot 5 start"
+      unique_id: "eltek_flatpack2_slot5_start"
+      default_entity_id: time.flatpack2_slot5_start
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/4/Start"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/4/Start"
+      command_template: >-
+        {"value": {{ value.hour * 3600 + value.minute * 60 + value.second }}}
+      value_template: *t_start
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 5 duration"
+      unique_id: "eltek_flatpack2_slot5_duration"
+      default_entity_id: number.flatpack2_slot5_duration
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/4/Duration"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/4/Duration"
+      min: 0
+      max: 24
+      step: 0.25
+      mode: box
+      unit_of_measurement: "h"
+      device_class: duration
+      command_template: >-
+        {"value": {{ (value | float * 3600) | round(0) | int }}}
+      value_template: *t_hours
+      availability: *avail
+      retain: false
+
+  - number:
+      name: "Slot 5 target SOC"
+      unique_id: "eltek_flatpack2_slot5_soc"
+      default_entity_id: number.flatpack2_slot5_soc
+      device: *device
+      entity_category: config
+      state_topic: "N/PORTAL_ID/alternator/40/Settings/Schedule/4/Soc"
+      command_topic: "W/PORTAL_ID/alternator/40/Settings/Schedule/4/Soc"
+      min: 0
+      max: 100
+      step: 1
+      mode: slider
+      unit_of_measurement: "%"
+      command_template: >-
+        {"value": {{ value | int }}}
+      value_template: *num
+      availability: *avail
+      retain: false
