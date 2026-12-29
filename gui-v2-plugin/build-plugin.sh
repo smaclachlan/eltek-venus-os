@@ -11,6 +11,10 @@
 # a GX does not normally have. Build on a workstation, commit the JSON, and let
 # install-gui.sh ship it. See docs/INSTALL.md ("Optional: GUI pages").
 #
+# With PySide6, use its real rcc (PySide6/Qt/libexec/rcc). The pyside6-rcc wrapper
+# writes Python source instead of a Qt resource, and the GUI cannot load that.
+# gui-v2-gxa-builder.py is not in every gui-v2 release (v1.4.8 has it).
+#
 #   COMPILER  path to gui-v2-plugin-compiler.py
 #             (default: <gui-v2 checkout>/tools/..., see GUIV2_DIR)
 #   GUIV2_DIR a victronenergy/gui-v2 checkout (default ../../gui-v2)
@@ -49,7 +53,7 @@ COMPILER="${COMPILER:-$GUIV2_DIR/tools/gui-v2-plugin-compiler.py}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/$JSON_DIR}"
 GXA_BUILDER="${GXA_BUILDER:-$(dirname "$COMPILER")/gui-v2-gxa-builder.py}"
 GXA_OUT="${GXA_OUT:-$SCRIPT_DIR/EltekVenus.gxa}"
-APP_VERSION=0.5.0
+APP_VERSION=0.6.0
 LICENSE_FILE="$SCRIPT_DIR/../LICENSE"
 
 if [ ! -f "$COMPILER" ]; then

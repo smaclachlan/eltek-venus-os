@@ -211,6 +211,9 @@ source*.
 The internal schedule controls only the rectifiers. With ESS active, ESS still
 runs its own schedule and may discharge the battery while the shelf charges.
 
+With the GUI pages installed, set all of this on the GX display: *Flatpack2 ->
+Schedule source* and *Internal schedule*. Without them, use D-Bus or MQTT.
+
 Example: charge every day from 01:00 for 6 hours, up to 80 %, with a minimum
 SOC of 20 % outside the slot. This uses slot 0 (`/Settings/Schedule/0/...`) and
 D-Bus commands (MQTT works the same way). Set `Day` last, so the slot stays
@@ -266,7 +269,7 @@ is `/data/conf/dbus-eltek-flatpack2/units.json`, outside the program directory:
 updating the driver keeps it. If it is unreadable the driver leaves it alone and
 blocks EEPROM writes (`/Control/StoreHealthy` = 0).
 
-## Optional: GUI pages (version 0.5.0)
+## Optional: GUI pages (version 0.6.0)
 
 Two pages on the GX's local display, under *Settings -> Devices -> Flatpack2
 shelf*: **Flatpack2** (source, window, targets, bus V/A/W, fail-safe, EEPROM

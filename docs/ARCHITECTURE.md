@@ -38,7 +38,7 @@ All under `dbus-eltek-flatpack2/` (installed to `/data/etc/dbus-eltek-flatpack2`
 | `flatpack2/guard.py` | Rate-limited error logging so D-Bus trouble cannot stop control. |
 | `flatpack2/simulator.py` | Simulated shelf and battery; `--simulate N` and `python -m flatpack2.simulator <ifname>`. |
 | `tools/flatpack2-cli.py` | Commissioning tool: `scan`, `info`, `sniff`, `park`, `release`, `set-default-voltage`, `read-default-voltage`. |
-| `gui-v2-plugin/` | Optional gui-v2 pages (version 0.5.0, installed with `vam`). |
+| `gui-v2-plugin/` | Optional gui-v2 pages (version 0.6.0, installed with `vam`). |
 
 Everything except the seven config keys (section 5) is a constant in code: a
 wrong timing makes a rectifier fall back or resume charging.
@@ -281,7 +281,7 @@ With `[soc] enabled` also the schedule settings (integers; section 2, schedule s
 - `/Settings/Schedule/<0..4>/Duration`: seconds, 0..86400.
 - `/Settings/Schedule/<0..4>/Soc`: target %, 0..100, default 100.
 
-All of them are writable on D-Bus and MQTT.
+All of them are writable on D-Bus and MQTT, and on the GUI's *Internal schedule* page.
 
 Read-only:
 

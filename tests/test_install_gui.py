@@ -266,7 +266,7 @@ def test_shipped_gxa_version():
     import json
     import zipfile
     with zipfile.ZipFile(os.path.join(SRC, "EltekVenus.gxa")) as z:
-        assert json.loads(z.read("gxapp.json"))["Version"] == "0.5.0"
+        assert json.loads(z.read("gxapp.json"))["Version"] == "0.6.0"
 
 
 QML_DIRS = ["qml", "qml-1.3"]
@@ -301,3 +301,89 @@ def test_qml_labels_match_the_driver_strings(qml):
     names = {v for mod in (control, soc, window) for k, v in vars(mod).items()
              if k.startswith(("SOURCE_", "REASON_"))}
     assert set(re.findall(r'case "(\w+)":', over)) == names
+
+
+def _read(qml, name):
+    with open(os.path.join(SRC, qml, name)) as fh:
+        return fh.read()
+
+
+@pytest.mark.parametrize("qml", QML_DIRS)
+def test_qml_schedule_source_on_the_overview(qml):
+    over = _read(qml, "PageFlatpack2Overview.qml")
+    for path in ("/Settings/Schedule/Source", "/Control/ScheduleSource"):
+        assert path in over
+    assert "PageFlatpack2Schedule.qml" in over
+    # The texts must suit the internal schedule as well as ESS's.
+    assert "ESS schedule:" not in over and "No ESS schedule" not in over and "set in the ESS menus" not in over
+    assert "Installer" in over
+
+
+@pytest.mark.parametrize("qml", QML_DIRS)
+def test_qml_schedule_pages_use_the_driver_paths(qml):
+    sched = _read(qml, "PageFlatpack2Schedule.qml")
+    slot = _read(qml, "PageFlatpack2ScheduleSlot.qml")
+    assert "/Settings/Schedule/MinSoc" in sched
+    for field in ("Day", "Start", "Duration", "Soc"):
+        assert "/" + field + '"' in slot and "/" + field + '"' in sched
+    assert "PageFlatpack2ScheduleSlot.qml" in sched
+    # Installer only, as on the overview; deviceUid is passed down like PageFlatpack2Unit.qml's.
+    for text in (sched, slot):
+        assert "Installer" in text and "AccessLevel.User" not in text
+        assert "deviceUid" in text
+    # No ESS paths: the internal schedule takes nothing from ESS.
+    assert "CGwacs" not in sched + slot
+    assert "Disabled" in slot and "last" in slot
+
+
+def test_qml_time_controls_per_variant():
+    # gui-v2 1.3 has ListTimeSelector; the 1.4 plugin API has none, so 1.4 sets hours and minutes.
+    assert "ListTimeSelector" in _read("qml-1.3", "PageFlatpack2ScheduleSlot.qml")
+    slot = _read("qml", "PageFlatpack2ScheduleSlot.qml")
+    assert "TimeSelector" not in slot and "PluginListRadioButtonGroup" in slot
+    # The driver rejects non-integer values: a written time is whole seconds.
+    assert "Math.round" in slot
+
+
+def _resource_files(data):
+    """Unpack a binary Qt resource (rcc --binary, format 3): {file name: contents}."""
+    import struct
+    import zlib
+    assert data[:4] == b"qres", "not a binary Qt resource (PySide6's rcc wrapper writes Python source)"
+    _, tree, blob, names = struct.unpack(">4I", data[4:20])
+    files = {}
+    todo = [0]
+    while todo:
+        node = tree + 22 * todo.pop()
+        name_at, flags = struct.unpack(">IH", data[node:node + 6])
+        if flags & 2:
+            count, first = struct.unpack(">2I", data[node + 6:node + 14])
+            todo.extend(range(first, first + count))
+            continue
+        at = blob + struct.unpack(">I", data[node + 10:node + 14])[0]
+        size = struct.unpack(">I", data[at:at + 4])[0]
+        raw = data[at + 4:at + 4 + size]
+        assert not flags & 4, "zstd-compressed: not every Qt build can read it"
+        n = names + name_at
+        length = struct.unpack(">H", data[n:n + 2])[0]
+        name = data[n + 6:n + 6 + 2 * length].decode("utf-16-be")
+        files[name] = zlib.decompress(raw[4:]) if flags & 1 else raw
+    return files
+
+
+@pytest.mark.parametrize("variant, qml", [("gui-v2", "qml"), ("gui-v2-1.3", "qml-1.3")])
+def test_shipped_json_holds_the_current_qml(variant, qml):
+    import base64
+    import io
+    import json
+    import zipfile
+    with open(os.path.join(SRC, variant, JSON)) as fh:
+        text = fh.read()
+    files = _resource_files(base64.b64decode(json.loads(text)["resource"]))
+    for name in os.listdir(os.path.join(SRC, qml)):
+        assert files[name].decode() == _read(qml, name), f"{name}: rebuild with build-plugin.sh"
+    if variant == "gui-v2":
+        with zipfile.ZipFile(os.path.join(SRC, "EltekVenus.gxa")) as z:
+            app = zipfile.ZipFile(io.BytesIO(z.read("EltekVenus.zip")))
+        packed = [n for n in app.namelist() if n.endswith(JSON)]
+        assert len(packed) == 1 and json.loads(app.read(packed[0])) == json.loads(text)

@@ -33,6 +33,7 @@ DeviceListPluginPage {
 	readonly property VeQuickItem socState: VeQuickItem { uid: root.serviceUid + "/Soc/State" }
 	readonly property VeQuickItem minSocMode: VeQuickItem { uid: root.serviceUid + "/Settings/Soc/MinSocMode" }
 	readonly property VeQuickItem socReason: VeQuickItem { uid: root.serviceUid + "/Soc/Reason" }
+	readonly property VeQuickItem scheduleSource: VeQuickItem { uid: root.serviceUid + "/Control/ScheduleSource" }
 
 	// /Soc/State is invalid unless the driver runs with [soc] enabled = true.
 	readonly property bool socEnabled: root.ours && root.socState.valid
@@ -42,10 +43,10 @@ DeviceListPluginPage {
 		case "mode_off": return "Mode is Off"
 		case "override_on": return "Override: forced on"
 		case "override_off": return "Override: forced off"
-		case "schedule_open": return "ESS schedule: open"
-		case "schedule_closed": return "ESS schedule: closed"
-		case "no_schedule": return "No ESS schedule set"
-		case "schedule_unavailable": return "ESS schedule unreadable (parked)"
+		case "schedule_open": return "Schedule: open"
+		case "schedule_closed": return "Schedule: closed"
+		case "no_schedule": return "No schedule set"
+		case "schedule_unavailable": return "Schedule unreadable (parked)"
 		case "zero_current": return "Zero current requested (parked)"
 		case "clock_invalid": return "System clock not set"
 		case "below_target": return "Below target SOC"
@@ -71,6 +72,18 @@ DeviceListPluginPage {
 		case "dvcc_lost": return "DVCC link lost (parked)"
 		default: return root.reasonText(source)
 		}
+	}
+
+	// /Control/ScheduleSource: the schedule the driver follows. "detecting" is Automatic before
+	// it is known whether ESS is there (the shelf parks).
+	function scheduleText(source) {
+		if (source === "ess") {
+			return "ESS schedule"
+		}
+		if (source === "internal") {
+			return "Internal schedule"
+		}
+		return source === "detecting" ? "Detecting ESS..." : "--"
 	}
 
 	// 43.7 V (the protocol minimum) means off: below any resting battery voltage.
@@ -245,7 +258,34 @@ DeviceListPluginPage {
 
 			PrimaryListLabel {
 				preferredVisible: root.socEnabled
-				text: "The target SOC (the open charge slot) and the minimum SOC are set in the ESS menus. Maintain supplies the DC loads at that SOC instead of stopping."
+				text: "The target SOC (the open charge slot) and the minimum SOC come from the schedule in use: the ESS menus, or the internal schedule. Maintain supplies the DC loads at that SOC instead of stopping."
+			}
+
+			ListRadioButtonGroup {
+				preferredVisible: root.socEnabled
+				text: "Schedule source"
+				caption: "Automatic uses the ESS schedule if ESS is present"
+				dataItem.uid: root.serviceUid + "/Settings/Schedule/Source"
+				writeAccessLevel: VenusOS.User_AccessType_Installer
+				optionModel: [
+					{ display: "ESS", value: 0 },
+					{ display: "Internal", value: 1 },
+					{ display: "Automatic (ESS if present)", value: 2 }
+				]
+			}
+
+			ListText {
+				preferredVisible: root.socEnabled
+				text: "Schedule in use"
+				secondaryText: root.scheduleText(root.scheduleSource.valid ? root.scheduleSource.value : "")
+			}
+
+			ListNavigation {
+				preferredVisible: root.socEnabled
+				text: "Internal schedule"
+				caption: "Charge slots and minimum SOC of the driver's own schedule"
+				onClicked: Global.pageManager.pushPage(Qt.resolvedUrl("PageFlatpack2Schedule.qml").toString(),
+						{ deviceUid: root.serviceUid })
 			}
 
 			ListRadioButtonGroup {
