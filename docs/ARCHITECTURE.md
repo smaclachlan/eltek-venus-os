@@ -210,13 +210,19 @@ Service `com.victronenergy.alternator.eltek_<ifname>`, ProductId `0xB091`
 (Victron "generic alternator", so the stock gui-v2 page shows Mode/State/Error).
 Device instance from `ClassAndVrmInstance` (default `alternator:40`).
 Persisted under `/Settings/Devices/eltek_flatpack2_<ifname>/`: instance,
-`CustomName`, `Mode`, `ChargeCurrentLimit`, `EnergyOut`, `OverrideTimeout`
+`CustomName`, `Mode`, `ChargeCurrentLimit`, `AppliedMaxCurrent`, `EnergyOut`, `OverrideTimeout`
 and, with `[soc] enabled`, `Soc/*`.
 
 Writable: `/Mode` (1 on, 4 off), `/CustomName`, `/Settings/ChargeCurrentLimit`
 (0..`max_current_a`), `/Link/NetworkMode`, `/Link/ChargeVoltage`,
 `/Link/ChargeCurrent` (DVCC; unchanged rewrites still count as keepalives),
 `/Control/Override` (0 auto, 1 on, 2 off), `/Control/OverrideTimeout`.
+
+`ChargeCurrentLimit` is persisted, and both the driver and DVCC use it. At each start it
+is set to `max_current_a` if that changed since the last start (tracked in the
+`AppliedMaxCurrent` setting), so editing `config.ini` and restarting always takes effect.
+With an unchanged config, a limit lowered at runtime is kept.
+
 With `[soc] enabled` also `/Settings/Soc/ScheduledMode` and `/Settings/Soc/MinSocMode`
 (0 stop, 1 maintain; default 0) and `/Settings/Soc/ScheduledHysteresis` (default 5 %),
 `MinSocHysteresis` (3 %), `MinSocExitMargin` (3 %), each 1..20.

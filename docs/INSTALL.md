@@ -71,7 +71,9 @@ before exiting, so daemontools does not restart it in a loop.
 
 Put only what you change in `/data/etc/dbus-eltek-flatpack2/config.ini`; it is
 merged over `config.default.ini`, which updates replace. Unknown keys are
-errors. Restart after editing.
+errors. Restart after editing (`restart.sh`): the log then shows the limits in
+use (`limits: max_current_a ...`). Changing `max_current_a` also resets the
+runtime *charge current limit* to the new value.
 
 | Key | Default | |
 |---|---|---|

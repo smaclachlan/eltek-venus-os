@@ -439,6 +439,9 @@ def settings_table(cfg: Config) -> Dict[str, list]:
         "CustomName": ["", "", 0, 0],
         "Mode": ["", 1, 0, 0],
         "ChargeCurrentLimit": ["", float(cfg.limits.max_current_a), 0, 0],
+        # The max_current_a the limit above was last reconciled with (see
+        # _reconcile_current_limit). 0 = never: the limit may date from an older config.
+        "AppliedMaxCurrent": ["", 0.0, 0, 0],
         "EnergyOut": ["", 0.0, 0, 0],
         "OverrideTimeout": ["", 0, 0, 0],
     }
@@ -490,7 +493,7 @@ class FlatpackDbusService:
 
         self._service = VeDbusService(self.name, bus, register=False)
         self.settings = settings if settings is not None else self._make_settings(bus)
-        self._clamp_current_limit()
+        self._reconcile_current_limit()
         self._last_energy_t = None  # type: Optional[float]
         self._last_persist_t = clock()
         self._energy_kwh = float(self.settings["EnergyOut"])
@@ -544,15 +547,28 @@ class FlatpackDbusService:
         return SettingsDevice(self._service.dbusconn if bus is None else bus, supported,
                               self._on_setting_changed, timeout=10)
 
-    def _clamp_current_limit(self) -> None:
-        """Re-clamp the persisted /Settings/ChargeCurrentLimit to max_current_a
-        (the config may have been lowered since it was stored)."""
+    def _reconcile_current_limit(self) -> None:
+        """Make the persisted /Settings/ChargeCurrentLimit follow max_current_a.
+
+        The stored limit outlives restarts and caps the output (and DVCC's share),
+        so a config edit must reach it. If max_current_a changed since the last start
+        (up or down), or was never recorded (a limit stored by an older version), the
+        limit is set to it. Otherwise a limit lowered at runtime is kept.
+        """
         top = float(self.cfg.limits.max_current_a)
+        applied = self.settings["AppliedMaxCurrent"]
         stored = self.settings["ChargeCurrentLimit"]
-        if not _finite_number(stored) or stored < 0 or stored > top:
-            log.warning("stored ChargeCurrentLimit %r is outside 0..%s A; set to %s A",
-                        stored, top, top)
-            self.settings["ChargeCurrentLimit"] = top
+        changed = not _finite_number(applied) or not math.isclose(applied, top, abs_tol=1e-6)
+        if changed or not _finite_number(stored) or not 0 <= stored <= top:
+            if stored != top:
+                log.warning("ChargeCurrentLimit %r A set to max_current_a %s A (%s)", stored, top,
+                            "config changed" if changed else "stored value out of range")
+                self.settings["ChargeCurrentLimit"] = top
+            if changed:
+                # Last: if a write above fails, the next start tries again.
+                self.settings["AppliedMaxCurrent"] = top
+        log.info("limits: max_current_a %s A, ChargeCurrentLimit %s A, max_voltage_v %s V",
+                 top, self.settings["ChargeCurrentLimit"], self.cfg.limits.max_voltage_v)
 
     @guarded(_errors, "localsettings change", None)
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
