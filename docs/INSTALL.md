@@ -13,7 +13,8 @@
   or a **gs_usb** USB adapter (for example a CANable with candlelight firmware).
 - **DVCC** on (*Settings -> DVCC*), ideally with a BMS, so its charge limits
   steer the shelf. A charge schedule in ESS (*Scheduled charge*) sets *when*
-  the shelf may run.
+  the shelf may run, unless you use the driver's own schedule (see
+  [Schedule without ESS](#schedule-without-ess)).
 
 ## The order
 
@@ -83,7 +84,7 @@ runtime *charge current limit* to the new value.
 | `[limits] park_on_zero_current` | false | Park when the requested current is ~0. Leave false: some BMSs (e.g. Pylontech) ask for 0 A when full and while balancing. |
 | `[failsafe] voltage` | off | What the rectifiers do when the driver stops: `off` (43.7 V, about 0 A) or a voltage in 43.7..`max_voltage_v` (charge at any hour). |
 | `[failsafe] readback` | true | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
-| `[soc] enabled` | false | SOC-aware control (new, not yet tested on hardware): see ARCHITECTURE.md section 2. The settings are on the GUI's Flatpack2 page. |
+| `[soc] enabled` | false | SOC-aware control (new, not yet tested on hardware): see ARCHITECTURE.md section 2. The settings are on the GUI's Flatpack2 page. Also enables the schedule source settings (below). |
 
 ```ini
 [can]
@@ -197,6 +198,39 @@ mqtt:
 Unverified on a GX: confirm the topics with an MQTT explorer
 (`mosquitto_sub -h <gx-ip> -t 'N/#' -v`). `N/...` values appear only after a
 keepalive (`R/<portal-id>/keepalive`); writes need none.
+
+## Schedule without ESS
+
+With `[soc] enabled = true`, the charge schedule can come from the driver
+instead of ESS. `/Settings/Schedule/Source` picks it: 0 ESS (the default), 1
+internal, or 2 automatic. Automatic uses the internal schedule only after ESS
+has been absent for 60 s, and follows ESS again at once. In internal mode
+nothing is taken from ESS. Details are in ARCHITECTURE.md section 2, *Schedule
+source*.
+
+The internal schedule controls only the rectifiers. With ESS active, ESS still
+runs its own schedule and may discharge the battery while the shelf charges.
+
+Example: charge every day from 01:00 for 6 hours, up to 80 %, with a minimum
+SOC of 20 % outside the slot. This uses slot 0 (`/Settings/Schedule/0/...`) and
+D-Bus commands (MQTT works the same way). Set `Day` last, so the slot stays
+closed while it is being written:
+
+```sh
+S=com.victronenergy.alternator.eltek_vecan0
+dbus -y $S /Settings/Schedule/0/Start SetValue 3600      # 01:00, seconds after midnight
+dbus -y $S /Settings/Schedule/0/Duration SetValue 21600  # 6 hours
+dbus -y $S /Settings/Schedule/0/Soc SetValue 80          # target 80 %
+dbus -y $S /Settings/Schedule/MinSoc SetValue 20         # minimum 20 % outside the slot
+dbus -y $S /Settings/Schedule/0/Day SetValue 7           # every day: slot enabled
+dbus -y $S /Settings/Schedule/Source SetValue 1          # internal
+```
+
+Then check `/Control/ScheduleSource` reads `internal`, and that
+`/Control/WindowReason` reads `schedule_open` inside the slot and
+`schedule_closed` outside it. Use `2` instead of `1` for automatic. To remove
+the slot, set `Day` to -1 (`SetValue -- -1`: the `--` stops `dbus` from reading
+-1 as an option).
 
 ## The CLI
 

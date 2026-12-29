@@ -65,8 +65,8 @@ voltage = off
   with the option on, the shelf would park and release over and over.
 - **`readback`**: true by default; the read frame is verified on a Flatpack2 HE unit (item 8). Set false only if a unit misbehaves; a unit that does not answer falls back to the store.
 
-Outside the charge window (ESS scheduled-charge slots, or
-`/Control/Override`) the driver **parks** the rectifiers: output off, no AC
+Outside the charge window (ESS scheduled-charge slots, or with the internal
+schedule its own slots, or `/Control/Override`) the driver **parks** the rectifiers: output off, no AC
 isolator. It also parks when the schedule is unreadable or empty, the clock is
 before 2025, or DVCC is lost (and at startup until DVCC first writes). Parking
 is not latched: a parked unit resumes about 5 s after the last keepalive, then
@@ -203,8 +203,10 @@ tools/flatpack2-cli.py --interface <canX> setpoint --voltage 50 --current 20 --s
 Do this after sections 7 to 9, with the low current limit still in place:
 commission with a conservative `[limits] max_current_a` before unattended
 operation (it also scales the regulator's ramp, `max(2, 5 % of it)` A/s). ESS
-sets the target SOC (the schedule slot's SOC) and the minimum SOC; this feature
-only follows them. Read-only paths via `dbus-spy` on the `alternator.eltek_<if>` service.
+sets the target SOC (the schedule slot's SOC) and the minimum SOC, unless the
+internal schedule is chosen (`/Settings/Schedule/Source` = 1, see INSTALL.md
+"Schedule without ESS"); this feature only follows them. Read-only paths via
+`dbus-spy` on the `alternator.eltek_<if>` service.
 
 - [ ] **Enable:** `[soc] enabled = true` in `config.ini`, restart the service. `/Soc/*`
   exists; `/Soc/Actual` matches the GX SOC, `/Soc/Minimum` the ESS minimum SOC in use;
@@ -248,6 +250,25 @@ only follows them. Read-only paths via `dbus-spy` on the `alternator.eltek_<if>`
   `/Soc/State` = 8, `soc_invalid`, and the shelf behaves as without the feature
   (window and DVCC only). With an invalid battery current *Maintain* behaves as *Stop* (`current_invalid`); charging and parking carry on from the SOC. Restart it and State recovers.
 - [ ] **Overrides:** Force on gives State 7, Force off or Mode off gives State 1.
+- [ ] **Internal schedule:** set `/Settings/Schedule/Source` = 1 and one slot a few
+  minutes ahead (INSTALL.md, "Schedule without ESS"). `/Control/ScheduleSource` =
+  `internal`; `/Control/WindowReason` = `schedule_open` only inside the slot; the
+  shelf charges only inside it. ESS's slots have no effect now. `Keep batteries
+  charged` does not apply. Set the slot's `Day` to -1 afterwards.
+- [ ] **Internal target and minimum:** a slot `Soc` a few % above the battery:
+  `/Soc/Target` = the slot's `Soc` (or `/Settings/Schedule/MinSoc` if higher), and
+  State 2, then 1 (`target_reached`) with Stop. With `MinSoc` above the battery SOC
+  and no open slot: State 4 charges to it, then State 1 (`min_soc_restored`).
+- [ ] **ESS discharge:** with ESS active and the source internal, check whether ESS
+  discharges the battery while the shelf charges. This driver does not control ESS.
+- [ ] **Automatic, ESS on:** `/Settings/Schedule/Source` = 2 with ESS running:
+  `/Control/ScheduleSource` = `ess`, and the window follows ESS's slots.
+- [ ] **Automatic, no ESS:** `/Control/ScheduleSource` shows `detecting` after a
+  restart, and the shelf parks (`schedule_unavailable`) until the first answer. With
+  no ESS, the source changes to `internal` after about 60 s and the internal slots
+  apply. Bring ESS back: `ess` at once.
+- [ ] **Overrides with the internal source:** Force on opens the window, Force off or
+  Mode off parks it, whatever the slots say.
 
 ## Hardware verification items
 
@@ -275,3 +296,4 @@ corrected.
 | 17 | A parked unit reports "Low Output Voltage" | park a unit; read its alarm bits | Verified; it no longer raises a GX alarm. | 2026-12-18 |
 | 18 | SOC control: `/Dc/Battery/Current` sign (+ = charging); `/Soc/NetCurrent` equals it | section 10 | | |
 | 19 | SOC maintain tuning (10 s filter, gain 0.1, ramp limit) on real DC loads: no hunting, acceptable overshoot, idle and release | section 10, watch `/Soc/CommandedCurrent` | | |
+| 20 | Schedule source: `ScheduledChargeStatus` reads 1 with no ESS and 0/3/4 with ESS; Automatic switches to the internal slots after 60 s without ESS, and back at once; internal slots open and close the shelf on time | section 10, Source 0, 1 and 2 with ESS on and off; `/Control/ScheduleSource`, `/Control/WindowReason` | | |

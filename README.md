@@ -14,8 +14,8 @@ Drive an Eltek Flatpack2 rectifier shelf as a DVCC-managed charger on a Victron 
 charger on a Victron GX. It publishes one `com.victronenergy.alternator` service,
 so DVCC treats the shelf like any other charge source: the battery BMS's charge
 voltage and current limits steer the rectifiers. An ESS scheduled-charge window
-(or an external override, for example Home Assistant over MQTT) decides *when*
-they run. At any other time, and whenever something is uncertain, they are parked.
+(or, with `[soc] enabled`, the driver's own schedule; or an external override,
+for example Home Assistant over MQTT) decides *when* they run. At any other time, and whenever something is uncertain, they are parked.
 
 > [!WARNING]
 > **Only partly verified on hardware.** A first bench test (2026-12-18, Cerbo GX,
@@ -40,15 +40,19 @@ they run. At any other time, and whenever something is uncertain, they are parke
 
 **Charge control**
 - Follows DVCC's charge voltage and current limits, clamped to your configured maxima.
-- Charges inside the ESS scheduled-charge slots; parks outside them.
+- Charges inside the ESS scheduled-charge slots (or the driver's own, see below); parks outside them.
 - A force-on / force-off override (`/Control/Override`) with an optional timeout,
   writable from MQTT or the GUI.
 - Optional SOC-aware control (`[soc] enabled`, off by default; **new, tested in simulation
   only**): stop at the open charge slot's target SOC, or *maintain* it by supplying the DC
-  loads (battery current regulated to zero, slowly), and recover to ESS's minimum SOC.
-  Target and minimum SOC stay in the ESS menus; the stop/maintain choices are GX
+  loads (battery current regulated to zero, slowly), and recover to the minimum SOC.
+  Target and minimum SOC come from ESS by default; the stop/maintain choices are GX
   settings on the Flatpack2 page. Invalid SOC falls back to the plain window. See
   [ARCHITECTURE.md](docs/ARCHITECTURE.md#2-control-rules).
+- Own charge schedule without ESS (`[soc] enabled`, **new, not tested on hardware**):
+  five slots and a minimum SOC on the driver, chosen with `/Settings/Schedule/Source`
+  (0 ESS, 1 internal, 2 automatic: internal whenever ESS is absent). Nothing is taken
+  from ESS in internal mode. See [INSTALL.md](docs/INSTALL.md#schedule-without-ess).
 - Optional `park_on_zero_current`: park when the requested current is about 0.
   Off by default, because some BMSs (Pylontech, for example) request 0 A when full
   and repeatedly while balancing, which would make the shelf park and resume over and over.
@@ -145,10 +149,12 @@ Service name: `com.victronenergy.alternator.eltek_<ifname>`.
 | `/Control/WindowOpen`, `/Control/WindowReason`, `/Control/NextChange` | The charge window. |
 | `/Control/Override` | Writable: 0 auto, 1 force on, 2 force off. |
 | `/Control/OverrideTimeout` | Writable: seconds, 0 = until changed. Set it before the override. |
+| `/Control/ScheduleSource` | With `[soc] enabled`, read-only: the schedule in use, `ess`, `internal` or `detecting`. |
 | `/Control/TargetVoltage`, `/Control/TargetCurrent` | What the driver is commanding. |
 | `/Dc/0/Voltage`, `/Dc/0/Current`, `/Dc/0/Power` | Shelf output. |
 | `/State` | 252 while charging, 2 on `dvcc_lost`, 0 otherwise. |
 | `/Soc/State`, `/Soc/Reason`, `/Soc/Actual`, `/Soc/Target`, `/Soc/Minimum`, `/Soc/NetCurrent`, `/Soc/CommandedCurrent` | SOC control, only with `[soc] enabled`. Settings under `/Settings/Soc/`. |
+| `/Settings/Schedule/Source`, `/Settings/Schedule/MinSoc`, `/Settings/Schedule/<0..4>/{Day,Start,Duration,Soc}` | Only with `[soc] enabled`, writable: the charge schedule source (0 ESS, 1 internal, 2 automatic), the minimum SOC, and the driver's five slots. Settings under `/Settings/Schedule/`. |
 | `/Control/EepromWrites`, `/Control/EepromBlocked` | EEPROM write count; 1 if writes are blocked (lifetime cap or unhealthy store). |
 | `/Units/<n>/...` | Per-rectifier telemetry (first four units). |
 

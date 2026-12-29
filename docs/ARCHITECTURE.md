@@ -3,8 +3,9 @@
 A Venus OS (Victron GX) driver for a shelf of Eltek Flatpack2 rectifiers over
 CAN. It publishes the shelf as a DVCC-managed `com.victronenergy.alternator`
 service, so the battery BMS's charge voltage and current limits (CVL/CCL) steer
-the rectifiers. An ESS charge schedule decides *when* they may run. Optionally the battery SOC
-refines that (section 2, SOC layer).
+the rectifiers. A charge schedule decides *when* they may run: ESS's, or with
+`[soc] enabled` the driver's own (section 2, schedule source). Optionally the
+battery SOC refines that (section 2, SOC layer).
 
 **Origin.** A Python port, for Venus OS, of the protocol work and controller
 behaviour (discovery, login, setpoint, parking) in
@@ -28,7 +29,8 @@ All under `dbus-eltek-flatpack2/` (installed to `/data/etc/dbus-eltek-flatpack2`
 | `flatpack2/shelf.py` | `ShelfManager`: unit registry, login, enumeration, polls, setpoint, park, fail-safe write. Pure; the clock is injected. |
 | `flatpack2/store.py` | `UnitStore`: serial to CAN id, serial to fail-safe voltage, lifetime write count. JSON, atomic. |
 | `flatpack2/control.py` | `ControlPolicy`: charge window + DVCC link to (voltage, current, park). Pure. |
-| `flatpack2/window.py` | `WindowController`: mode, override and ESS schedule to open/closed with a reason and the open slot's target SOC. Pure. |
+| `flatpack2/window.py` | `WindowController`: mode, override and charge schedule to open/closed with a reason and the open slot's target SOC. Pure. |
+| `flatpack2/schedule.py` | Schedule source: ESS's slots or the driver's own, and Automatic's switch between them. Pure. |
 | `flatpack2/soc.py` | Optional SOC layer: `SocController` turns window, SOC and currents into a `SocDirective` (charge, maintain, park or legacy). Pure. |
 | `flatpack2/driver.py` | Wires transport, shelf, policy, window; 100 ms tick; link supervision; 1 Hz publish. No GLib. |
 | `flatpack2/dbusservice.py` | velib glue: published paths, localsettings, ESS schedule monitor. `build_paths` is pure. |
@@ -50,8 +52,8 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    window (`override_on`) whatever the schedule says. Overrides last
    `/Control/OverrideTimeout` seconds (0 = until changed), are not persisted,
    and need no clock.
-3. **Window** from the ESS "scheduled charge" slots (`/Settings/CGwacs/BatteryLife/Schedule/Charge/0..4`):
-   - schedule unreadable (settings missing, restarting): park, `schedule_unavailable`;
+3. **Window** from the schedule source's slots: ESS's "scheduled charge" slots (`/Settings/CGwacs/BatteryLife/Schedule/Charge/0..4`), or the driver's own (`/Settings/Schedule/0..4`, section 2, schedule source):
+   - schedule unreadable (settings missing, restarting, or Automatic not yet decided): park, `schedule_unavailable`;
    - no enabled slot: park, `no_schedule`;
    - wall clock earlier than 2025 (no NTP yet): park, `clock_invalid`;
    - outside every slot: park, `schedule_closed`; inside one: open, `schedule_open`.
@@ -66,7 +68,7 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    replaces "window open" with an action and does not touch rules 1 and 2:
    - mode off, override off: parked as above (`/Soc/State` parked);
    - override on: DVCC charge as above (`manual_override`);
-   - ESS "Keep batteries charged": charge at any time (`keep_charged`), whatever
+   - ESS "Keep batteries charged" (ESS source only): charge at any time (`keep_charged`), whatever
      the schedule and SOC; DVCC limits apply as for any charge;
    - SOC invalid (missing, NaN, outside 0..100): `fail_safe`, rule 3's window
      and DVCC as without the feature. This is the deliberate policy: an open
@@ -74,7 +76,7 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
      the SOC layer was doing; a closed window parks, even during min-SOC
      maintenance;
    - schedule window open: target 100 is never reached (`full_charge`, charge
-     for the whole window). The target is the slot's, or the ESS minimum SOC
+     for the whole window). The target is the slot's, or the minimum SOC
      if that is higher. Below it, charge (`scheduled_charging`).
      "Reached" latches at SOC >= target and clears at SOC <= target - `ScheduledHysteresis`,
      or when the window or its target (including the minimum) changes. Reached: *Stop* parks
@@ -82,15 +84,16 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
      target + `ScheduledHysteresis` it parks (`soc_above_band`) and regulates again
      once SOC is back inside the band. That bounds the SOC if the battery current
      is stuck;
-   - window closed, ESS minimum SOC valid. *Stop*: SOC < minimum - `MinSocHysteresis`
+   - window closed, minimum SOC valid. *Stop*: SOC < minimum - `MinSocHysteresis`
      charges until SOC >= minimum (`min_soc_recovery`), then parks
      (`min_soc_restored`) until SOC >= minimum + `MinSocExitMargin` (it keeps that
      state, and restarts recovery below minimum - hysteresis). *Maintain* has no
      hysteresis or latch, so it also works straight after a restart: SOC < minimum
      charges (`min_soc_recovery`); minimum <= SOC < minimum + `MinSocExitMargin`
      regulates (`min_soc_maintenance`); above that, parked for the window's reason.
-     A window opening takes priority. The minimum is ESS's own: BatteryLife's active
-     limit when published, else the *Minimum SOC* setting;
+     A window opening takes priority. With the ESS source the minimum is ESS's
+     own: BatteryLife's active limit when published, else the *Minimum SOC*
+     setting; with the internal source it is `/Settings/Schedule/MinSoc`;
    - otherwise parked for the window's reason.
 
    **Maintain** holds the SOC by regulating the battery current (system
@@ -133,6 +136,46 @@ A parked shelf is commanded 43.7 V / 0 A, and each unit gets a park frame
 (45.6 V standby) every 3.5 s. Parking is not latched: a unit resumes about 5 s
 after the last keepalive. Parking never touches the EEPROM. Released units get
 three release frames, 1 s apart.
+
+**Schedule source** (only with `[soc] enabled = true`; otherwise ESS's schedule
+alone is used). `/Settings/Schedule/Source` picks where rule 3's slots and the
+minimum SOC come from:
+
+- **0 ESS** (default): ESS's slots, minimum SOC, BatteryLife limit and "Keep
+  batteries charged", as above.
+- **1 internal**: the driver's own five slots, `/Settings/Schedule/<0..4>/`, and
+  `/Settings/Schedule/MinSoc`. Nothing is taken from ESS: not its slots, minimum
+  SOC, BatteryLife limit or "Keep batteries charged". Each slot has `Day`
+  (-1 disabled, the default; 0 Sunday to 6 Saturday; 7 every day; 8 weekdays;
+  9 weekend; 10 or 11 the 1st of each month), `Start` (seconds after local
+  midnight), `Duration` (seconds, at most 86400) and `Soc` (target in %, default
+  100 = charge for the whole slot). The first open slot in list order gives the
+  target, raised to `MinSoc` if that is higher. Outside the slots the shelf
+  recovers to `MinSoc` (0 = off). All values are integers.
+- **2 automatic**: systemcalc's `com.victronenergy.system /Control/ScheduledChargeStatus`
+  decides. 1 = no ESS; 0, 3 or 4 = ESS present; any other value (2 = no SOC, or
+  missing) = cannot tell, so the last answer is kept. ESS present is followed at
+  once. The internal schedule is used only after 60 s of continuous "no ESS"
+  (the status also reads 1 briefly while the Multi starts). Until the first
+  answer the shelf parks (`schedule_unavailable`) and the source is `detecting`.
+  The ESS schedule settings are not used for this: systemcalc creates them even
+  without ESS.
+
+`/Control/ScheduleSource` (read-only) shows the source in use: `ess`, `internal`
+or `detecting`.
+
+The stop/maintain modes and hysteresis settings (`/Settings/Soc/*`) apply to both
+sources. `/Mode` off and `/Control/Override` still win over either schedule. DVCC
+must still be on, and its limits and the config limits still apply. DVCC works
+without ESS.
+
+The internal schedule controls only the rectifiers. It does not control the
+inverter/charger: with ESS active and the source internal, ESS still runs its own
+schedule and may discharge the battery while the shelf charges. There is no
+AllowDischarge in internal slots.
+
+Slot values apply one by one as written, so set `Day` last (or set it to -1 while
+editing a slot).
 
 ## 3. Frame rules (match upstream)
 
@@ -197,8 +240,10 @@ Unknown sections or keys are errors. `interface` and `max_current_a` must be set
 | `[failsafe] readback` | true | Read the EEPROM default before writing. |
 | `[soc] enabled` | false | SOC-aware control (section 2). false: no extra monitors, settings or paths; behaviour as without it. |
 
-Everything else about the SOC layer is a GX setting (section 6). The target and
-minimum SOC are never configured here: they are ESS's.
+Everything else about the SOC layer is a GX setting (section 6), including the
+schedule source and the driver's own slots. ESS's target and minimum SOC are
+never configured here: they are set in the ESS menus, unless the internal source
+is chosen (section 2).
 
 `--interface` and `--simulate` supply the interface themselves. Config errors
 and an unset interface log and wait 60 s before exiting, so daemontools does not
@@ -211,7 +256,7 @@ Service `com.victronenergy.alternator.eltek_<ifname>`, ProductId `0xB091`
 Device instance from `ClassAndVrmInstance` (default `alternator:40`).
 Persisted under `/Settings/Devices/eltek_flatpack2_<ifname>/`: instance,
 `CustomName`, `Mode`, `ChargeCurrentLimit`, `AppliedMaxCurrent`, `EnergyOut`, `OverrideTimeout`
-and, with `[soc] enabled`, `Soc/*`.
+and, with `[soc] enabled`, `Soc/*` and `Schedule/*`.
 
 Writable: `/Mode` (1 on, 4 off), `/CustomName`, `/Settings/ChargeCurrentLimit`
 (0..`max_current_a`), `/Link/NetworkMode`, `/Link/ChargeVoltage`,
@@ -226,6 +271,17 @@ With an unchanged config, a limit lowered at runtime is kept.
 With `[soc] enabled` also `/Settings/Soc/ScheduledMode` and `/Settings/Soc/MinSocMode`
 (0 stop, 1 maintain; default 0) and `/Settings/Soc/ScheduledHysteresis` (default 5 %),
 `MinSocHysteresis` (3 %), `MinSocExitMargin` (3 %), each 1..20.
+
+With `[soc] enabled` also the schedule settings (integers; section 2, schedule source):
+
+- `/Settings/Schedule/Source`: 0 ESS (default), 1 internal, 2 automatic.
+- `/Settings/Schedule/MinSoc`: 0..100, default 0 (off).
+- `/Settings/Schedule/<0..4>/Day`: -1..11, default -1 (disabled).
+- `/Settings/Schedule/<0..4>/Start`: seconds after local midnight, 0..86399.
+- `/Settings/Schedule/<0..4>/Duration`: seconds, 0..86400.
+- `/Settings/Schedule/<0..4>/Soc`: target %, 0..100, default 100.
+
+All of them are writable on D-Bus and MQTT.
 
 Read-only:
 
@@ -245,9 +301,12 @@ Read-only:
 /Units/Count /Units/NotShown
 /Soc/State /Soc/Reason /Soc/Actual /Soc/Target /Soc/Minimum
 /Soc/NetCurrent /Soc/TargetNetCurrent /Soc/CommandedCurrent /Soc/Maintaining   (only with [soc] enabled)
+/Control/ScheduleSource                                                        (only with [soc] enabled)
 /Units/<0..3>/{Serial,Id,Online,Voltage,Current,AcVoltage,TempIntake,TempExhaust,
                State,Warnings,Alarms,AlarmText,MaxCurrent,Model,PartNumber,Parked}
 ```
+
+`/Control/ScheduleSource` is `ess`, `internal` or `detecting` (section 2).
 
 `/Control/Source` is `dvcc`, `startup`, `dvcc_lost`, `zero_current` or a
 window reason (`mode_off`, `override_off`, `schedule_closed`,
@@ -269,9 +328,12 @@ target SOC, 4 minimum SOC recovery, 5 maintaining minimum SOC, 6 full charge,
 (BatteryLife's active limit, or the *Minimum SOC* setting in the "without BatteryLife"
 modes; none in Keep batteries charged) and `/Control/EssState` (9 = Keep batteries
 charged), and `com.victronenergy.settings`
-`/Settings/CGwacs/BatteryLife/MinimumSocLimit` as the minimum when no active limit is published,
-plus the open slot's `Soc` from the schedule. Only the stop/maintain modes and
-hysteresis margins are new settings.
+`/Settings/CGwacs/BatteryLife/MinimumSocLimit` as the minimum when no active limit is published
+(ESS source only), plus the open slot's `Soc` from the active schedule source.
+With the Automatic source, `com.victronenergy.system` `/Control/ScheduledChargeStatus`
+says whether ESS is present (section 2).
+The stop/maintain modes, the hysteresis margins and the schedule settings
+(`/Settings/Schedule/*`) are the new settings.
 
 ## 7. Safety invariants
 
@@ -279,7 +341,8 @@ hysteresis margins are new settings.
    The shelf clamps again, last, so a bad config cannot defeat the floor.
 2. No commanded current above `max_current_a` or `/Settings/ChargeCurrentLimit`;
    NaN, inf and negatives never reach the bus.
-3. Anything uncertain parks: unreadable schedule, bad clock, lost or missing DVCC.
+3. Anything uncertain parks: unreadable schedule, a schedule source not yet decided
+   (Automatic before its first answer), bad clock, lost or missing DVCC.
    Invalid SOC does not park by itself: the SOC layer reverts to the window and
    DVCC behaviour (`fail_safe`), as without the feature. An invalid current only
    blocks *Maintain* the same way.
@@ -315,6 +378,10 @@ questions:
 - SOC layer (not tested on hardware): the sign of `/Dc/Battery/Current` (+ = charging)
   on the real system, and that maintain holds it at ~0 with real DC loads, and
   with an inverter discharging if ESS ever allows it.
+- Schedule source (not tested on hardware): that `ScheduledChargeStatus` reads 1 with
+  no ESS and 0, 3 or 4 with ESS on the real system; that Automatic switches to the
+  internal slots after 60 s without ESS, and back at once; and that the internal
+  slots open and close the shelf at the set times.
 - Regulator tuning (10 s filter, 0.1 gain, ramp limit) on real DC loads: hunting,
   overshoot, and the idle and release thresholds.
 
