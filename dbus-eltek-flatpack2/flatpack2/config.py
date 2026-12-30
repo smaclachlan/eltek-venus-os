@@ -33,6 +33,7 @@ _KEYS = {
     "can": {"interface"},
     "limits": {"max_voltage_v", "max_current_a", "park_on_zero_current"},
     "failsafe": {"voltage", "readback"},
+    "soc": {"enabled"},
 }
 
 #: A CAN interface spec: a netdev name or ``driver:<name>``. No leading '-'
@@ -69,6 +70,8 @@ class Config:
     failsafe_v: float = protocol.VOLTAGE_MIN_V
     #: Read the EEPROM default back before writing (verified on a Flatpack2 HE).
     readback: bool = True
+    #: SOC-aware control (docs/ARCHITECTURE.md): off = behaviour without the feature.
+    soc_enabled: bool = False
 
     @property
     def shelf(self) -> ShelfConfig:
@@ -89,7 +92,7 @@ def _read(paths: List[str]) -> configparser.ConfigParser:
         except configparser.MissingSectionHeaderError as exc:
             raise ConfigError(
                 f"{path}, line {exc.lineno}: key outside any section. Put keys under "
-                "their [can], [limits] or [failsafe] section header.") from exc
+                "their [can], [limits], [failsafe] or [soc] section header.") from exc
         except configparser.Error as exc:
             raise ConfigError(f"{path}: {exc}") from exc
     return parser
@@ -164,7 +167,8 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True,
             raise ConfigError(f"[failsafe] voltage must be 'off' or within "
                               f"{protocol.VOLTAGE_MIN_V}..{limits.max_voltage_v} V "
                               "([limits] max_voltage_v)")
-    return Config(interface, limits, failsafe_v, boolean("failsafe", "readback"))
+    return Config(interface, limits, failsafe_v, boolean("failsafe", "readback"),
+                  boolean("soc", "enabled"))
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None,

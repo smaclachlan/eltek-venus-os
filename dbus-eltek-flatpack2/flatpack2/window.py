@@ -7,20 +7,21 @@ All datetimes are *naive local* wall-clock times (Venus local time). DST
 transitions are deliberately not handled: a window may be an hour early or
 late on the two changeover days a year.
 """
-import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 
-log = logging.getLogger(__name__)
-
 DAY_SECONDS = 86400
-HORIZON = timedelta(days=8)
+# Monthly slots (the 1st) need a horizon longer than a month.
+HORIZON = timedelta(days=32)
 
 # Victron schedule day encoding.
 DAY_EVERY = 7
 DAY_WEEKDAYS = 8
 DAY_WEEKEND = 9
+DAY_MONTHLY = 10  # day >= 10 = monthly, on the 1st (gui-v2 writes 11)
+
+DEFAULT_SOC = 100
 
 OVERRIDE_AUTO = 0
 OVERRIDE_ON = 1
@@ -39,14 +40,14 @@ REASON_CLOCK_INVALID = "clock_invalid"
 #: yet after boot): the schedule is then treated as closed.
 MIN_VALID_YEAR = 2025
 
-_warned_days = set()  # type: set
-
 
 @dataclass(frozen=True)
 class ScheduleSlot:
     day: int
     start_s: int      # seconds after local midnight
     duration_s: int
+    soc: int = DEFAULT_SOC          # ESS target SOC for the window (>= 100: until it ends)
+    allow_discharge: int = 0
 
 
 @dataclass(frozen=True)
@@ -56,10 +57,13 @@ class WindowState:
     next_change: Optional[datetime] = None
     override_mode: int = OVERRIDE_AUTO
     override_expires: Optional[datetime] = None
+    #: SOC target of the first open slot; only set when reason is schedule_open.
+    target_soc: Optional[int] = None
 
 
-def _day_matches(day: int, vday: int) -> bool:
-    """vday: Victron weekday, Sunday=0 .. Saturday=6."""
+def _day_matches(day: int, d: date) -> bool:
+    """Does schedule day code ``day`` select calendar date ``d``?"""
+    vday = (d.weekday() + 1) % 7  # Victron weekday, Sunday=0 .. Saturday=6
     if 0 <= day <= 6:
         return day == vday
     if day == DAY_EVERY:
@@ -68,9 +72,8 @@ def _day_matches(day: int, vday: int) -> bool:
         return 1 <= vday <= 5
     if day == DAY_WEEKEND:
         return vday in (0, 6)
-    if day >= 10 and day not in _warned_days:
-        _warned_days.add(day)
-        log.warning("schedule day %d (monthly/unsupported) treated as disabled", day)
+    if day >= DAY_MONTHLY:
+        return d.day == 1
     return False
 
 
@@ -87,18 +90,17 @@ def _start_s(slot: ScheduleSlot) -> int:
 
 def slot_enabled(slot: ScheduleSlot) -> bool:
     """True if the slot can ever open (valid day, start, positive duration)."""
-    if not _valid(slot):
-        return False
-    return slot.day <= DAY_WEEKEND or _day_matches(slot.day, 0)  # logs once for >= 10
+    return _valid(slot)
 
 
 def slot_is_open(slot: ScheduleSlot, now: datetime) -> bool:
     if not slot_enabled(slot):
         return False
     dur = timedelta(seconds=min(slot.duration_s, DAY_SECONDS))
+    # A window lasts at most 24 h, so it started today or yesterday.
     for back in (0, 1):
         d = now.date() - timedelta(days=back)
-        if not _day_matches(slot.day, (d.weekday() + 1) % 7):
+        if not _day_matches(slot.day, d):
             continue
         start = datetime(d.year, d.month, d.day) + timedelta(seconds=_start_s(slot))
         if start <= now < start + dur:
@@ -106,21 +108,31 @@ def slot_is_open(slot: ScheduleSlot, now: datetime) -> bool:
     return False
 
 
+def slot_target_soc(slot: ScheduleSlot) -> int:
+    """The slot's target SOC clamped to 0..100; anything not an int -> 100."""
+    v = slot.soc
+    if isinstance(v, bool) or not isinstance(v, int):
+        return DEFAULT_SOC
+    return max(0, min(100, v))
+
+
 def _any_open(slots: List[ScheduleSlot], now: datetime) -> bool:
     return any(slot_is_open(s, now) for s in slots)
 
 
 def next_change(slots: List[ScheduleSlot], now: datetime) -> Optional[datetime]:
-    """Next time the combined open/closed state flips, within 8 days, else None."""
+    """Next time the combined open/closed state flips, within HORIZON, else None."""
     live = [s for s in slots if slot_enabled(s)]
     if not live:
         return None
     cands = set()
     base = now.date()
-    for off in range(-1, 10):
+    for off in range(-1, HORIZON.days + 2):
         d = base + timedelta(days=off)
         midnight = datetime(d.year, d.month, d.day)
         for s in live:
+            if not _day_matches(s.day, d):
+                continue  # edges only come from days the slot starts on
             start = midnight + timedelta(seconds=_start_s(s))
             end = start + timedelta(seconds=min(s.duration_s, DAY_SECONDS))
             for t in (start, end):
@@ -161,8 +173,9 @@ class WindowController:
             self._override, self._expires = OVERRIDE_AUTO, None
         ov, exp = self._override, self._expires
 
-        def state(open_: bool, reason: str, nxt: Optional[datetime]) -> WindowState:
-            return WindowState(open_, reason, nxt, ov, exp)
+        def state(open_: bool, reason: str, nxt: Optional[datetime],
+                  target_soc: Optional[int] = None) -> WindowState:
+            return WindowState(open_, reason, nxt, ov, exp, target_soc)
 
         if not self._mode_on:
             return state(False, REASON_MODE_OFF, None)
@@ -182,4 +195,5 @@ class WindowController:
         nxt = next_change(live, now)
         if not _any_open(live, now):
             return state(False, REASON_SCHEDULE_CLOSED, nxt)
-        return state(True, REASON_SCHEDULE_OPEN, nxt)
+        first = next(s for s in live if slot_is_open(s, now))  # list order, as Victron
+        return state(True, REASON_SCHEDULE_OPEN, nxt, slot_target_soc(first))

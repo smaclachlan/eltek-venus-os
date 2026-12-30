@@ -13,6 +13,7 @@ Link recovery runs the blocking ``ip`` commands through an injected ``executor``
 (the entry script supplies a worker thread that hands the result back on the
 mainloop), so the mainloop never waits on a subprocess.
 """
+import dataclasses
 import logging
 from datetime import datetime
 from typing import Any, Callable, List, Optional
@@ -21,6 +22,7 @@ from .control import ControlPolicy, Decision
 from .guard import RateLimitedLog, RepeatedCondition
 from .link import LinkConfigurator
 from .shelf import ShelfManager, ShelfSnapshot
+from .soc import SocController, SocDirective, SocInputs, SocSettings
 from .transport import CanTransport, SocketCanTransport, TransportError
 from .window import ScheduleSlot, WindowController, WindowState
 
@@ -44,8 +46,10 @@ def run_inline(work: Callable[[], Any], done: Callable[[Any], None]) -> None:
     done(result)
 
 
-#: publisher(snapshot, decision, now, window_state)
-Publisher = Callable[[ShelfSnapshot, Decision, float, WindowState], None]
+#: publisher(snapshot, decision, now, window_state, soc_directive); the directive
+#: is None when the SOC feature is off.
+Publisher = Callable[[ShelfSnapshot, Decision, float, WindowState, Optional[SocDirective]],
+                     None]
 
 
 class LinkSupervisor:
@@ -105,7 +109,10 @@ class Driver:
                  on_reopen: Optional[Callable[[], None]] = None,
                  wall_clock: Callable[[], datetime] = datetime.now,
                  executor: Executor = run_inline,
-                 on_link_down: Optional[Callable[[], None]] = None) -> None:
+                 on_link_down: Optional[Callable[[], None]] = None,
+                 soc: Optional[SocController] = None,
+                 soc_inputs: Callable[[], SocInputs] = SocInputs,
+                 soc_settings: Callable[[], SocSettings] = SocSettings) -> None:
         self.transport = transport
         self.shelf = shelf
         self.policy = policy
@@ -120,6 +127,10 @@ class Driver:
         #: script removes its I/O watch here.
         self.on_link_down = on_link_down
         self.executor = executor
+        #: SOC-aware control; None = the feature is off.
+        self.soc = soc
+        self.soc_inputs = soc_inputs
+        self.soc_settings = soc_settings
         self._errors = RateLimitedLog(log)
         self._link_lost = RepeatedCondition(log)
         self._recovering = False
@@ -127,6 +138,7 @@ class Driver:
         self.decision = None  # type: Optional[Decision]
         self._last_park = None  # type: Optional[bool]    # for the transition log
         self.window_state = None  # type: Optional[WindowState]
+        self.soc_directive = None  # type: Optional[SocDirective]
         self._last_publish = None  # type: Optional[float]
         self._next_recover = 0.0
 
@@ -191,8 +203,15 @@ class Driver:
         self.window.set_mode_on(self.mode_on())
         state = self.window.evaluate(self.wall_clock())
         self.window_state = state
-        self.decision = self.policy.decide(now, self.user_limit(),
-                                           window=state)
+        user_limit = self.user_limit()
+        directive = None  # type: Optional[SocDirective]
+        if self.soc is not None:
+            inputs = dataclasses.replace(self.soc_inputs(),
+                                         eltek_current_a=self.shelf.total_current_a(now))
+            directive = self.soc.evaluate(now, state, inputs, self.soc_settings(),
+                                          self.policy.current_cap(now, user_limit))
+        self.soc_directive = directive
+        self.decision = self.policy.decide(now, user_limit, window=state, soc=directive)
         self.shelf.set_output(self.decision.voltage_v, self.decision.current_a)
         if self.decision.park != self._last_park:
             log.info("%s: %s", "parked" if self.decision.park else "released",
@@ -205,7 +224,8 @@ class Driver:
         if self._last_publish is None or now - self._last_publish >= PUBLISH_INTERVAL_S:
             self._last_publish = now
             try:
-                self.publisher(self.shelf.snapshot(now), self.decision, now, state)
+                self.publisher(self.shelf.snapshot(now), self.decision, now, state,
+                               directive)
             except Exception:
                 # D-Bus trouble must never stop the control loop.
                 self._errors.error("publish", "publish failed")

@@ -53,12 +53,78 @@ def test_disabled_days(day):
     assert DAY == 86400
 
 
-def test_monthly_logged_once(caplog):
-    w._warned_days.discard(10)
+def test_monthly_matches_first_of_month_only():
+    s = ScheduleSlot(11, 10 * H, H)
+    first = datetime(2027, 1, 1)
+    assert slot_is_open(s, first + timedelta(hours=10, minutes=30))
+    assert not slot_is_open(s, first + timedelta(days=1, hours=10, minutes=30))
+    assert not slot_is_open(s, datetime(2026, 12, 31, 10, 30))
+    assert slot_is_open(ScheduleSlot(10, 0, H), first + timedelta(minutes=30))  # >= 10 all monthly
+
+
+def test_monthly_overnight_runs_into_the_second():
+    s = ScheduleSlot(11, 23 * H, 6 * H)
+    assert slot_is_open(s, datetime(2027, 1, 1, 23, 30))
+    assert slot_is_open(s, datetime(2027, 1, 2, 4, 59))
+    assert not slot_is_open(s, datetime(2027, 1, 2, 5, 0))
+    assert not slot_is_open(s, datetime(2027, 1, 31, 23, 30))
+    assert slot_is_open(s, datetime(2027, 3, 1, 23, 30))
+    assert slot_is_open(s, datetime(2027, 3, 2, 1, 0))  # month ends differ: Feb has 28 days
+
+
+def test_monthly_next_change_beyond_old_horizon():
+    s = ScheduleSlot(11, 2 * H, 3 * H)
+    now = datetime(2026, 12, 2, 12, 0)
+    assert next_change([s], now) == datetime(2027, 1, 1, 2, 0)        # 30 days ahead
+    assert next_change([s], datetime(2027, 1, 1, 3, 0)) == datetime(2027, 1, 1, 5, 0)
+    assert next_change([s], datetime(2027, 1, 1, 5, 0)) == datetime(2027, 2, 1, 2, 0)
+
+
+def test_monthly_controller_open_and_no_warning(caplog):
     caplog.set_level("WARNING")
-    for _ in range(3):
-        slot_is_open(ScheduleSlot(10, 0, H), at(0, 0, 30))
-    assert len([r for r in caplog.records if "monthly" in r.message]) == 1
+    c = WindowController()
+    c.set_schedule([ScheduleSlot(11, 0, H)])
+    st = c.evaluate(datetime(2027, 1, 1, 0, 30))
+    assert st.open and st.reason == w.REASON_SCHEDULE_OPEN
+    assert not c.evaluate(datetime(2027, 1, 2, 0, 30)).open
+    assert not caplog.records
+
+
+def test_negative_day_stays_disabled():
+    assert not slot_is_open(ScheduleSlot(-11, 0, H), datetime(2027, 1, 1, 0, 30))
+
+
+def test_target_soc_first_open_slot_in_list_order():
+    c = WindowController()
+    c.set_schedule([ScheduleSlot(7, 20 * H, H, 90),      # closed at 10:30
+                    ScheduleSlot(7, 10 * H, H, 70),      # first open
+                    ScheduleSlot(7, 10 * H, 2 * H, 40)])
+    st = c.evaluate(at(0, 10, 30))
+    assert st.open and st.target_soc == 70
+    c.set_schedule([ScheduleSlot(7, 10 * H, H, 40), ScheduleSlot(7, 10 * H, H, 70)])
+    assert c.evaluate(at(0, 10, 30)).target_soc == 40
+
+
+def test_target_soc_default_and_clamp():
+    c = WindowController()
+    for soc, want in ((None, 100), (150, 100), (-5, 0), (0, 0), (55, 55), ("x", 100),
+                      (True, 100), (55.5, 100)):
+        c.set_schedule([ScheduleSlot(7, 0, 24 * H, soc)])
+        assert c.evaluate(at(0, 1)).target_soc == want, soc
+    c.set_schedule([ScheduleSlot(7, 0, 24 * H)])
+    assert c.evaluate(at(0, 1)).target_soc == 100
+
+
+def test_target_soc_only_when_schedule_open():
+    c = WindowController()
+    c.set_schedule([ScheduleSlot(7, 10 * H, H, 60)])
+    assert c.evaluate(at(0, 12)).target_soc is None           # closed
+    c.set_override(w.OVERRIDE_ON)
+    assert c.evaluate(at(0, 12)).target_soc is None           # override
+    c.set_override(w.OVERRIDE_AUTO)
+    c.set_mode_on(False)
+    assert c.evaluate(at(0, 10, 30)).target_soc is None       # mode off
+    assert ScheduleSlot(7, 0, H).soc == 100 and ScheduleSlot(7, 0, H).allow_discharge == 0
 
 
 @pytest.mark.parametrize("dur", [0, -60])
@@ -257,8 +323,7 @@ def test_override_and_mode_beat_unknown_schedule():
     assert c.evaluate(CLOSED_T).reason == "mode_off"
 
 
-@pytest.mark.parametrize("slots", [[], [ScheduleSlot(-1, 0, H)], [ScheduleSlot(7, 0, 0)],
-                                   [ScheduleSlot(11, 0, H)]])
+@pytest.mark.parametrize("slots", [[], [ScheduleSlot(-1, 0, H)], [ScheduleSlot(7, 0, 0)]])
 def test_no_enabled_slot_parks_and_an_override_charges(slots):
     c = ctl(slots)
     s = c.evaluate(CLOSED_T)

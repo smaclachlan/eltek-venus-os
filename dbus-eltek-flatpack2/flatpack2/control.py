@@ -18,9 +18,10 @@ NaN, inf, None and negative numbers):
 import logging
 import math
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Tuple
 
 from . import protocol
+from .soc import ACTION_LEGACY, ACTION_MAINTAIN, ACTION_PARK, SocDirective
 from .window import WindowState
 
 log = logging.getLogger(__name__)
@@ -150,28 +151,59 @@ class ControlPolicy:
     def _park(self, source: str, state: int = STATE_OFF, error: int = ERROR_NONE) -> Decision:
         return Decision(MIN_VOLTAGE_V, 0.0, source, state, error, park=True)
 
-    def decide(self, now: float, user_current_limit: float, window: WindowState) -> Decision:
-        if self._started_at is None and _finite(now):
-            self._started_at = now
-        if not window.open:
-            self._low_since = None      # the zero-current timer only runs while open
-            return self._park(window.reason)
-
+    def _dvcc_output(self, now: float,
+                     user_current_limit: float) -> Optional[Tuple[float, float]]:
+        """``(volts, amps)`` DVCC allows now, clamped to the limits and the user
+        limit; ``None`` if the link is not usable."""
         if not (self.link_active(now) and self._link_voltage is not None
                 and self._link_current is not None):
+            return None
+        lim = self.limits
+        user = max(0.0, float(user_current_limit)) if _finite(user_current_limit) \
+            else lim.max_current_a
+        amps = _clamp(min(self._link_current, user), 0.0, lim.max_current_a)
+        volts = _clamp(self._link_voltage, MIN_VOLTAGE_V, lim.max_voltage_v)
+        return volts, amps
+
+    def current_cap(self, now: float, user_current_limit: float) -> Optional[float]:
+        """The DVCC current ``decide`` would use now (``None``: link not usable)."""
+        out = self._dvcc_output(now, user_current_limit)
+        return None if out is None else out[1]
+
+    def decide(self, now: float, user_current_limit: float, window: WindowState,
+               soc: Optional[SocDirective] = None) -> Decision:
+        """``soc`` (if not ``None`` and not legacy) replaces the window's open
+        flag: charge/maintain run the DVCC path, park parks with the SOC reason."""
+        if self._started_at is None and _finite(now):
+            self._started_at = now
+        maintain = False
+        if soc is None or soc.action == ACTION_LEGACY:
+            is_open, why = window.open, window.reason
+        else:
+            is_open, why = soc.action != ACTION_PARK, soc.reason
+            maintain = soc.action == ACTION_MAINTAIN
+        if not is_open:
+            self._low_since = None      # the zero-current timer only runs while open
+            return self._park(why)
+
+        out = self._dvcc_output(now, user_current_limit)
+        if out is None:
             self._low_since = None
             if (self._started_at is not None and _finite(now)
                     and now - self._started_at <= self.limits.startup_grace_s):
                 return self._park(SOURCE_STARTUP)
             return self._park(SOURCE_DVCC_LOST, STATE_FAULT, ERROR_LINK_LOST)
 
-        lim = self.limits
-        user = max(0.0, float(user_current_limit)) if _finite(user_current_limit) \
-            else lim.max_current_a
-        amps = _clamp(min(self._link_current, user), 0.0, lim.max_current_a)
-        volts = _clamp(self._link_voltage, MIN_VOLTAGE_V, lim.max_voltage_v)
+        volts, amps = out
+        if maintain:
+            # The regulator's command, never above what DVCC allows; it may
+            # legitimately be ~0, so the zero-current rule does not apply.
+            wanted = soc.current_a  # type: ignore[union-attr]
+            amps = min(amps, max(0.0, wanted) if _finite(wanted) else 0.0)
+            self._low_since = None
+            return Decision(volts, amps, SOURCE_DVCC, STATE_EXTERNAL_CONTROL)
         d = Decision(volts, amps, SOURCE_DVCC, STATE_EXTERNAL_CONTROL)
-        return self._zero_current_rule(d, now) if lim.park_on_zero_current else d
+        return self._zero_current_rule(d, now) if self.limits.park_on_zero_current else d
 
     def _zero_current_rule(self, d: Decision, now: float) -> Decision:
         """Park while the decided current is ~0, with hysteresis and a minimum dwell."""
