@@ -86,6 +86,7 @@ runtime *charge current limit* to the new value.
 | `[failsafe] voltage` | off | What the rectifiers do when the driver stops: `off` (43.7 V, about 0 A) or a voltage in 43.7..`max_voltage_v` (charge at any hour). |
 | `[failsafe] readback` | true | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
 | `[soc] enabled` | false | SOC-aware control (new, not yet tested on hardware): see ARCHITECTURE.md section 2. The settings are on the GUI's Flatpack2 page. Also enables the schedule source settings (below). |
+| `[soc] schedule_source` | (empty) | Starting value of the schedule source: `ess`, `internal` or `auto`. See [Schedule without ESS](#schedule-without-ess). |
 
 ```ini
 [can]
@@ -213,6 +214,17 @@ source*.
 
 The internal schedule controls only the rectifiers. With ESS active, ESS still
 runs its own schedule and may discharge the battery while the shelf charges.
+
+To choose the source in `config.ini`, set it there and run `restart.sh`:
+
+```ini
+[soc]
+enabled = true
+schedule_source = internal
+```
+
+This is a starting value: the GUI, D-Bus and MQTT can still change the source, and
+that choice is kept over restarts until you edit `schedule_source` again.
 
 With the GUI pages installed, set all of this on the GX display: *Flatpack2 ->
 Schedule source* and *Internal schedule*. Without them, use D-Bus or MQTT.

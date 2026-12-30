@@ -130,6 +130,7 @@ max_voltage_v = 53.2          ; your battery's max charge voltage
 | `[failsafe] voltage` | no | `off` | Voltage the rectifiers revert to when the driver stops: `off` (43.7 V, about 0 A) or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | no | `true` | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
 | `[soc] enabled` | no | `false` | SOC-aware control (not yet tested on hardware). Off: behaviour is unchanged. |
+| `[soc] schedule_source` | no | (empty) | Starting value of `/Settings/Schedule/Source`: `ess`, `internal` or `auto`. Applied when edited; later GUI, D-Bus or MQTT changes are kept. |
 
 Re-run `install.sh`: it removes the hold and starts the service.
 Set the onboard VE.Can port's profile to *Disabled* first. Verify in `dbus-spy` by

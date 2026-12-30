@@ -23,6 +23,8 @@ log = logging.getLogger(__name__)
 SOURCE_ESS = 0
 SOURCE_INTERNAL = 1
 SOURCE_AUTO = 2
+#: The names used for it in config.ini ([soc] schedule_source).
+SOURCE_NAMES = {"ess": SOURCE_ESS, "internal": SOURCE_INTERNAL, "auto": SOURCE_AUTO}
 
 # ---- the source in use, published as /Control/ScheduleSource ----------------
 ACTIVE_ESS = "ess"
