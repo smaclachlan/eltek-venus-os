@@ -275,3 +275,4 @@ corrected.
 | 17 | A parked unit reports "Low Output Voltage" | park a unit; read its alarm bits | Verified; it no longer raises a GX alarm. | 2026-12-18 |
 | 18 | SOC control: `/Dc/Battery/Current` sign (+ = charging); `/Soc/NetCurrent` equals it | section 10 | | |
 | 19 | SOC maintain tuning (10 s filter, gain 0.1, ramp limit) on real DC loads: no hunting, acceptable overshoot, idle and release | section 10, watch `/Soc/CommandedCurrent` | | |
+| 21 | Output voltage accuracy (`[limits] output_offset_v`) | `flatpack2-cli.py sniff` while the current tapers; multimeter at the battery | Partly: one unit commanded 52.40 V held 52.52-52.57 V by its own reading, from 7.9 A down to 3.1 A. Not yet checked with a meter. | 2026-12-30 |

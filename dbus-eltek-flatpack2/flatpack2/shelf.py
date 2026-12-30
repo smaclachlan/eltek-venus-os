@@ -116,6 +116,8 @@ class ShelfConfig:
     failsafe_v: Optional[float] = None
     #: Read the EEPROM default back before writing (verified on a Flatpack2 HE).
     readback: bool = True
+    #: Calibration: real output minus commanded voltage; subtracted from each setpoint.
+    output_offset_v: float = 0.0
     max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
 
 
@@ -249,13 +251,18 @@ class ShelfManager:
         if not _finite(voltage_v) or voltage_v < 0:
             log.warning("set_output: ignoring invalid voltage %r", voltage_v)
             return
-        v = float(voltage_v)
-        if v > self.cfg.max_voltage_v:
+        # From here on v is what is sent: the wanted voltage less the calibration offset.
+        # A shelf that delivers more than it is told gets a lower ceiling, so its real
+        # output stays within max_voltage_v; the command itself never exceeds it either.
+        offset = self.cfg.output_offset_v
+        v = float(voltage_v) - offset
+        ceiling = self.cfg.max_voltage_v - max(0.0, offset)
+        if v > ceiling:
             if not self._clamp_warned:
                 log.warning("set_output: %.2f V above max %.2f V; clamping",
-                            v, self.cfg.max_voltage_v)
+                            v, ceiling)
                 self._clamp_warned = True
-            v = self.cfg.max_voltage_v
+            v = ceiling
         else:
             self._clamp_warned = False
         # Lowest voltage we ever command (docs/ARCHITECTURE.md section 3). Applied last so

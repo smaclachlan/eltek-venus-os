@@ -53,6 +53,7 @@ else
 [limits]
 # max_current_a =
 # max_voltage_v = 53.5
+# output_offset_v = 0
 
 [failsafe]
 # voltage = off
