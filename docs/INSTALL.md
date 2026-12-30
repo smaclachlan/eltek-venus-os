@@ -88,6 +88,12 @@ runtime *charge current limit* to the new value.
 | `[soc] enabled` | false | SOC-aware control (new, not yet tested on hardware): see ARCHITECTURE.md section 2. The settings are on the GUI's Flatpack2 page. Also enables the schedule source settings (below). |
 | `[soc] schedule_source` | (empty) | Starting value of the schedule source: `ess`, `internal` or `auto`. See [Schedule without ESS](#schedule-without-ess). |
 
+To measure `output_offset_v`, set it to 0 first (or add the new difference to the value
+already there). With a multimeter at the battery, compare with `/Control/TargetVoltage`
+while the voltage is steady and the shelf's current is falling, below its limit but not
+0. Example: 52.54 V measured, 52.40 V target: `0.14`. Leave `max_voltage_v` at the real
+limit you want.
+
 ```ini
 [can]
 interface = can1            ; EXAMPLE: pick yours below, never the BMS-Can port
