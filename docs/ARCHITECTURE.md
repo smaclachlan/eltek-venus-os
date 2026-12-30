@@ -40,7 +40,7 @@ All under `dbus-eltek-flatpack2/` (installed to `/data/etc/dbus-eltek-flatpack2`
 | `tools/flatpack2-cli.py` | Commissioning tool: `scan`, `info`, `sniff`, `park`, `release`, `set-default-voltage`, `read-default-voltage`. |
 | `gui-v2-plugin/` | Optional gui-v2 pages (version 0.6.0, installed with `vam`). |
 
-Everything except the seven config keys (section 5) is a constant in code: a
+Everything except the eight config keys (section 5) is a constant in code: a
 wrong timing makes a rectifier fall back or resume charging.
 
 ## 2. Control rules
@@ -180,7 +180,7 @@ editing a slot).
 ## 3. Frame rules (match upstream)
 
 - The setpoint is a broadcast (`0x05FF4004`). The **target** voltage goes in
-  both voltage fields (never the unit's own output); OVP = `max_voltage_v + 2 V`.
+  both voltage fields, less `output_offset_v` (never the unit's own output); OVP = `max_voltage_v + 2 V`.
 - Per-unit current = decided total / logged-in unparked units, capped by each
   unit's reported capability (and 41.7 A), and **floored at 0.1 A**. Upstream
   never sends 0 A or `FF FF`; "no output" is expressed by parking.
@@ -236,6 +236,7 @@ Unknown sections or keys are errors. `interface` and `max_current_a` must be set
 | `[limits] max_current_a` | empty, **required** | Lowest rating of the DC cabling, fuse or busbar. |
 | `[limits] max_voltage_v` | 53.5 | Hard ceiling on any commanded voltage (<= 57.6). |
 | `[limits] park_on_zero_current` | false | Park when the decided current is ~0 (section 2). |
+| `[limits] output_offset_v` | 0 | Calibration, -0.3..0.3 V: measured battery voltage minus `/Control/TargetVoltage`. Subtracted from each setpoint sent, never above `max_voltage_v`. |
 | `[failsafe] voltage` | off | `off` or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | true | Read the EEPROM default before writing. |
 | `[soc] enabled` | false | SOC-aware control (section 2). false: no extra monitors, settings or paths; behaviour as without it. |

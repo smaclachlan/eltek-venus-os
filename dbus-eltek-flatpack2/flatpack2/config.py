@@ -27,11 +27,13 @@ RESTART_MS = 100
 MAX_UNITS = 4
 #: Over-voltage shutdown sits this far above the maximum charge voltage.
 OVP_MARGIN_V = 2.0
+#: Largest accepted [limits] output_offset_v, either way: more is a fault, not calibration.
+MAX_OUTPUT_OFFSET_V = 0.3
 
 #: section -> allowed keys.
 _KEYS = {
     "can": {"interface"},
-    "limits": {"max_voltage_v", "max_current_a", "park_on_zero_current"},
+    "limits": {"max_voltage_v", "max_current_a", "park_on_zero_current", "output_offset_v"},
     "failsafe": {"voltage", "readback"},
     "soc": {"enabled"},
 }
@@ -72,12 +74,15 @@ class Config:
     readback: bool = True
     #: SOC-aware control (docs/ARCHITECTURE.md): off = behaviour without the feature.
     soc_enabled: bool = False
+    #: Calibration: real shelf output minus commanded voltage.
+    output_offset_v: float = 0.0
 
     @property
     def shelf(self) -> ShelfConfig:
         return ShelfConfig(max_voltage_v=self.limits.max_voltage_v,
                            ovp_voltage_v=self.limits.max_voltage_v + OVP_MARGIN_V,
-                           failsafe_v=self.failsafe_v, readback=self.readback)
+                           failsafe_v=self.failsafe_v, readback=self.readback,
+                           output_offset_v=self.output_offset_v)
 
 
 def _read(paths: List[str]) -> configparser.ConfigParser:
@@ -157,6 +162,11 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True,
     if limits.max_voltage_v > protocol.VOLTAGE_MAX_V:
         raise ConfigError(f"[limits] max_voltage_v must be <= {protocol.VOLTAGE_MAX_V}")
 
+    offset_v = number("limits", "output_offset_v", 0.0)
+    if not abs(offset_v) <= MAX_OUTPUT_OFFSET_V:        # also catches NaN
+        raise ConfigError(f"[limits] output_offset_v must be within "
+                          f"-{MAX_OUTPUT_OFFSET_V}..{MAX_OUTPUT_OFFSET_V} V")
+
     fs = raw.get("failsafe", {})
     text = fs.get("voltage", "").lower()
     failsafe_v = protocol.VOLTAGE_MIN_V
@@ -168,7 +178,7 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True,
                               f"{protocol.VOLTAGE_MIN_V}..{limits.max_voltage_v} V "
                               "([limits] max_voltage_v)")
     return Config(interface, limits, failsafe_v, boolean("failsafe", "readback"),
-                  boolean("soc", "enabled"))
+                  boolean("soc", "enabled"), offset_v)
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None,

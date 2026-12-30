@@ -82,6 +82,7 @@ runtime *charge current limit* to the new value.
 | `[limits] max_current_a` | empty | **Required.** Lowest rating of the DC cabling, fuse or busbar. |
 | `[limits] max_voltage_v` | 53.5 | Ceiling on any commanded voltage: your battery's max charge voltage. |
 | `[limits] park_on_zero_current` | false | Park when the requested current is ~0. Leave false: some BMSs (e.g. Pylontech) ask for 0 A when full and while balancing. |
+| `[limits] output_offset_v` | 0 | Calibration, -0.3..0.3 V: measured battery voltage minus `/Control/TargetVoltage`. Subtracted from each setpoint sent, never above `max_voltage_v`. |
 | `[failsafe] voltage` | off | What the rectifiers do when the driver stops: `off` (43.7 V, about 0 A) or a voltage in 43.7..`max_voltage_v` (charge at any hour). |
 | `[failsafe] readback` | true | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
 | `[soc] enabled` | false | SOC-aware control (new, not yet tested on hardware): see ARCHITECTURE.md section 2. The settings are on the GUI's Flatpack2 page. Also enables the schedule source settings (below). |

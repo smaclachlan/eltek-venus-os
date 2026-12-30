@@ -305,6 +305,22 @@ def test_output_voltage_floor_43_7():
 
 # ---------------------------------------------------------------- staleness
 
+@pytest.mark.parametrize("offset,target,sent", [
+    (0.0, 52.4, 52.4),
+    (0.14, 52.4, 52.26),            # the shelf delivers too much: command less
+    (0.14, 53.0, 52.26),            # the real output, not just the command, stays at max
+    (-0.14, 52.0, 52.14),           # delivers too little: command more
+    (-0.14, 52.4, 52.4),            # never above max_voltage_v
+    (0.14, 43.7, 43.7),             # never below the floor
+])
+def test_output_offset_is_subtracted_within_the_limits(offset, target, sent):
+    m, _ = online_shelf(max_voltage_v=52.4, ovp_voltage_v=54.4, output_offset_v=offset)
+    m.set_output(target, 20.0)
+    (f,) = tick_frames(m, 1.0, 0x05FF4004)
+    _, field2, volts, ovp = sp(f)
+    assert (field2, volts, ovp) == pytest.approx((sent, sent, 54.4))
+
+
 def test_staleness_and_carrying_split():
     m, _ = online_shelf(2)
     m.set_output(52.0, 40.0)

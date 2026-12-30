@@ -297,3 +297,4 @@ corrected.
 | 18 | SOC control: `/Dc/Battery/Current` sign (+ = charging); `/Soc/NetCurrent` equals it | section 10 | | |
 | 19 | SOC maintain tuning (10 s filter, gain 0.1, ramp limit) on real DC loads: no hunting, acceptable overshoot, idle and release | section 10, watch `/Soc/CommandedCurrent` | | |
 | 20 | Schedule source: `ScheduledChargeStatus` reads 1 with no ESS and 0/3/4 with ESS; Automatic switches to the internal slots after 60 s without ESS, and back at once; internal slots open and close the shelf on time | section 10, Source 0, 1 and 2 with ESS on and off; `/Control/ScheduleSource`, `/Control/WindowReason` | | |
+| 21 | Output voltage accuracy (`[limits] output_offset_v`) | `flatpack2-cli.py sniff` while the current tapers; multimeter at the battery | Partly: one unit commanded 52.40 V held 52.52-52.57 V by its own reading, from 7.9 A down to 3.1 A. Not yet checked with a meter. | 2026-12-30 |

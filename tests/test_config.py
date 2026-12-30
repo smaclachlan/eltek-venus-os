@@ -155,3 +155,11 @@ def test_soc_bad_value_and_unknown_key(tmp_path):
         load_with(tmp_path, "[soc]\nenabled = maybe\n")
     with pytest.raises(config.ConfigError, match="unknown key 'target'"):
         load_with(tmp_path, "[soc]\ntarget = 80\n")
+
+
+def test_output_offset(tmp_path):
+    assert load_defaults().shelf.output_offset_v == 0.0
+    assert load_with(tmp_path, "[limits]\noutput_offset_v = 0.14\n").shelf.output_offset_v == 0.14
+    for bad in ("0.31", "-0.31", "nan", "inf", "x"):
+        with pytest.raises(config.ConfigError, match="output_offset_v"):
+            load_with(tmp_path, f"[limits]\noutput_offset_v = {bad}\n")

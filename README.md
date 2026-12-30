@@ -126,6 +126,7 @@ max_voltage_v = 53.2          ; your battery's max charge voltage
 | `[limits] max_current_a` | yes | empty | Lowest rating of the DC cabling, fuse or busbar. |
 | `[limits] max_voltage_v` | no | `53.5` | Ceiling on any commanded voltage (at most 57.6). |
 | `[limits] park_on_zero_current` | no | `false` | Park when the requested current is about 0. |
+| `[limits] output_offset_v` | no | 0 | Calibration, -0.3..0.3 V: measured battery voltage minus `/Control/TargetVoltage`. Subtracted from each setpoint sent, never above `max_voltage_v`. |
 | `[failsafe] voltage` | no | `off` | Voltage the rectifiers revert to when the driver stops: `off` (43.7 V, about 0 A) or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | no | `true` | Read each unit's EEPROM default before writing (verified on a Flatpack2 HE unit). A unit that does not answer falls back to the unit store. |
 | `[soc] enabled` | no | `false` | SOC-aware control (not yet tested on hardware). Off: behaviour is unchanged. |
@@ -208,12 +209,24 @@ in [docs/COMMISSIONING.md](docs/COMMISSIONING.md).
 
 ## Acknowledgements
 
-A Python port, for Venus OS, of
+This project is a Python port for Venus OS of the protocol work and controller
+behaviour (discovery, login, setpoint, parking) in
 [ngustas/eltek-flatpack2-esphome](https://github.com/ngustas/eltek-flatpack2-esphome)
-(ESP32/ESPHome, MIT). The protocol reverse-engineering and controller behaviour
-(discovery, login, setpoint, parking) come from that project; its licence notice
-is in [NOTICE](NOTICE). Thanks to its author and contributors. The D-Bus plumbing
-uses Victron's [velib_python](https://github.com/victronenergy/velib_python).
+(ESP32/ESPHome, MIT).
+
+That project builds in part on the earlier MIT-licensed ESPHome controller by
+Tomas Antal ([taHC81/Eltek-Flatpack2-ESPhome](https://github.com/taHC81/Eltek-Flatpack2-ESPhome))
+and credits protocol groundwork from
+[the6p4c/Flatpack2](https://github.com/the6p4c/Flatpack2) (GPL-3.0).
+The latter is acknowledged as an upstream protocol reference.
+
+The Python implementation, shelf management architecture and Venus OS
+integration were developed for this project, drawing on the upstream protocol
+research and controller behaviour. The upstream MIT licence notices are
+preserved in [NOTICE](NOTICE). Thanks to the authors and contributors for
+making their work available.
+
+The D-Bus plumbing uses Victron's [velib_python](https://github.com/victronenergy/velib_python).
 
 ## Licence
 

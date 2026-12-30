@@ -620,8 +620,10 @@ class FlatpackDbusService:
             if changed:
                 # Last: if a write above fails, the next start tries again.
                 self.settings["AppliedMaxCurrent"] = top
-        log.info("limits: max_current_a %s A, ChargeCurrentLimit %s A, max_voltage_v %s V",
-                 top, self.settings["ChargeCurrentLimit"], self.cfg.limits.max_voltage_v)
+        log.info("limits: max_current_a %s A, ChargeCurrentLimit %s A, max_voltage_v %s V, "
+                 "output_offset_v %s V",
+                 top, self.settings["ChargeCurrentLimit"], self.cfg.limits.max_voltage_v,
+                 self.cfg.output_offset_v)
 
     @guarded(_errors, "localsettings change", None)
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:
