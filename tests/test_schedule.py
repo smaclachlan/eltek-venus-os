@@ -445,6 +445,30 @@ def test_schedule_settings_reflect_written_values():
         SOURCE_AUTO, (ScheduleSlot(7, 82800, 7200, 70), ScheduleSlot(1, 600, 60, 10)), 25)
 
 
+def test_config_source_is_a_starting_value():
+    """One localsettings store over several driver starts."""
+    store = MemorySettings(settings_table(SOC_CFG))
+
+    def start(source):
+        cfg = replace(SOC_CFG, schedule_source=source)
+        return FlatpackDbusService(cfg, ControlPolicy(cfg.limits), lambda: 0.0, settings=store)
+
+    def source_of(svc):
+        assert svc._service["/Settings/Schedule/Source"] == store["Schedule/Source"]
+        return svc.schedule_settings().source
+
+    assert source_of(start(None)) == SOURCE_ESS                  # never set anywhere
+    svc = start(SOURCE_INTERNAL)
+    assert source_of(svc) == SOURCE_INTERNAL                     # applied from config.ini
+    assert _write(svc, "Schedule/Source", SOURCE_AUTO)           # GUI / MQTT
+    assert source_of(start(SOURCE_INTERNAL)) == SOURCE_AUTO      # kept over a restart
+    assert source_of(start(SOURCE_ESS)) == SOURCE_ESS            # config.ini edited: applied
+    svc = start(SOURCE_ESS)
+    assert _write(svc, "Schedule/Source", SOURCE_INTERNAL)
+    assert source_of(start(None)) == SOURCE_INTERNAL             # key removed: left alone
+    assert source_of(start(SOURCE_ESS)) == SOURCE_ESS            # added again: applied
+
+
 def test_schedule_settings_with_an_invalid_value_on_dbus_make_slots_unavailable():
     svc = make_service()
     svc._service["/Settings/Schedule/0/Day"] = 7

@@ -2,6 +2,7 @@ import os
 
 import pytest
 from flatpack2 import config
+from flatpack2.schedule import SOURCE_AUTO, SOURCE_ESS, SOURCE_INTERNAL
 
 BASE = os.path.join(os.path.dirname(__file__), "..", "dbus-eltek-flatpack2")
 
@@ -155,6 +156,24 @@ def test_soc_bad_value_and_unknown_key(tmp_path):
         load_with(tmp_path, "[soc]\nenabled = maybe\n")
     with pytest.raises(config.ConfigError, match="unknown key 'target'"):
         load_with(tmp_path, "[soc]\ntarget = 80\n")
+
+
+def test_schedule_source(tmp_path):
+    assert load_defaults().schedule_source is None
+    for text, want in (("ess", SOURCE_ESS), ("internal", SOURCE_INTERNAL), ("auto", SOURCE_AUTO),
+                       ("Internal", SOURCE_INTERNAL), ("", None)):
+        cfg = load_with(tmp_path, f"[soc]\nenabled = true\nschedule_source = {text}\n")
+        assert cfg.schedule_source == want, text
+    for bad in ("1", "both"):
+        with pytest.raises(config.ConfigError, match="schedule_source"):
+            load_with(tmp_path, f"[soc]\nenabled = true\nschedule_source = {bad}\n")
+
+
+def test_schedule_source_without_soc_is_an_error(tmp_path):
+    for name in ("internal", "auto"):
+        with pytest.raises(config.ConfigError, match="needs .* enabled = true"):
+            load_with(tmp_path, f"[soc]\nschedule_source = {name}\n")
+    assert load_with(tmp_path, "[soc]\nschedule_source = ess\n").soc_enabled is False
 
 
 def test_output_offset(tmp_path):

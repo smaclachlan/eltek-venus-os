@@ -135,6 +135,9 @@ SOC_SETTINGS = {
     "Soc/MinSocExitMargin": (DEFAULT_MIN_SOC_EXIT_MARGIN, HYSTERESIS_MIN, HYSTERESIS_MAX),
 }
 
+#: AppliedScheduleSource: config.ini gave no schedule_source.
+SOURCE_NONE = -1
+
 ESS_SLOTS = 5
 INTERNAL_SLOTS = 5
 #: Day of an unused internal slot (ESS also takes any negative day as disabled).
@@ -498,6 +501,9 @@ def settings_table(cfg: Config) -> Dict[str, list]:
         "OverrideTimeout": ["", 0, 0, 0],
     }
     if cfg.soc_enabled:
+        # The [soc] schedule_source last applied to Schedule/Source; -1 = none
+        # (see _reconcile_schedule_source).
+        table["AppliedScheduleSource"] = ["", SOURCE_NONE, SOURCE_NONE, SOURCE_AUTO]
         table.update({name: ["", *spec] for name, spec in GX_SETTINGS.items()})
     return table
 
@@ -546,6 +552,8 @@ class FlatpackDbusService:
         self._service = VeDbusService(self.name, bus, register=False)
         self.settings = settings if settings is not None else self._make_settings(bus)
         self._reconcile_current_limit()
+        if cfg.soc_enabled:
+            self._reconcile_schedule_source()
         self._last_energy_t = None  # type: Optional[float]
         self._last_persist_t = clock()
         self._energy_kwh = float(self.settings["EnergyOut"])
@@ -624,6 +632,22 @@ class FlatpackDbusService:
                  "output_offset_v %s V",
                  top, self.settings["ChargeCurrentLimit"], self.cfg.limits.max_voltage_v,
                  self.cfg.output_offset_v)
+
+    def _reconcile_schedule_source(self) -> None:
+        """Apply [soc] schedule_source to /Settings/Schedule/Source once per config edit.
+
+        The config value is a starting point: it is written when it differs from the one
+        applied last, so a source chosen later (GUI, MQTT) survives restarts until
+        config.ini is edited. Without a config value the stored source is left alone.
+        """
+        want = SOURCE_NONE if self.cfg.schedule_source is None else self.cfg.schedule_source
+        if want != self.settings["AppliedScheduleSource"]:
+            if want != SOURCE_NONE:
+                log.info("Schedule/Source %r set to %s from config.ini",
+                         self.settings["Schedule/Source"], want)
+                self.settings["Schedule/Source"] = want
+            # Last: if a write above fails, the next start tries again.
+            self.settings["AppliedScheduleSource"] = want
 
     @guarded(_errors, "localsettings change", None)
     def _on_setting_changed(self, setting: str, old: Any, new: Any) -> None:

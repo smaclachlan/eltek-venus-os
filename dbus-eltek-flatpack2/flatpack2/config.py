@@ -14,6 +14,7 @@ from typing import List, Optional
 
 from . import protocol
 from .control import Limits
+from .schedule import SOURCE_ESS, SOURCE_NAMES
 from .shelf import ShelfConfig
 
 DEFAULT_FILE = "config.default.ini"
@@ -35,7 +36,7 @@ _KEYS = {
     "can": {"interface"},
     "limits": {"max_voltage_v", "max_current_a", "park_on_zero_current", "output_offset_v"},
     "failsafe": {"voltage", "readback"},
-    "soc": {"enabled"},
+    "soc": {"enabled", "schedule_source"},
 }
 
 #: A CAN interface spec: a netdev name or ``driver:<name>``. No leading '-'
@@ -76,6 +77,8 @@ class Config:
     soc_enabled: bool = False
     #: Calibration: real shelf output minus commanded voltage.
     output_offset_v: float = 0.0
+    #: Starting value of /Settings/Schedule/Source (schedule.SOURCE_*); None = not given.
+    schedule_source: Optional[int] = None
 
     @property
     def shelf(self) -> ShelfConfig:
@@ -177,8 +180,16 @@ def parse(parser: configparser.ConfigParser, require_interface: bool = True,
             raise ConfigError(f"[failsafe] voltage must be 'off' or within "
                               f"{protocol.VOLTAGE_MIN_V}..{limits.max_voltage_v} V "
                               "([limits] max_voltage_v)")
+    soc_enabled = boolean("soc", "enabled")
+    name = raw.get("soc", {}).get("schedule_source", "").lower()
+    if name and name not in SOURCE_NAMES:
+        raise ConfigError(f"[soc] schedule_source = {name!r}: use {', '.join(SOURCE_NAMES)}")
+    source = SOURCE_NAMES.get(name)
+    if source not in (None, SOURCE_ESS) and not soc_enabled:
+        # Without the SOC layer only ESS's schedule is used: never ignore the choice silently.
+        raise ConfigError(f"[soc] schedule_source = {name} needs [soc] enabled = true")
     return Config(interface, limits, failsafe_v, boolean("failsafe", "readback"),
-                  boolean("soc", "enabled"), offset_v)
+                  soc_enabled, offset_v, source)
 
 
 def load(path: Optional[str] = None, base_dir: Optional[str] = None,

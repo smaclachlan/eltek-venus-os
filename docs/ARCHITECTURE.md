@@ -161,6 +161,13 @@ minimum SOC come from:
   The ESS schedule settings are not used for this: systemcalc creates them even
   without ESS.
 
+`[soc] schedule_source` in `config.ini` (`ess`, `internal`, `auto`) gives the starting
+value. It is written to `/Settings/Schedule/Source` at the first start after it was
+edited (tracked in the `AppliedScheduleSource` setting), so a source chosen later on
+D-Bus, MQTT or the GUI is kept over restarts until `config.ini` is edited again. Empty
+(default): the stored source is left alone. `internal` or `auto` without
+`[soc] enabled = true` is a config error.
+
 `/Control/ScheduleSource` (read-only) shows the source in use: `ess`, `internal`
 or `detecting`.
 
@@ -240,6 +247,7 @@ Unknown sections or keys are errors. `interface` and `max_current_a` must be set
 | `[failsafe] voltage` | off | `off` or 43.7..`max_voltage_v`. |
 | `[failsafe] readback` | true | Read the EEPROM default before writing. |
 | `[soc] enabled` | false | SOC-aware control (section 2). false: no extra monitors, settings or paths; behaviour as without it. |
+| `[soc] schedule_source` | (empty) | Starting value of the schedule source: `ess`, `internal` or `auto` (section 2). |
 
 Everything else about the SOC layer is a GX setting (section 6), including the
 schedule source and the driver's own slots. ESS's target and minimum SOC are
@@ -257,7 +265,7 @@ Service `com.victronenergy.alternator.eltek_<ifname>`, ProductId `0xB091`
 Device instance from `ClassAndVrmInstance` (default `alternator:40`).
 Persisted under `/Settings/Devices/eltek_flatpack2_<ifname>/`: instance,
 `CustomName`, `Mode`, `ChargeCurrentLimit`, `AppliedMaxCurrent`, `EnergyOut`, `OverrideTimeout`
-and, with `[soc] enabled`, `Soc/*` and `Schedule/*`.
+and, with `[soc] enabled`, `Soc/*`, `Schedule/*` and `AppliedScheduleSource`.
 
 Writable: `/Mode` (1 on, 4 off), `/CustomName`, `/Settings/ChargeCurrentLimit`
 (0..`max_current_a`), `/Link/NetworkMode`, `/Link/ChargeVoltage`,
