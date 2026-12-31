@@ -92,6 +92,8 @@ SETTLE_REFRESHES = 3
 FAILSAFE_TOLERANCE_V = 0.05
 #: How long to wait for a read-back answer before falling back to the store.
 READBACK_TIMEOUT_S = 2.0
+#: Highest believable reported capability: a 48/3000 reports about 62.5 A.
+CAPABILITY_MAX_A = 70.0
 #: Driver writes allowed per store (~1% of the EEPROM's rated life).
 LIFETIME_CAP = 100
 #: Minimum seconds between "write blocked" log lines.
@@ -118,7 +120,8 @@ class ShelfConfig:
     readback: bool = True
     #: Calibration: real output minus commanded voltage; subtracted from each setpoint.
     output_offset_v: float = 0.0
-    max_unit_current_a: float = 41.7    # per-unit cap (and value when total is None)
+    #: Per-unit cap for a unit that has not reported its capability (48/2000 rating).
+    default_unit_current_a: float = 41.7
 
 
 # --------------------------------------------------------------------------
@@ -321,7 +324,7 @@ class ShelfManager:
         if isinstance(msg, protocol.Status):
             self._on_status(unit, msg, now)
         elif isinstance(msg, protocol.Capability):
-            if 1.0 <= msg.max_current_a <= 60.0:  # reference YAML plausibility range
+            if 1.0 <= msg.max_current_a <= CAPABILITY_MAX_A:
                 unit.capability_a = msg.max_current_a
         elif isinstance(msg, protocol.IdentityChunk):
             self._on_identity(unit, msg)
@@ -611,8 +614,10 @@ class ShelfManager:
         carrying = self._carrying_units(now)
         if not [u for u in self._units.values() if self._is_logged_in(u, now)]:
             return None
-        caps = [u.capability_a for u in carrying if u.capability_a is not None]
-        cap = min(caps + [cfg.max_unit_current_a])
+        # One broadcast sets every unit's limit, so the smallest capability rules.
+        cap = min((u.capability_a if u.capability_a is not None
+                   else cfg.default_unit_current_a for u in carrying),
+                  default=cfg.default_unit_current_a)
         n = len(carrying)   # logged-in, unparked units (online or not)
         if self._total_current is None:
             per = cap

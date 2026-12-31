@@ -189,7 +189,7 @@ editing a slot).
 - The setpoint is a broadcast (`0x05FF4004`). The **target** voltage goes in
   both voltage fields, less `output_offset_v` (never the unit's own output); OVP = `max_voltage_v + 2 V`.
 - Per-unit current = decided total / logged-in unparked units, capped by each
-  unit's reported capability (and 41.7 A), and **floored at 0.1 A**. Upstream
+  unit's reported capability (41.7 A until it reports one), and **floored at 0.1 A**. Upstream
   never sends 0 A or `FF FF`; "no output" is expressed by parking.
 - Lowest voltage ever commanded or written is **43.7 V** (upstream's
   `voltage_min`). 43.5 V is untested.

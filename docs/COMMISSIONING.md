@@ -11,7 +11,7 @@ hardware; treat every step as a test. Installation is in [INSTALL.md](INSTALL.md
 
 - [ ] Battery maximum charge voltage and charge current limit known (datasheet, BMS).
 - [ ] Rectifier model and count known. A Flatpack2 48/2000 HE gives up to about
-  41.7 A, input-limited (about 25 A at 117 VAC).
+  41.7 A, input-limited (about 25 A at 117 VAC); a 48/3000 about 62.5 A.
 - [ ] A fuse or breaker between shelf and battery, rated for cable and shelf.
 - [ ] If using the onboard VE.Can port: its profile is **Disabled**, and you know
   it is not the BMS-Can port (`ls /sys/class/net`: on Venus 3.x `vecan0` = VE.Can, `vecan1` = BMS-Can).

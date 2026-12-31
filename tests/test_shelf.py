@@ -247,8 +247,31 @@ def test_setpoint_capability_cap_uses_minimum():
     assert cur == 15.0
 
 
+def test_setpoint_uses_the_full_capability_of_a_3000_w_unit():
+    m, _ = online_shelf(1)
+    m.set_output(53.5, 60.0)
+    assert sp(tick_frames(m, 1.0, 0x05FF4004)[0])[0] == 41.7   # not reported yet
+    m.on_frame(capability(1, 62.5), 1.0)
+    m.on_frame(status(1), 2.0)
+    assert sp(tick_frames(m, 2.1, 0x05FF4004)[0])[0] == 60.0   # the total still limits
+
+
+def test_setpoint_mixed_shelf_is_capped_by_the_unreported_unit():
+    m, _ = online_shelf(2)
+    m.set_output(53.5, 200.0)
+    m.on_frame(capability(1, 62.5), 0.0)
+    assert sp(tick_frames(m, 1.0, 0x05FF4004)[0])[0] == 41.7
+
+
+def test_implausible_capability_is_ignored():
+    m, _ = online_shelf(1)
+    m.set_output(53.5, 200.0)
+    m.on_frame(capability(1, 6553.5), 0.0)
+    assert sp(tick_frames(m, 1.0, 0x05FF4004)[0])[0] == 41.7
+
+
 def test_setpoint_total_none():
-    m, _ = online_shelf(1, max_unit_current_a=41.7)
+    m, _ = online_shelf(1, default_unit_current_a=41.7)
     m.set_output(52.0, None)
     assert sp(tick_frames(m, 1.0, 0x05FF4004)[0])[0] == 41.7
 
