@@ -226,6 +226,31 @@ mqtt:
       expire_after: 100
 
   - sensor:
+      name: "Temperature"
+      unique_id: "eltek_flatpack2_temperature"
+      default_entity_id: sensor.flatpack2_temperature
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Dc/0/Temperature"
+      device_class: temperature
+      unit_of_measurement: "°C"
+      state_class: measurement
+      value_template: *num
+      expire_after: 100
+
+  - sensor:
+      name: "High temperature alarm"
+      unique_id: "eltek_flatpack2_high_temperature_alarm"
+      default_entity_id: sensor.flatpack2_high_temperature_alarm
+      device: *device
+      entity_category: diagnostic
+      state_topic: "N/PORTAL_ID/alternator/40/Alarms/HighTemperature"
+      device_class: enum
+      options: ["no_alarm", "warning", "alarm"]
+      value_template: >-
+        {% set v = value_json.value if value_json is defined else none %}{{ {0: 'no_alarm', 1: 'warning', 2: 'alarm'}.get(v | int(-1) if v is number else -1, 'None') }}
+      expire_after: 100
+
+  - sensor:
       name: "Energy out"
       unique_id: "eltek_flatpack2_energy_out"
       default_entity_id: sensor.flatpack2_energy_out

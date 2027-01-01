@@ -39,6 +39,8 @@ views:
           - entity: sensor.flatpack2_dc_voltage
           - entity: sensor.flatpack2_dc_current
           - entity: sensor.flatpack2_dc_power
+          - entity: sensor.flatpack2_temperature
+          - entity: sensor.flatpack2_high_temperature_alarm
           - entity: sensor.flatpack2_energy_out
       - type: entities
         title: Control
