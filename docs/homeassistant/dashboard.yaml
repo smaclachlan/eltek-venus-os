@@ -36,6 +36,7 @@ views:
       - type: entities
         title: Output
         entities:
+          - entity: sensor.flatpack2_requested_voltage
           - entity: sensor.flatpack2_dc_voltage
           - entity: sensor.flatpack2_dc_current
           - entity: sensor.flatpack2_dc_power

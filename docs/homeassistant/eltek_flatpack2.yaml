@@ -189,6 +189,20 @@ mqtt:
       value_template: *num
       expire_after: 100
 
+  # The voltage the driver asks for, before output_offset_v; 43.7 V while parked.
+  - sensor:
+      name: "Requested voltage"
+      unique_id: "eltek_flatpack2_requested_voltage"
+      default_entity_id: sensor.flatpack2_requested_voltage
+      device: *device
+      state_topic: "N/PORTAL_ID/alternator/40/Control/TargetVoltage"
+      device_class: voltage
+      unit_of_measurement: "V"
+      state_class: measurement
+      suggested_display_precision: 2
+      value_template: *num
+      expire_after: 100
+
   - sensor:
       name: "DC voltage"
       unique_id: "eltek_flatpack2_dc_voltage"
