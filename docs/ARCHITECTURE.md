@@ -87,10 +87,13 @@ Every 100 ms the driver evaluates, in this order; the first match wins.
    - window closed, minimum SOC valid. *Stop*: SOC < minimum - `MinSocHysteresis`
      charges until SOC >= minimum (`min_soc_recovery`), then parks
      (`min_soc_restored`) until SOC >= minimum + `MinSocExitMargin` (it keeps that
-     state, and restarts recovery below minimum - hysteresis). *Maintain* has no
-     hysteresis or latch, so it also works straight after a restart: SOC < minimum
+     state, and restarts recovery below minimum - hysteresis). *Maintain*: SOC < minimum
      charges (`min_soc_recovery`); minimum <= SOC < minimum + `MinSocExitMargin`
-     regulates (`min_soc_maintenance`); above that, parked for the window's reason.
+     regulates (`min_soc_maintenance`), also straight after a restart, and keeps
+     regulating until SOC >= minimum + `MinSocExitMargin` + `MinSocHysteresis`
+     (at most 100), so a SOC flickering across one threshold does not cycle the
+     shelf; then parked for the window's reason. Changing the minimum or the
+     margin ends the hold unless the SOC is below the new threshold.
      A window opening takes priority. With the ESS source the minimum is ESS's
      own: BatteryLife's active limit when published, else the *Minimum SOC*
      setting; with the internal source it is `/Settings/Schedule/MinSoc`;

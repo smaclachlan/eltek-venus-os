@@ -236,7 +236,8 @@ internal schedule is chosen (`/Settings/Schedule/Source` = 1, see INSTALL.md
 - [ ] **Minimum-SOC recovery:** with the window closed, raise the ESS minimum SOC
   above the battery SOC. *Stop*: by more than `MinSocHysteresis`, State 4 charges
   to the minimum, then State 1. *Maintain*: any amount below the minimum is State 4,
-  then State 5 until `MinSocExitMargin` above it (also straight after a restart).
+  then State 5 until `MinSocExitMargin` + `MinSocHysteresis` above it. Falling from
+  above (or after a restart), State 5 starts below minimum + `MinSocExitMargin`.
 - [ ] **Target below the minimum:** a slot SOC below the ESS minimum charges to the
   minimum (`/Soc/Target` shows the higher value).
 - [ ] **BatteryLife active limit:** with BatteryLife on, `/Soc/Minimum` follows

@@ -25,6 +25,10 @@ min-SOC "restored"      *Stop only:* recovering ends          soc >= min + exit 
                         (soc >= min)                          soc < min - hyst
                                                               (-> recovering);
                                                               schedule window opens
+min-SOC "holding"       *Maintain only:*                      soc >= min + exit margin
+                        soc < min + exit margin               + hyst (at most 100);
+                        (window closed)                       min or exit margin
+                                                              changes; any other state
 regulator               first maintain tick                   any non-maintain tick
 ======================  ====================================  =======================
 
@@ -32,10 +36,12 @@ The scheduled target is the slot's, raised to the minimum SOC when that is
 higher (the window never aims below ESS's own floor). A change of the minimum
 therefore counts as a change of target.
 
-Min-SOC *Maintain* (window closed) is stateless: soc < min charges, soc <
-min + exit margin regulates, above that nothing. It needs no entry hysteresis
-because maintaining at the minimum is cheap, and it works straight after a
-restart. *Stop* keeps the latches above: charge from min - hyst up to min,
+Min-SOC *Maintain* (window closed): soc < min charges, soc < min + exit margin
+regulates, and goes on regulating until soc >= min + exit margin + hyst. Without
+that band a SOC flickering across one threshold started and stopped the shelf
+every few seconds. Entry depends on the SOC alone, so it works straight after a
+restart (inside the band a fresh controller parks until the SOC drops below
+min + exit margin). *Stop* keeps the latches above: charge from min - hyst up to min,
 then park.
 
 While *Maintain* regulates at the scheduled target, a SOC at or above
@@ -271,6 +277,9 @@ class SocController:
         self._reg = NetCurrentRegulator(max_current_a)
         self._reached = False
         self._min_phase = _MIN_NONE
+        #: Min-SOC Maintain is holding: the entry threshold it latched at, so a
+        #: changed minimum or margin is judged afresh. None when not holding.
+        self._min_hold = None  # type: Optional[float]
         #: The open schedule window's target; None when no schedule window is
         #: open. A change (open, close, new target) clears the "reached" latch.
         self._window_key = None  # type: Optional[float]
@@ -280,6 +289,8 @@ class SocController:
         d = self._decide(now, window, inputs, settings.sanitised(), current_cap_a)
         if not d.maintaining:
             self._reg.reset()
+        if d.state not in (STATE_MIN_SOC_RECOVERY, STATE_MIN_SOC_MAINTENANCE):
+            self._min_hold = None
         return d
 
     def _decide(self, now: float, window: WindowState, inputs: SocInputs, st: SocSettings,
@@ -352,12 +363,18 @@ class SocController:
 
         # 6. window closed (overrides are handled above): minimum-SOC protection.
         if min_soc is not None and st.min_soc_mode == MODE_MAINTAIN:
-            self._min_phase = _MIN_NONE                   # Maintain keeps no state
+            self._min_phase = _MIN_NONE                   # Stop's latch
+            enter = min_soc + st.min_soc_exit_margin
+            if soc < enter:
+                self._min_hold = enter
+            elif self._min_hold != enter or soc >= min(enter + st.min_soc_hysteresis, SOC_MAX):
+                self._min_hold = None
             if soc < min_soc:
                 return out(ACTION_CHARGE, STATE_MIN_SOC_RECOVERY, REASON_MIN_SOC_RECOVERY)
-            if soc < min_soc + st.min_soc_exit_margin:
+            if self._min_hold is not None:
                 return maintain(STATE_MIN_SOC_MAINTENANCE)
         elif min_soc is not None:
+            self._min_hold = None                         # Maintain's latch
             if soc < min_soc - st.min_soc_hysteresis:
                 self._min_phase = _MIN_RECOVERING
             elif self._min_phase == _MIN_RECOVERING and soc >= min_soc:

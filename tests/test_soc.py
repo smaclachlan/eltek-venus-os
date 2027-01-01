@@ -392,7 +392,7 @@ def test_p5_restored_stop_rearms_only_below_hysteresis():
     (23.0, s.STATE_PARKED, w.REASON_SCHEDULE_CLOSED),
     (80.0, s.STATE_PARKED, w.REASON_SCHEDULE_CLOSED),
 ])
-def test_p5_maintain_is_stateless_and_works_on_a_fresh_controller(soc, state, reason):
+def test_p5_maintain_works_on_a_fresh_controller(soc, state, reason):
     d = ev(SocController(), closed(), inp(soc=soc, min_soc=20.0, eltek=4.0), MAINT)
     assert (d.state, d.reason) == (state, reason)
     assert d.maintaining == (state == s.STATE_MIN_SOC_MAINTENANCE)
@@ -409,6 +409,53 @@ def test_p5_maintain_falling_from_above_enters_maintenance_at_min_without_a_dip(
         s.STATE_MIN_SOC_RECOVERY]
     # no entry hysteresis: recovery starts the moment SOC is below the minimum
     assert ev(ctl, closed(), inp(soc=19.9, min_soc=20.0), MAINT, now=9.0).action == s.ACTION_CHARGE
+
+
+def test_p5_maintain_soc_flicker_does_not_cycle_the_shelf():
+    """Seen live: minimum 15, margin 3, SOC flickering 17/18 every few seconds."""
+    ctl = SocController()
+    assert ev(ctl, closed(), inp(soc=18.0, min_soc=15.0), MAINT).action == s.ACTION_PARK
+    for i in range(1, 40):
+        d = ev(ctl, closed(), inp(soc=18.0 - i % 2, batt=-5.0, min_soc=15.0), MAINT, now=i * 6.0)
+        assert d.state == s.STATE_MIN_SOC_MAINTENANCE and d.action == s.ACTION_MAINTAIN
+
+
+def test_p5_maintain_holds_to_margin_plus_hysteresis_then_reenters_at_margin():
+    ctl = SocController()
+    seen = [ev(ctl, closed(), inp(soc=soc, min_soc=20.0), MAINT, now=float(i)).maintaining
+            for i, soc in enumerate((22.0, 23.0, 25.9, 26.0, 25.0, 23.0, 22.9))]
+    assert seen == [True, True, True, False, False, False, True]
+
+
+def test_p5_maintain_hold_uses_the_configured_hysteresis():
+    ctl = SocController()
+    cfg = SocSettings(min_soc_mode=1, min_soc_hysteresis=1.0)
+    assert ev(ctl, closed(), inp(soc=22.0, min_soc=20.0), cfg).maintaining
+    assert ev(ctl, closed(), inp(soc=23.9, min_soc=20.0), cfg, now=1.0).maintaining
+    assert not ev(ctl, closed(), inp(soc=24.0, min_soc=20.0), cfg, now=2.0).maintaining
+
+
+def test_p5_maintain_hold_releases_at_full():
+    ctl = SocController()
+    assert ev(ctl, closed(), inp(soc=97.0, min_soc=95.0), MAINT).maintaining
+    assert ev(ctl, closed(), inp(soc=99.0, min_soc=95.0), MAINT, now=1.0).maintaining
+    assert not ev(ctl, closed(), inp(soc=100.0, min_soc=95.0), MAINT, now=2.0).maintaining
+
+
+@pytest.mark.parametrize("window,inputs,cfg", [
+    (closed(), inp(soc=24.0, min_soc=19.0), MAINT),                 # minimum lowered
+    (closed(), inp(soc=24.0, min_soc=None), MAINT),
+    (closed(), inp(soc=None, min_soc=20.0), MAINT),
+    (closed(), inp(soc=24.0, min_soc=20.0), STOP),
+    (closed(w.REASON_OVERRIDE_OFF), inp(soc=24.0, min_soc=20.0), MAINT),
+    (sched(80), inp(soc=24.0, min_soc=20.0), MAINT),
+])
+def test_p5_maintain_hold_ends_when_anything_else_takes_over(window, inputs, cfg):
+    ctl = SocController()
+    assert ev(ctl, closed(), inp(soc=22.0, min_soc=20.0), MAINT).maintaining
+    assert ev(ctl, closed(), inp(soc=24.0, min_soc=20.0), MAINT, now=1.0).maintaining
+    ev(ctl, window, inputs, cfg, now=2.0)
+    assert ev(ctl, closed(), inp(soc=24.0, min_soc=20.0), MAINT, now=3.0).action == s.ACTION_PARK
 
 
 def test_p5_maintain_leaves_no_stop_latch_behind():
